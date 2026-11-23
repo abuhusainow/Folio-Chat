@@ -1,0 +1,1449 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+import {
+  ArrowDownUp,
+  ArrowLeftRight,
+  Ban,
+  Check,
+  Crosshair,
+  GitBranch,
+  GitBranchPlus,
+  GitMerge,
+  Layers,
+  List,
+  Maximize2,
+  Minus,
+  MousePointer,
+  Plus,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { BranchColorScope, Conversation, TreeOrientation } from '../types/chat';
+import { computeTreeLayout, type PositionedNode } from '../utils/treeLayout';
+import {
+  deriveBranchLabel,
+  findBranchRootForNode,
+  getBranchStats,
+  isBranchEntryNode,
+} from '../utils/treeOps';
+import {
+  buildBranchOutline,
+  computeEntryPointsLayout,
+  type PositionedEntryNode,
+} from '../utils/branchOutline';
+import {
+  darkenHex,
+  hexToRgba,
+  resolveNodeBranchColor,
+  type BranchColorPrefs,
+} from '../utils/branchColors';
+import {
+  buildMergedBranchContext,
+  formatTokenCount,
+  getHierarchicalRangeNodeIds,
+  getNodeTokenCount,
+  getRangeFromNearestSelectedAncestor,
+  getTileProvenance,
+} from '../utils/mergeContext';
+import { NodeColorTitlePopover } from './NodeColorTitlePopover';
+import { GraphNavigationBubble } from './GraphNavigationBubble';
+
+interface BranchGraph2DProps {
+  conversation: Conversation;
+  selectedNodeId: string | null;
+  branchParentId: string | null;
+  colorPrefs?: BranchColorPrefs;
+  onSelectNode: (nodeId: string, searchQuery?: string) => void;
+  onStartBranchFrom: (nodeId: string) => void;
+  onSetBranchColor?: (
+    nodeId: string,
+    color: string | undefined,
+    scope: BranchColorScope,
+    persistAsDefault?: boolean
+  ) => void;
+  onChangeDefaultColorScope?: (scope: BranchColorScope, nodeId?: string) => void;
+  onDeleteSavedColor?: (color: string) => void;
+  onRenameBranch?: (nodeId: string, label: string) => void;
+  onCreateMergedBranch?: (
+    selectedNodeIds: string[],
+    prompt: string,
+    options?: { branchLabel?: string; includeSummary?: boolean }
+  ) => void;
+  onDeleteSubtree?: (nodeId: string) => void;
+}
+
+const MIN_SCALE = 0.35;
+const MAX_SCALE = 1.65;
+const SHOW_USER_TILES_KEY = 'folio_graph_show_user_tiles_v1';
+
+export function BranchGraph2D({
+  conversation,
+  selectedNodeId,
+  branchParentId,
+  colorPrefs,
+  onSelectNode,
+  onStartBranchFrom,
+  onSetBranchColor,
+  onChangeDefaultColorScope,
+  onDeleteSavedColor,
+  onRenameBranch,
+  onCreateMergedBranch,
+  onDeleteSubtree,
+}: BranchGraph2DProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [orientation, setOrientation] = useState<TreeOrientation>('vertical');
+  const [graphMode, setGraphMode] = useState<'detail' | 'entries'>('detail');
+  const [showUserTiles, setShowUserTiles] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SHOW_USER_TILES_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [transform, setTransform] = useState({ x: 40, y: 32, scale: 0.9 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [popoverState, setPopoverState] = useState<{
+    nodeId: string;
+    anchor: { x: number; y: number };
+  } | null>(null);
+  const [selectedTileIds, setSelectedTileIds] = useState<string[]>([]);
+  const [lastAltAnchorId, setLastAltAnchorId] = useState<string | null>(null);
+  const [isProvenanceMode, setIsProvenanceMode] = useState(false);
+  const [hoveredProvenanceNodeId, setHoveredProvenanceNodeId] = useState<string | null>(null);
+  const [isMergePanelOpen, setIsMergePanelOpen] = useState(false);
+  const [mergePrompt, setMergePrompt] = useState('');
+  const [mergeLabel, setMergeLabel] = useState('');
+  const [mergeIncludeSummary, setMergeIncludeSummary] = useState(true);
+  const panOriginRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const lastAutoFitKeyRef = useRef<string>('');
+
+  // Close tile popover and clear multi-selection when switching conversations
+  useEffect(() => {
+    setPopoverState(null);
+    setSelectedTileIds([]);
+    setLastAltAnchorId(null);
+    setIsMergePanelOpen(false);
+  }, [conversation.id]);
+
+  const selectedTileSet = useMemo(() => new Set(selectedTileIds), [selectedTileIds]);
+
+  const handleAltSelectTile = useCallback(
+    (targetNodeId: string, useRange: boolean) => {
+      setPopoverState(null);
+
+      // When "Du" tiles are hidden, automatically include the hidden parent user prompt
+      // alongside its Gemini reply so the full Q&A turn is included in the merged chat!
+      const expandWithHiddenUser = (ids: string[]): string[] => {
+        if (showUserTiles) return ids;
+        const expanded = new Set<string>(ids);
+        for (const id of ids) {
+          const n = conversation.nodes[id];
+          if (n?.role === 'model' && n.parentId && conversation.nodes[n.parentId]?.role === 'user') {
+            expanded.add(n.parentId);
+          }
+        }
+        return Array.from(expanded);
+      };
+
+      // Select a hierarchical range when explicitly requested via Shift (Shift+Click or Shift+Alt+Click):
+      // 1) Try from the last anchor if set
+      // 2) Otherwise check if ANY hierarchically higher ancestor along this branch is already selected!
+      if (useRange) {
+        let rangeIds: string[] | null = null;
+        if (lastAltAnchorId && lastAltAnchorId !== targetNodeId) {
+          rangeIds = getHierarchicalRangeNodeIds(conversation, lastAltAnchorId, targetNodeId);
+        }
+        if (!rangeIds || rangeIds.length <= 1) {
+          rangeIds = getRangeFromNearestSelectedAncestor(conversation, targetNodeId, selectedTileSet);
+        }
+        if (rangeIds && rangeIds.length > 1) {
+          const fullRange = expandWithHiddenUser(rangeIds);
+          setSelectedTileIds((prev) => Array.from(new Set([...prev, ...fullRange])));
+          setLastAltAnchorId(targetNodeId);
+          return;
+        }
+      }
+
+      // Plain Alt+Click ALWAYS toggles ONLY this exact individual tile!
+      const targetPair = expandWithHiddenUser([targetNodeId]);
+      setSelectedTileIds((prev) => {
+        if (prev.includes(targetNodeId)) {
+          setLastAltAnchorId(null);
+          return prev.filter((id) => !targetPair.includes(id));
+        }
+        setLastAltAnchorId(targetNodeId);
+        return Array.from(new Set([...prev, ...targetPair]));
+      });
+    },
+    [conversation, lastAltAnchorId, selectedTileSet, showUserTiles]
+  );
+
+  const handleAltSelectBranchEntry = useCallback(
+    (entryRootId: string, threadNodeIds: string[], useRange: boolean) => {
+      setPopoverState(null);
+      if (useRange) {
+        const leafId = threadNodeIds[threadNodeIds.length - 1] ?? entryRootId;
+        let rangeIds: string[] | null = null;
+        if (lastAltAnchorId && lastAltAnchorId !== entryRootId) {
+          rangeIds = getHierarchicalRangeNodeIds(conversation, lastAltAnchorId, leafId);
+        }
+        if (!rangeIds || rangeIds.length <= 1) {
+          rangeIds = getRangeFromNearestSelectedAncestor(conversation, leafId, selectedTileSet);
+        }
+        if (rangeIds && rangeIds.length > 1) {
+          setSelectedTileIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+          setLastAltAnchorId(leafId);
+          return;
+        }
+      }
+
+      setSelectedTileIds((prev) => {
+        const allAlreadySelected = threadNodeIds.every((id) => prev.includes(id));
+        if (allAlreadySelected) {
+          setLastAltAnchorId(null);
+          return prev.filter((id) => !threadNodeIds.includes(id));
+        }
+        setLastAltAnchorId(entryRootId);
+        return Array.from(new Set([...prev, ...threadNodeIds]));
+      });
+    },
+    [conversation, lastAltAnchorId, selectedTileSet]
+  );
+
+  const activeProvenance = useMemo(() => {
+    if (!isProvenanceMode || !hoveredProvenanceNodeId) return null;
+    return getTileProvenance(conversation, hoveredProvenanceNodeId);
+  }, [conversation, isProvenanceMode, hoveredProvenanceNodeId]);
+
+  const mergePreview = useMemo(() => {
+    if (selectedTileIds.length === 0) return null;
+    return buildMergedBranchContext(conversation, selectedTileIds, mergePrompt, {
+      includeSummary: mergeIncludeSummary,
+      branchLabel: mergeLabel,
+    });
+  }, [conversation, selectedTileIds, mergePrompt, mergeIncludeSummary, mergeLabel]);
+
+  const handleToggleShowUserTiles = useCallback((nextShow: boolean) => {
+    setShowUserTiles(nextShow);
+    try {
+      window.localStorage.setItem(SHOW_USER_TILES_KEY, String(nextShow));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const layout = useMemo(
+    () => computeTreeLayout(conversation, orientation, { hideUserNodes: !showUserTiles }),
+    [conversation, orientation, showUserTiles]
+  );
+
+  const branchOutline = useMemo(() => buildBranchOutline(conversation), [conversation]);
+  const activeBranchRootId = useMemo(
+    () => findBranchRootForNode(conversation, selectedNodeId ?? conversation.activeNodeId),
+    [conversation, selectedNodeId]
+  );
+  const entryLayout = useMemo(
+    () => computeEntryPointsLayout(branchOutline, orientation, activeBranchRootId),
+    [branchOutline, orientation, activeBranchRootId]
+  );
+
+  const activeBounds = graphMode === 'entries' ? entryLayout.bounds : layout.bounds;
+  const hasAnyNodes =
+    graphMode === 'entries' ? entryLayout.nodes.length > 0 : layout.nodes.length > 0;
+
+  const stats = useMemo(() => getBranchStats(conversation), [conversation]);
+
+  const fitToView = useCallback(() => {
+    const el = containerRef.current;
+    if (!el || !hasAnyNodes) return;
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const contentWidth = Math.max(activeBounds.width, 280);
+    const contentHeight = Math.max(activeBounds.height, 220);
+
+    const scaleX = (rect.width - 56) / contentWidth;
+    const scaleY = (rect.height - 108) / contentHeight;
+    const rawFit = Math.min(scaleX, scaleY);
+    const nextScale = Math.max(0.52, Math.min(1.05, rawFit));
+
+    const centerX = (activeBounds.minX + activeBounds.maxX) / 2;
+    const centerY = (activeBounds.minY + activeBounds.maxY) / 2;
+
+    setTransform({
+      x: rect.width / 2 - centerX * nextScale,
+      y: Math.max(54, rect.height / 2 - centerY * nextScale),
+      scale: nextScale,
+    });
+  }, [activeBounds, hasAnyNodes]);
+
+  const focusNodeOnCanvas = useCallback(
+    (targetNodeId: string) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const nextScale = Math.max(0.88, Math.min(1.05, transform.scale));
+
+      if (graphMode === 'entries') {
+        const rootId = findBranchRootForNode(conversation, targetNodeId) ?? targetNodeId;
+        const target = entryLayout.nodes.find((n) => n.entry.rootNodeId === rootId);
+        if (!target) return;
+        setTransform({
+          x: rect.width / 2 - (target.x + target.width / 2) * nextScale,
+          y: rect.height / 2 - (target.y + target.height / 2) * nextScale,
+          scale: nextScale,
+        });
+        return;
+      }
+
+      const target = layout.nodes.find((n) => n.node.id === targetNodeId);
+      if (!target) return;
+      setTransform({
+        x: rect.width / 2 - (target.x + target.width / 2) * nextScale,
+        y: rect.height / 2 - (target.y + target.height / 2) * nextScale,
+        scale: nextScale,
+      });
+    },
+    [conversation, entryLayout.nodes, graphMode, layout.nodes, transform.scale]
+  );
+
+  const focusActiveNode = useCallback(() => {
+    const targetId = selectedNodeId ?? conversation.activeNodeId;
+    if (targetId) focusNodeOnCanvas(targetId);
+  }, [conversation.activeNodeId, focusNodeOnCanvas, selectedNodeId]);
+
+  // Fit automatically when switching conversation, orientation, graphMode, showUserTiles, or when canvas resizes
+  useEffect(() => {
+    const key = `${conversation.id}:${orientation}:${graphMode}:${showUserTiles}:${hasAnyNodes ? 'nonempty' : 'empty'}`;
+    if (key !== lastAutoFitKeyRef.current && hasAnyNodes) {
+      lastAutoFitKeyRef.current = key;
+      const frame = window.requestAnimationFrame(() => {
+        fitToView();
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+  }, [conversation.id, orientation, graphMode, showUserTiles, hasAnyNodes, fitToView]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastWidth = Math.round(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (nextWidth > 0 && Math.abs(nextWidth - lastWidth) > 40) {
+        lastWidth = nextWidth;
+        fitToView();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fitToView]);
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    // Ignore drags initiated on interactive buttons or inside the tile popover
+    if (
+      e.target instanceof Element &&
+      (e.target.closest('button') || e.target.closest('[data-node-popover="true"]'))
+    ) {
+      return;
+    }
+    setPopoverState(null);
+    setIsPanning(true);
+    panOriginRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      tx: transform.x,
+      ty: transform.y,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable
+    }
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const origin = panOriginRef.current;
+    if (!isPanning || !origin) return;
+    const nextX = origin.tx + (e.clientX - origin.x);
+    const nextY = origin.ty + (e.clientY - origin.y);
+    setTransform((prev) => ({
+      ...prev,
+      x: nextX,
+      y: nextY,
+    }));
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isPanning) return;
+    setIsPanning(false);
+    panOriginRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture already released
+    }
+  };
+
+  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pointerX = e.clientX - rect.left;
+    const pointerY = e.clientY - rect.top;
+
+    const zoomFactor = e.deltaY < 0 ? 1.09 : 0.92;
+    setTransform((prev) => {
+      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev.scale * zoomFactor));
+      const worldX = (pointerX - prev.x) / prev.scale;
+      const worldY = (pointerY - prev.y) / prev.scale;
+      return {
+        scale: nextScale,
+        x: pointerX - worldX * nextScale,
+        y: pointerY - worldY * nextScale,
+      };
+    });
+  };
+
+  const zoomStep = (direction: 1 | -1) => {
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const centerX = rect.width / 2;
+    const centerY = rect.height / 2;
+    const factor = direction === 1 ? 1.18 : 0.85;
+
+    setTransform((prev) => {
+      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev.scale * factor));
+      const worldX = (centerX - prev.x) / prev.scale;
+      const worldY = (centerY - prev.y) / prev.scale;
+      return {
+        scale: nextScale,
+        x: centerX - worldX * nextScale,
+        y: centerY - worldY * nextScale,
+      };
+    });
+  };
+
+  const svgWidth = Math.max(activeBounds.maxX + 200, 1200);
+  const svgHeight = Math.max(activeBounds.maxY + 200, 900);
+
+  return (
+    <section
+      aria-label="2D-Baumansicht der Konversation"
+      data-testid="branch-graph-2d"
+      className="relative flex-1 h-full overflow-hidden bg-[#F5F7FA] dark:bg-[#0B0E14] branch-canvas-grid select-none"
+    >
+      {/* Unified Top Toolbar: Left (Navigation + Provenance) & Right (View Mode + Orientation) — never collides! */}
+      <div className="pointer-events-none absolute top-3 inset-x-3 z-20 flex flex-wrap items-start justify-between gap-2">
+        <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+          <GraphNavigationBubble
+            conversation={conversation}
+            activeNodeId={selectedNodeId ?? conversation.activeNodeId}
+            showUserTiles={showUserTiles}
+            onToggleShowUserTiles={handleToggleShowUserTiles}
+            onJumpToNode={(nodeId, searchQuery) => {
+              onSelectNode(nodeId, searchQuery);
+              focusNodeOnCanvas(nodeId);
+            }}
+            onDeleteBranch={onDeleteSubtree}
+          />
+
+          {/* Mauszeiger (Provenance / Lineage) Bubble — Hover any tile to inspect its exact origin & targets */}
+          <button
+            type="button"
+            onClick={() => {
+              setIsProvenanceMode((prev) => {
+                if (prev) setHoveredProvenanceNodeId(null);
+                return !prev;
+              });
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            aria-pressed={isProvenanceMode}
+            data-testid="provenance-mode-bubble"
+            title="Herkunft-Modus (Mauszeiger): Aktivieren und über eine Kachel fahren, um alle Quell-Kacheln, Zweige & Ziele zu sehen"
+            className={`inline-flex h-[30px] w-[30px] items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors cursor-pointer shrink-0 ${
+              isProvenanceMode
+                ? 'border-emerald-500 bg-emerald-600 text-white ring-2 ring-emerald-500/30'
+                : 'border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-[#141821]/95 text-slate-600 dark:text-slate-300 hover:border-emerald-400 hover:text-emerald-700 dark:hover:border-emerald-500 dark:hover:text-emerald-300'
+            }`}
+          >
+            <MousePointer className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Right: View Mode (Detail | Einstiegspunkte) + Orientation */}
+        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
+          <div
+            role="group"
+            aria-label="Baum-Detailgrad"
+            className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#141821]/95 p-0.5 shadow-xs backdrop-blur-sm"
+          >
+            <button
+              type="button"
+              onClick={() => setGraphMode('detail')}
+              aria-pressed={graphMode === 'detail'}
+              title="Detail-Ansicht (alle Nachrichten-Kacheln)"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                graphMode === 'detail'
+                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Detail</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setGraphMode('entries')}
+              aria-pressed={graphMode === 'entries'}
+              title="Nur Haupt-Einstiegspunkte der Zweige"
+              data-testid="graph-mode-entries-btn"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                graphMode === 'entries'
+                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Einstiegspunkte</span>
+            </button>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Baum-Ausrichtung"
+            className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#141821]/95 p-0.5 shadow-xs backdrop-blur-sm"
+          >
+            <button
+              type="button"
+              onClick={() => setOrientation('vertical')}
+              aria-pressed={orientation === 'vertical'}
+              aria-label="Vertikales Baum-Layout"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                orientation === 'vertical'
+                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <ArrowDownUp className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Vertikal</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOrientation('horizontal')}
+              aria-pressed={orientation === 'horizontal'}
+              aria-label="Horizontales Baum-Layout"
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                orientation === 'horizontal'
+                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Horizontal</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Active Provenance Hover Summary Pill */}
+      {isProvenanceMode && activeProvenance && (
+        <div
+          data-testid="provenance-summary-pill"
+          className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-2 rounded-full border border-emerald-300/90 dark:border-emerald-700/80 bg-white/95 dark:bg-[#141821]/95 px-3 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 shadow-md backdrop-blur-sm whitespace-nowrap"
+        >
+          <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+          <span>
+            Herkunft: <strong>{activeProvenance.sourceNodeIds.size}</strong>{' '}
+            {activeProvenance.sourceNodeIds.size === 1 ? 'Kachel' : 'Kacheln'} aus{' '}
+            <strong>{activeProvenance.sourceBranchRootIds.size}</strong>{' '}
+            {activeProvenance.sourceBranchRootIds.size === 1 ? 'Zweig' : 'Zweigen'}
+          </span>
+          {activeProvenance.outgoingNodeIds.size > 0 && (
+            <>
+              <span className="text-slate-300 dark:text-slate-700">·</span>
+              <span className="text-amber-700 dark:text-amber-300">
+                → {activeProvenance.outgoingNodeIds.size}{' '}
+                {activeProvenance.outgoingNodeIds.size === 1 ? 'Ziel' : 'Ziele'}
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Empty State */}
+      {layout.nodes.length === 0 ? (
+        <div className="flex h-full items-center justify-center p-6">
+          <div className="max-w-xs text-center">
+            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141821] text-slate-500 dark:text-slate-400">
+              <GitBranch className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <h3 className="mt-3 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Noch kein Verzweigungsbaum
+            </h3>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              Sende deine erste Nachricht im Chat. Jeder neue Branch und Sub-Branch erscheint hier
+              sofort als interaktiver 2D-Knoten.
+            </p>
+          </div>
+        </div>
+      ) : (
+        /* Interactive Pan & Zoom Viewport */
+        <div
+          ref={containerRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onWheel={handleWheel}
+          className={`h-full w-full ${isPanning ? 'cursor-grabbing' : 'cursor-grab'}`}
+        >
+          <div
+            style={{
+              transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+              transformOrigin: '0 0',
+            }}
+            className="relative will-change-transform"
+          >
+            {/* SVG Edges Layer */}
+            <svg
+              width={svgWidth}
+              height={svgHeight}
+              className="pointer-events-none overflow-visible"
+              aria-hidden="true"
+            >
+              {graphMode === 'entries'
+                ? entryLayout.edges.map((edge) => {
+                    const targetResolvedColor = resolveNodeBranchColor(conversation, edge.targetId);
+                    const strokeColor = edge.isMergeEdge
+                      ? '#7C3AED'
+                      : targetResolvedColor
+                        ? darkenHex(targetResolvedColor.color, 0.58)
+                        : edge.isActive
+                          ? '#2563EB'
+                          : '#94A3B8';
+                    return (
+                      <g key={edge.id}>
+                        <path
+                          d={edge.path}
+                          fill="none"
+                          stroke={strokeColor}
+                          strokeWidth={edge.isMergeEdge ? 2.4 : edge.isActive ? 2.5 : targetResolvedColor ? 2.1 : 1.7}
+                          strokeOpacity={edge.isMergeEdge ? 0.88 : edge.isActive ? 0.95 : targetResolvedColor ? 0.8 : 0.5}
+                          strokeDasharray={edge.isMergeEdge ? '6 4' : undefined}
+                          strokeLinecap="round"
+                        />
+                      </g>
+                    );
+                  })
+                : layout.edges.map((edge) => {
+                    const targetResolvedColor = resolveNodeBranchColor(conversation, edge.targetId);
+                    const strokeColor = edge.isMergeEdge
+                      ? '#7C3AED'
+                      : targetResolvedColor
+                        ? darkenHex(targetResolvedColor.color, 0.58)
+                        : edge.isOnActivePath
+                          ? '#2563EB'
+                          : edge.isAbandoned
+                            ? '#D97706'
+                            : '#94A3B8';
+
+                    return (
+                      <g key={edge.id}>
+                        <path
+                          d={edge.path}
+                          fill="none"
+                          stroke={strokeColor}
+                          strokeWidth={edge.isMergeEdge ? 2.4 : edge.isOnActivePath ? 2.5 : targetResolvedColor ? 2.1 : 1.6}
+                          strokeOpacity={
+                            edge.isMergeEdge
+                              ? 0.9
+                              : edge.isOnActivePath
+                                ? 0.95
+                                : targetResolvedColor
+                                  ? 0.78
+                                  : edge.isAbandoned
+                                    ? 0.55
+                                    : 0.45
+                          }
+                          strokeDasharray={
+                            edge.isMergeEdge ? '6 4' : edge.isAbandoned ? '6 5' : undefined
+                          }
+                          strokeLinecap="round"
+                        />
+                      </g>
+                    );
+                  })}
+            </svg>
+
+            {/* Interactive 2D Node Cards Layer */}
+            {graphMode === 'entries'
+              ? entryLayout.nodes.map((pEntry: PositionedEntryNode) => {
+                  const { entry } = pEntry;
+                  const resolvedColor = resolveNodeBranchColor(conversation, entry.rootNodeId);
+                  const isDarkDoc =
+                    typeof document !== 'undefined' &&
+                    document.documentElement.classList.contains('dark');
+                  const cardStyle = resolvedColor
+                    ? {
+                        backgroundColor: isDarkDoc
+                          ? hexToRgba(resolvedColor.color, 0.16)
+                          : hexToRgba(resolvedColor.color, 0.78),
+                        borderColor: pEntry.isActive
+                          ? '#2563EB'
+                          : darkenHex(resolvedColor.color, isDarkDoc ? 0.75 : 0.72),
+                      }
+                    : undefined;
+
+                  const entryThreadIds = entry.threadNodes.map((n) => n.id);
+                  const isEntryAltSelected =
+                    entryThreadIds.length > 0 &&
+                    entryThreadIds.every((id) => selectedTileSet.has(id));
+
+                  const isProvHovered =
+                    activeProvenance &&
+                    (activeProvenance.targetNodeId === entry.rootNodeId ||
+                      entryThreadIds.includes(activeProvenance.targetNodeId));
+                  const isProvSource =
+                    Boolean(activeProvenance) &&
+                    !isProvHovered &&
+                    (activeProvenance!.sourceBranchRootIds.has(entry.rootNodeId) ||
+                      entryThreadIds.some((id) => activeProvenance!.sourceNodeIds.has(id)));
+                  const isProvTarget =
+                    Boolean(activeProvenance) &&
+                    !isProvHovered &&
+                    entryThreadIds.some((id) => activeProvenance!.outgoingNodeIds.has(id));
+                  const isProvDimmed =
+                    Boolean(activeProvenance) && !isProvHovered && !isProvSource && !isProvTarget;
+
+                  return (
+                    <div
+                      key={entry.rootNodeId}
+                      data-testid={`entry-node-${entry.rootNodeId}`}
+                      style={{
+                        transform: `translate3d(${pEntry.x}px, ${pEntry.y}px, 0)`,
+                        width: `${pEntry.width}px`,
+                        height: `${pEntry.height}px`,
+                      }}
+                      className={`absolute top-0 left-0 group transition-opacity ${
+                        isProvDimmed ? 'opacity-25' : 'opacity-100'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onMouseEnter={() => {
+                          if (isProvenanceMode) setHoveredProvenanceNodeId(entry.rootNodeId);
+                        }}
+                        onMouseLeave={() => {
+                          if (isProvenanceMode) setHoveredProvenanceNodeId(null);
+                        }}
+                        onClick={(e) => {
+                          if (e.altKey) {
+                            e.preventDefault();
+                            handleAltSelectBranchEntry(entry.rootNodeId, entryThreadIds, e.shiftKey);
+                            return;
+                          }
+                          setPopoverState(null);
+                          onSelectNode(entry.leafNodeId);
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          if (colorPrefs && onSetBranchColor && onRenameBranch) {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setPopoverState({
+                              nodeId: entry.rootNodeId,
+                              anchor: {
+                                x: rect.left + rect.width / 2,
+                                y: rect.bottom + 8,
+                              },
+                            });
+                          }
+                        }}
+                        title="Klick: zum Zweig · Doppelklick: Farbe & Titel · Alt+Klick: wählen · Shift+Alt+Klick: Bereich"
+                        style={isEntryAltSelected || isProvSource || isProvTarget ? undefined : cardStyle}
+                        className={`w-full h-full text-left rounded-xl border px-3.5 py-2.5 flex flex-col justify-between transition-all focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                          isProvSource
+                            ? 'bg-emerald-50/95 dark:bg-emerald-950/55 border-emerald-500 ring-2 ring-emerald-500/45 shadow-md'
+                            : isProvTarget
+                              ? 'bg-amber-50/95 dark:bg-amber-950/50 border-amber-500 ring-2 ring-amber-500/40 shadow-md'
+                              : isEntryAltSelected
+                                ? 'bg-violet-50/90 dark:bg-violet-950/50 border-violet-600 ring-2 ring-violet-500/45 shadow-sm'
+                                : pEntry.isActive
+                                  ? 'bg-white dark:bg-[#171E2E] border-blue-600 ring-2 ring-blue-600/20 shadow-sm'
+                                  : 'bg-white/95 dark:bg-[#131823]/95 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isEntryAltSelected ? (
+                              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white shrink-0">
+                                <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                              </span>
+                            ) : resolvedColor ? (
+                              <span
+                                className="h-2.5 w-2.5 rounded-full shrink-0 border"
+                                style={{
+                                  backgroundColor: resolvedColor.color,
+                                  borderColor: darkenHex(resolvedColor.color, 0.65),
+                                }}
+                                aria-hidden="true"
+                              />
+                            ) : entry.mergeParentBranchRootIds.length >= 2 ? (
+                              <GitMerge
+                                className="h-3 w-3 text-violet-600 dark:text-violet-400 shrink-0"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <GitBranch
+                                className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="font-display font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {entry.mergeParentBranchRootIds.length >= 2
+                                ? `Merge (${entry.mergeParentBranchRootIds.length})`
+                                : entry.depth === 0
+                                  ? 'Hauptchat'
+                                  : `Zweig · E${entry.depth}`}
+                            </span>
+                          </div>
+                          <span
+                            title={`${entry.messageCount} Nachrichten · ~${entry.totalTokens} Tokens`}
+                            className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0"
+                          >
+                            ~{formatTokenCount(entry.totalTokens)}t
+                          </span>
+                        </div>
+
+                        <p className="font-display text-xs font-semibold leading-snug text-slate-900 dark:text-slate-100 line-clamp-2">
+                          {entry.title}
+                        </p>
+
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span>
+                            {entry.childBranchCount > 0
+                              ? `${entry.childBranchCount} ${entry.childBranchCount === 1 ? 'Subzweig' : 'Subzweige'}`
+                              : 'Endzweig'}
+                          </span>
+                          {pEntry.isActive && (
+                            <span
+                              className={`text-blue-600 dark:text-blue-400 font-medium transition-opacity ${
+                                onDeleteSubtree ? 'group-hover:opacity-0' : ''
+                              }`}
+                            >
+                              Aktiv
+                            </span>
+                          )}
+                        </div>
+                      </button>
+
+                      {onDeleteSubtree && (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPopoverState(null);
+                            onDeleteSubtree(entry.rootNodeId);
+                          }}
+                          aria-label={
+                            entry.depth === 0
+                              ? `Hauptchat „${entry.title}“ und alle Sub-Branches löschen`
+                              : `Branch „${entry.title}“ löschen`
+                          }
+                          title={
+                            entry.depth === 0
+                              ? 'Gesamten Hauptchat inkl. aller Sub-Branches in Folio & Gemini löschen'
+                              : 'Diesen Branch (und zugehörigen Gemini-Chat) löschen'
+                          }
+                          data-testid={`delete-entry-node-${entry.rootNodeId}`}
+                          className="absolute right-2 bottom-2 inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192030] text-slate-400 hover:bg-red-600 hover:text-white hover:border-red-600 transition-all shadow-xs opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              : layout.nodes.map((pNode: PositionedNode) => {
+              const { node } = pNode;
+              const isSelected = selectedNodeId === node.id || pNode.isActive;
+              const isBranchOrigin = branchParentId === node.id;
+              const snippet = deriveBranchLabel(node.content || '…', 76);
+              const resolvedColor = resolveNodeBranchColor(conversation, node.id);
+              const isDarkDoc =
+                typeof document !== 'undefined' &&
+                document.documentElement.classList.contains('dark');
+
+              const cardStyle = resolvedColor
+                ? {
+                    backgroundColor: isDarkDoc
+                      ? hexToRgba(resolvedColor.color, 0.16)
+                      : hexToRgba(resolvedColor.color, 0.78),
+                    borderColor: isSelected
+                      ? '#2563EB'
+                      : darkenHex(resolvedColor.color, isDarkDoc ? 0.75 : 0.72),
+                  }
+                : undefined;
+
+              const parentUserNode =
+                node.role === 'model' && node.parentId
+                  ? conversation.nodes[node.parentId]?.role === 'user'
+                    ? conversation.nodes[node.parentId]
+                    : null
+                  : null;
+              const hiddenUserTitle =
+                !showUserTiles && node.role === 'model'
+                  ? node.branchLabel?.trim() ||
+                    parentUserNode?.branchLabel?.trim() ||
+                    (parentUserNode?.sourceQuote?.trim()
+                      ? deriveBranchLabel(parentUserNode.sourceQuote, 32)
+                      : undefined) ||
+                    (parentUserNode ? deriveBranchLabel(parentUserNode.content, 32) : undefined) ||
+                    'Gemini'
+                  : null;
+
+              const isAltSelected = selectedTileSet.has(node.id);
+              const tileTokens = getNodeTokenCount(node);
+              const isMergeNode =
+                (node.mergeParentIds && node.mergeParentIds.length >= 2) ||
+                (!showUserTiles &&
+                  node.role === 'model' &&
+                  Boolean(parentUserNode?.mergeParentIds && parentUserNode.mergeParentIds.length >= 2));
+
+              const isProvHovered = activeProvenance?.targetNodeId === node.id;
+              const isProvSource =
+                Boolean(activeProvenance) &&
+                !isProvHovered &&
+                (activeProvenance!.sourceNodeIds.has(node.id) ||
+                  (!showUserTiles &&
+                    Boolean(parentUserNode && activeProvenance!.sourceNodeIds.has(parentUserNode.id))));
+              const isProvTarget =
+                Boolean(activeProvenance) &&
+                !isProvHovered &&
+                (activeProvenance!.outgoingNodeIds.has(node.id) ||
+                  (!showUserTiles &&
+                    Boolean(parentUserNode && activeProvenance!.outgoingNodeIds.has(parentUserNode.id))));
+              const isProvDimmed =
+                Boolean(activeProvenance) && !isProvHovered && !isProvSource && !isProvTarget;
+
+              const handleTileClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+                if (e.altKey) {
+                  e.preventDefault();
+                  handleAltSelectTile(node.id, e.shiftKey);
+                  return;
+                }
+                setPopoverState(null);
+                onSelectNode(node.id);
+              };
+
+              const handleTileDoubleClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+                if (e.altKey || e.shiftKey) return;
+                e.stopPropagation();
+                if (colorPrefs && onSetBranchColor && onRenameBranch) {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setPopoverState({
+                    nodeId: node.id,
+                    anchor: {
+                      x: rect.left + rect.width / 2,
+                      y: rect.bottom + 8,
+                    },
+                  });
+                }
+              };
+
+              return (
+                <div
+                  key={node.id}
+                  data-testid={`graph-node-${node.id}`}
+                  data-active={pNode.isOnActivePath ? 'true' : 'false'}
+                  data-abandoned={pNode.isAbandoned ? 'true' : 'false'}
+                  style={{
+                    transform: `translate3d(${pNode.x}px, ${pNode.y}px, 0)`,
+                    width: `${pNode.width}px`,
+                    height: `${pNode.height}px`,
+                  }}
+                  className={`absolute top-0 left-0 group transition-opacity ${
+                    isProvDimmed ? 'opacity-25' : 'opacity-100'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onMouseEnter={() => {
+                      if (isProvenanceMode) setHoveredProvenanceNodeId(node.id);
+                    }}
+                    onMouseLeave={() => {
+                      if (isProvenanceMode) setHoveredProvenanceNodeId(null);
+                    }}
+                    onClick={handleTileClick}
+                    onDoubleClick={handleTileDoubleClick}
+                    title="Klick: zum Chat · Doppelklick: Farbe & Titel · Alt+Klick: einzelne Kachel · Shift+Alt+Klick: Bereich"
+                    style={isAltSelected || isProvSource || isProvTarget ? undefined : cardStyle}
+                    aria-label={`${node.role === 'user' ? 'Du' : 'Gemini'}: ${
+                      node.branchLabel ? `${node.branchLabel} — ` : ''
+                    }${deriveBranchLabel(node.content, 40)}${
+                      pNode.isAbandoned ? ' (Abgebrochen)' : ''
+                    }`}
+                    aria-pressed={isSelected || isAltSelected}
+                    className={`w-full h-full text-left rounded-xl border px-3.5 py-2.5 flex flex-col justify-between transition-all focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                      isProvSource
+                        ? 'bg-emerald-50/95 dark:bg-emerald-950/55 border-emerald-500 ring-2 ring-emerald-500/45 shadow-md'
+                        : isProvTarget
+                          ? 'bg-amber-50/95 dark:bg-amber-950/50 border-amber-500 ring-2 ring-amber-500/40 shadow-md'
+                          : isAltSelected
+                            ? 'bg-violet-50/95 dark:bg-violet-950/55 border-violet-600 ring-2 ring-violet-500/45 shadow-sm'
+                            : isBranchOrigin
+                              ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-600 shadow-sm'
+                              : isSelected
+                                ? 'bg-white dark:bg-[#171E2E] border-blue-600 ring-2 ring-blue-600/20 shadow-sm'
+                                : pNode.isOnActivePath
+                                  ? 'bg-white dark:bg-[#151B28] border-blue-400/70 dark:border-blue-500/50'
+                                  : pNode.isAbandoned
+                                    ? 'bg-slate-50/90 dark:bg-[#11151E]/90 border-dashed border-amber-500/60 opacity-85 hover:opacity-100'
+                                    : 'bg-white/95 dark:bg-[#131823]/95 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    {/* Top Metadata Row (Zero-pill clean text) */}
+                    <div className="flex items-center justify-between gap-2 text-[11px] min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isAltSelected ? (
+                          <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white shrink-0">
+                            <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                          </span>
+                        ) : isMergeNode ? (
+                          <GitMerge
+                            className="h-3 w-3 text-violet-600 dark:text-violet-400 shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : resolvedColor ? (
+                          <span
+                            className="h-2.5 w-2.5 rounded-full shrink-0 border"
+                            style={{
+                              backgroundColor: resolvedColor.color,
+                              borderColor: darkenHex(resolvedColor.color, 0.65),
+                            }}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                        {hiddenUserTitle ? (
+                          <span className="font-display font-semibold truncate text-slate-900 dark:text-slate-100">
+                            {hiddenUserTitle}
+                          </span>
+                        ) : (
+                          <>
+                            <span
+                              className={`font-display font-semibold shrink-0 ${
+                                node.role === 'user'
+                                  ? 'text-slate-800 dark:text-slate-200'
+                                  : 'text-blue-700 dark:text-blue-400'
+                              }`}
+                            >
+                              {node.role === 'user' ? 'Du' : 'Gemini'}
+                            </span>
+                            {node.branchLabel && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                                  ·
+                                </span>
+                                <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+                                  {node.branchLabel}
+                                </span>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                        E{pNode.depth + 1}
+                      </span>
+                    </div>
+
+                    {/* Snippet Preview */}
+                    <p className="text-xs leading-snug text-slate-600 dark:text-slate-300 line-clamp-2 pr-6">
+                      {snippet}
+                    </p>
+
+                    {/* Footer Status Row */}
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 dark:text-slate-500 tabular-nums pr-6">
+                      <div className="flex items-center gap-1.5 truncate">
+                        {isProvSource && (
+                          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                            Quelle
+                          </span>
+                        )}
+                        {isProvTarget && (
+                          <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                            Ziel
+                          </span>
+                        )}
+                        {isMergeNode && !isProvSource && !isProvTarget && (
+                          <span className="text-violet-600 dark:text-violet-400 font-medium">
+                            Merge
+                          </span>
+                        )}
+                        {pNode.childCount > 1 && (
+                          <span className="text-blue-600 dark:text-blue-400 font-medium">
+                            {pNode.childCount} Verzweigungen
+                          </span>
+                        )}
+                        {pNode.isAbandoned && (
+                          <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                            <Ban className="h-2.5 w-2.5" aria-hidden="true" />
+                            <span>Abgebrochen</span>
+                          </span>
+                        )}
+                        {pNode.isActive && !pNode.isAbandoned && (
+                          <span className="text-blue-600 dark:text-blue-400 font-medium">
+                            Aktiv
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        title={`Geschätzte Tokens dieser Kachel: ~${tileTokens}`}
+                        className="font-mono text-[9.5px] text-slate-400 dark:text-slate-400 shrink-0"
+                      >
+                        ~{formatTokenCount(tileTokens)}t
+                      </span>
+                    </div>
+                  </button>
+
+                  {/* Quick Branch Action on Assistant Nodes (sibling to main button, never nested) */}
+                  {node.role === 'model' && (
+                    <button
+                      type="button"
+                      onClick={() => onStartBranchFrom(node.id)}
+                      aria-label={`Neuen Branch ab Knoten ${deriveBranchLabel(node.content, 24)} starten`}
+                      title="Neuen Branch ab hier starten"
+                      className={`absolute right-2 bottom-2 inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192030] text-blue-600 dark:text-blue-400 hover:bg-blue-600 hover:text-white hover:border-blue-600 transition-all shadow-xs ${
+                        isSelected
+                          ? 'opacity-100'
+                          : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                      }`}
+                    >
+                      <GitBranchPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+
+                  {/* Delete Action ONLY on Branch Entry Point Nodes ("Einstiegspunkte": Hauptbranch or Branch starts) */}
+                  {onDeleteSubtree && isBranchEntryNode(conversation, node.id) && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPopoverState(null);
+                        onDeleteSubtree(node.id);
+                      }}
+                      aria-label={
+                        node.parentId === null
+                          ? 'Gesamten Hauptchat und alle Sub-Branches löschen'
+                          : `Branch „${node.branchLabel || deriveBranchLabel(node.content, 24)}“ löschen`
+                      }
+                      title={
+                        node.parentId === null
+                          ? 'Gesamten Hauptchat inkl. aller Sub-Branches in Folio & Gemini löschen'
+                          : 'Diesen Branch (und zugehörigen Gemini-Chat) löschen'
+                      }
+                      data-testid={`delete-graph-node-${node.id}`}
+                      className={`absolute ${
+                        node.role === 'model' ? 'right-9 bottom-2' : 'right-2 bottom-2'
+                      } inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192030] text-slate-400 hover:bg-red-600 hover:text-white hover:border-red-600 transition-all shadow-xs opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Unified Bottom Bar: Stats Pill (left, truncates cleanly) + Zoom Controls (right) — never overlaps! */}
+      {layout.nodes.length > 0 && (
+        <div className="pointer-events-none absolute bottom-3 inset-x-3 z-20 flex items-end justify-between gap-2">
+          <div className="min-w-0 truncate rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white/90 dark:bg-[#141821]/90 px-3 py-1.5 text-[11px] text-slate-600 dark:text-slate-300 backdrop-blur-sm tabular-nums flex items-center gap-2">
+            <span className="shrink-0">{stats.totalNodes} Knoten</span>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700 shrink-0">
+              ·
+            </span>
+            <span className="shrink-0">
+              {stats.branchCount} {stats.branchCount === 1 ? 'Branch' : 'Branches'}
+            </span>
+            <span aria-hidden="true" className="hidden sm:inline text-slate-300 dark:text-slate-700 shrink-0">
+              ·
+            </span>
+            <span className="hidden sm:inline shrink-0">Tiefe {stats.maxDepth}</span>
+            {stats.abandonedCount > 0 && (
+              <>
+                <span aria-hidden="true" className="hidden md:inline text-slate-300 dark:text-slate-700 shrink-0">
+                  ·
+                </span>
+                <span className="hidden md:inline text-amber-700 dark:text-amber-400 truncate">
+                  {stats.abandonedCount} abgebrochen
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="pointer-events-auto shrink-0 inline-flex items-center gap-0.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#141821]/95 p-1 shadow-xs backdrop-blur-sm">
+            <button
+              type="button"
+              onClick={() => zoomStep(-1)}
+              aria-label="Herauszoomen"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              <Minus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <span className="w-11 text-center font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+              {Math.round(transform.scale * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={() => zoomStep(1)}
+              aria-label="Hineinzoomen"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <div className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={focusActiveNode}
+              aria-label="Aktiven Knoten zentrieren"
+              title="Aktiven Knoten fokussieren"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={fitToView}
+              aria-label="Gesamten Baum einpassen"
+              title="Gesamten Baum einpassen"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Multi-Selection & Branch Merge Bar (Alt+Click on tiles) */}
+      {selectedTileIds.length > 0 && mergePreview && onCreateMergedBranch && (
+        <div
+          data-testid="branch-merge-bar"
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+          className="absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-2 max-w-[calc(100%-24px)]"
+        >
+          {isMergePanelOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!mergePrompt.trim()) return;
+                onCreateMergedBranch(selectedTileIds, mergePrompt.trim(), {
+                  branchLabel: mergeLabel.trim() || undefined,
+                  includeSummary: mergeIncludeSummary,
+                });
+                setSelectedTileIds([]);
+                setLastAltAnchorId(null);
+                setIsMergePanelOpen(false);
+                setMergePrompt('');
+                setMergeLabel('');
+                setMergeIncludeSummary(true);
+              }}
+              className="w-[340px] max-w-[calc(100vw-32px)] rounded-2xl border border-violet-200 dark:border-violet-800/80 bg-white/98 dark:bg-[#151A25]/98 shadow-2xl p-3.5 space-y-2.5 text-xs backdrop-blur-md"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-display font-semibold text-slate-900 dark:text-slate-100">
+                  <GitMerge className="h-4 w-4 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+                  <span>
+                    Neuer Merge-Branch ({mergePreview.branchGroups.length}{' '}
+                    {mergePreview.branchGroups.length === 1 ? 'Zweig' : 'Zweige'})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsMergePanelOpen(false)}
+                  aria-label="Merge-Fenster schließen"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              {mergePreview.exceedsHalfContext && (
+                <div className="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                  Auswahl überschreitet 50 % des Kontextfensters (~
+                  {formatTokenCount(mergePreview.totalSelectedTokens)} Tokens) – Zweige werden
+                  automatisch als kompakte Summaries zusammengeführt.
+                </div>
+              )}
+
+              <input
+                type="text"
+                value={mergeLabel}
+                onChange={(e) => setMergeLabel(e.target.value)}
+                placeholder="Optionaler Titel für Merge-Zweig..."
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-violet-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
+              />
+
+              <label className="flex items-start gap-2 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-2.5 py-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={mergeIncludeSummary}
+                  onChange={(e) => setMergeIncludeSummary(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer shrink-0"
+                />
+                <span className="text-[11px] leading-snug text-slate-700 dark:text-slate-300">
+                  {mergePreview.exceedsHalfContext ? (
+                    <>
+                      <strong className="font-medium">Zweig-Summaries mitgeben (&gt;50 %)</strong> –
+                      komprimierte Zusammenfassungen der gewählten Zweige
+                    </>
+                  ) : (
+                    <>
+                      <strong className="font-medium">Kompletten Chat-Kontext mitgeben</strong> –
+                      alle ausgewählten Chats vollständig (ungekürzt, ≤50 %)
+                    </>
+                  )}
+                </span>
+              </label>
+
+              <textarea
+                rows={3}
+                value={mergePrompt}
+                onChange={(e) => setMergePrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
+                placeholder="Frage für den zusammengeführten neuen Chat..."
+                autoFocus
+                className="w-full resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/70 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-violet-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none leading-relaxed"
+              />
+
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setIsMergePanelOpen(false)}
+                  className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="submit"
+                  disabled={!mergePrompt.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-violet-700 disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  <Send className="h-3 w-3" aria-hidden="true" />
+                  <span>Neuen Merge-Chat starten</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Compact Selection Pill Bar */}
+          <div className="inline-flex items-center gap-2 rounded-full border border-violet-300/90 dark:border-violet-700/80 bg-white/95 dark:bg-[#151A25]/95 pl-3.5 pr-1.5 py-1.5 text-xs shadow-lg backdrop-blur-md">
+            <GitMerge className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400 shrink-0" aria-hidden="true" />
+            <span className="font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap tabular-nums">
+              {selectedTileIds.length} {selectedTileIds.length === 1 ? 'Kachel' : 'Kacheln'}
+            </span>
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+            <span
+              className={`font-mono text-[11px] whitespace-nowrap tabular-nums ${
+                mergePreview.exceedsHalfContext
+                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+              title={`Summe: ~${mergePreview.totalSelectedTokens} Tokens (${mergePreview.contextUsagePercent.toFixed(1)} % des Kontextfensters)`}
+            >
+              ~{formatTokenCount(mergePreview.totalSelectedTokens)}t ({mergePreview.contextUsagePercent.toFixed(1)}%)
+            </span>
+            {mergePreview.exceedsHalfContext && (
+              <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap">
+                Auto-Summary
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsMergePanelOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded-full bg-violet-600 px-3 py-1 text-[11px] font-medium text-white hover:bg-violet-700 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <span>Zusammenführen</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedTileIds([]);
+                setLastAltAnchorId(null);
+                setIsMergePanelOpen(false);
+              }}
+              aria-label="Auswahl aufheben"
+              title="Auswahl aufheben"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tile Click Popup: 5 Recent/Default Colors + 6th Palette Circle + Scope Toggle + Custom Title */}
+      {popoverState &&
+        colorPrefs &&
+        onSetBranchColor &&
+        onChangeDefaultColorScope &&
+        onDeleteSavedColor &&
+        onRenameBranch &&
+        conversation.nodes[popoverState.nodeId] && (() => {
+          const clickedNode = conversation.nodes[popoverState.nodeId];
+          const parentUser =
+            !showUserTiles && clickedNode.role === 'model' && clickedNode.parentId
+              ? conversation.nodes[clickedNode.parentId]?.role === 'user'
+                ? conversation.nodes[clickedNode.parentId]
+                : null
+              : null;
+          const titleTargetId = parentUser
+            ? parentUser.id
+            : findBranchRootForNode(conversation, popoverState.nodeId) ?? popoverState.nodeId;
+          const titleTargetNode = conversation.nodes[titleTargetId] ?? clickedNode;
+          const resolved = resolveNodeBranchColor(conversation, popoverState.nodeId);
+          return (
+            <NodeColorTitlePopover
+              anchor={popoverState.anchor}
+              currentTitle={titleTargetNode.branchLabel ?? ''}
+              currentColor={resolved?.color ?? null}
+              hasOwnColor={Boolean(resolved)}
+              colorPrefs={colorPrefs}
+              onApplyColor={(color, scope, persistAsDefault) =>
+                onSetBranchColor(popoverState.nodeId, color, scope, persistAsDefault)
+              }
+              onChangeDefaultScope={(scope) =>
+                onChangeDefaultColorScope(scope, popoverState.nodeId)
+              }
+              onDeleteSavedColor={onDeleteSavedColor}
+              onSaveTitle={(title) => onRenameBranch(titleTargetId, title)}
+              onClose={() => setPopoverState(null)}
+            />
+          );
+        })()}
+    </section>
+  );
+}

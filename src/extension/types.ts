@@ -1,0 +1,290 @@
+import type { PortalClipRect, PortalViewportRect } from '../utils/portalGeometry';
+
+export type { PortalClipRect, PortalViewportRect };
+
+export interface ScrapedGeminiMessage {
+  role: 'user' | 'model';
+  content: string;
+}
+
+export interface ScrapedGeminiChat {
+  chatId: string | null;
+  chatUrl: string;
+  title: string;
+  messages: ScrapedGeminiMessage[];
+  scrapedAt: number;
+}
+
+export interface GeminiPromptAttachment {
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
+export interface SendPromptToGeminiPayload {
+  requestId: string;
+  /** Existing Gemini chat ID to continue, or null if starting a brand-new Gemini chat */
+  targetGeminiChatId: string | null;
+  /** True when starting a new branch (forces clicking "New Chat" in Gemini) */
+  isNewBranch: boolean;
+  /** Full prompt text to send to Gemini (may include branch context summary) */
+  promptText: string;
+  /** When true, prefer clicking Gemini's native <follow-up> suggestion button if visible */
+  preferNativeFollowUpChip?: boolean;
+  /** Optional files/images to attach into Gemini's composer before sending */
+  attachments?: GeminiPromptAttachment[];
+  /** Conversation ID in Folio Chat */
+  convId: string;
+  /** User node ID in Folio Chat */
+  userNodeId: string;
+  /** Placeholder model node ID in Folio Chat */
+  assistantNodeId: string;
+}
+
+export type RegenerateMode =
+  | 'refresh'
+  | 'longer'
+  | 'shorter'
+  | 'simpler'
+  | 'casual'
+  | 'professional';
+
+export type GeminiResponseAction = 'double_check' | 'export_docs' | 'draft_gmail';
+
+export interface GeminiModelOption {
+  id: string;
+  label: string;
+  description?: string;
+  active: boolean;
+  locked?: boolean;
+}
+
+export interface GeminiThinkingLevelOption {
+  id: string;
+  label: string;
+  description?: string;
+  active: boolean;
+}
+
+export interface GeminiToolOption {
+  id: string;
+  label: string;
+  active: boolean;
+}
+
+export interface GeminiUiState {
+  activeModelLabel: string;
+  models: GeminiModelOption[];
+  thinkingLevels?: GeminiThinkingLevelOption[];
+  activeThinkingLevelLabel?: string;
+  tools: GeminiToolOption[];
+  hasToolsDrawer?: boolean;
+}
+
+export interface RegenerateGeminiResponsePayload {
+  requestId: string;
+  /** Existing Gemini chat ID containing the response to regenerate */
+  targetGeminiChatId: string | null;
+  /** 0-based index of the target model-response turn inside this Gemini chat */
+  modelTurnIndex: number;
+  /** 0-based index of the paired user-query turn inside this Gemini chat */
+  userTurnIndex: number;
+  /** Which native Gemini `<regenerate-button>` menu option to execute (default: 'refresh') */
+  mode?: RegenerateMode;
+  /** Fallback prompt text only if the turn does not exist in Gemini yet */
+  fallbackPromptText: string;
+  convId: string;
+  userNodeId: string;
+  assistantNodeId: string;
+}
+
+export interface EditGeminiPromptPayload {
+  requestId: string;
+  /** Existing Gemini chat ID containing the user prompt to edit in-place */
+  targetGeminiChatId: string | null;
+  /** 0-based index of the target user-query turn inside this Gemini chat */
+  userTurnIndex: number;
+  /** 0-based index of the paired model-response turn inside this Gemini chat */
+  modelTurnIndex: number;
+  /** Updated prompt text to write into Gemini's native edit box */
+  newPromptText: string;
+  /** Fallback prompt text (with optional branch summary) if chat is not yet in Gemini */
+  fallbackPromptText: string;
+  convId: string;
+  userNodeId: string;
+  assistantNodeId: string;
+}
+
+export type PendingGeminiAction =
+  | {
+      kind?: 'send';
+      payload: SendPromptToGeminiPayload;
+      createdAt: number;
+    }
+  | {
+      kind: 'regenerate';
+      payload: RegenerateGeminiResponsePayload;
+      createdAt: number;
+    }
+  | {
+      kind: 'edit';
+      payload: EditGeminiPromptPayload;
+      createdAt: number;
+    };
+
+/** Messages sent FROM the Folio Chat iframe TO the Gemini content script */
+export type FolioToContentMessage =
+  | { source: 'folio-ui'; type: 'FOLIO_READY' }
+  | { source: 'folio-ui'; type: 'FOLIO_CLOSE_OVERLAY' }
+  | { source: 'folio-ui'; type: 'FOLIO_REQUEST_SYNC' }
+  | { source: 'folio-ui'; type: 'FOLIO_SEND_PROMPT'; payload: SendPromptToGeminiPayload }
+  | { source: 'folio-ui'; type: 'FOLIO_REGENERATE_RESPONSE'; payload: RegenerateGeminiResponsePayload }
+  | { source: 'folio-ui'; type: 'FOLIO_EDIT_PROMPT'; payload: EditGeminiPromptPayload }
+  | { source: 'folio-ui'; type: 'FOLIO_STOP_GENERATION'; requestId?: string }
+  | { source: 'folio-ui'; type: 'FOLIO_OPEN_GEMINI_CHAT'; chatId: string; closeOverlay?: boolean }
+  | { source: 'folio-ui'; type: 'FOLIO_NEW_GEMINI_CHAT' }
+  | { source: 'folio-ui'; type: 'FOLIO_DELETE_GEMINI_CHATS'; chatIds: string[] }
+  | { source: 'folio-ui'; type: 'FOLIO_RENAME_GEMINI_CHAT'; chatId: string; newTitle: string }
+  | { source: 'folio-ui'; type: 'FOLIO_PIN_GEMINI_CHAT'; chatId: string }
+  | { source: 'folio-ui'; type: 'FOLIO_TOGGLE_DICTATION'; active: boolean }
+  | { source: 'folio-ui'; type: 'FOLIO_REQUEST_UI_STATE' }
+  | { source: 'folio-ui'; type: 'FOLIO_REQUEST_TOOLS' }
+  | { source: 'folio-ui'; type: 'FOLIO_SELECT_MODEL'; modelLabel: string }
+  | { source: 'folio-ui'; type: 'FOLIO_SELECT_THINKING_LEVEL'; thinkingLevelLabel: string }
+  | { source: 'folio-ui'; type: 'FOLIO_TOGGLE_TOOL'; toolLabel: string }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_TOGGLE_TTS';
+      targetGeminiChatId: string | null;
+      modelTurnIndex: number;
+      nodeId: string;
+    }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_RESPONSE_ACTION';
+      targetGeminiChatId: string | null;
+      modelTurnIndex: number;
+      action: GeminiResponseAction;
+    }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_HYDRATE_CANVAS';
+      targetGeminiChatId?: string | null;
+      title?: string;
+    }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_FETCH_MEDIA';
+      requestId: string;
+      url: string;
+      targetGeminiChatId?: string | null;
+    }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_FEEDBACK_RESPONSE';
+      targetGeminiChatId: string | null;
+      modelTurnIndex: number;
+      feedback: 'good' | 'bad';
+    }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_PORTAL_SYNC';
+      portalId: string;
+      frameUrl: string;
+      title: string;
+      rect: PortalViewportRect | null;
+      clipRect?: PortalClipRect | null;
+      fullscreen?: boolean;
+      reloadKey?: number;
+    }
+  | {
+      source: 'folio-ui';
+      type: 'FOLIO_PORTAL_REMOVE';
+      portalId: string;
+    };
+
+/** Messages sent FROM the Gemini content script TO the Folio Chat iframe */
+export type ContentToFolioMessage =
+  | { source: 'folio-content'; type: 'GEMINI_CONTEXT_SYNC'; chat: ScrapedGeminiChat }
+  | { source: 'folio-content'; type: 'GEMINI_UI_STATE'; state: GeminiUiState }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_TTS_STATE';
+      nodeId: string;
+      playing: boolean;
+      error?: string;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_ACTION_STATUS';
+      message: string;
+      ok: boolean;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_MEDIA_RESULT';
+      requestId: string;
+      url: string;
+      dataUrl?: string;
+      mimeType?: string;
+      error?: string;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_STREAM_STOPPED';
+      requestId?: string;
+      geminiChatId: string | null;
+      geminiChatUrl: string;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_DICTATION_STATE';
+      active: boolean;
+      error?: string;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_DICTATION_TEXT';
+      text: string;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_DELETE_STATUS';
+      deletedCount: number;
+      totalCount: number;
+      done: boolean;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_RESUME_STREAM';
+      requestId: string;
+      convId: string;
+      userNodeId: string;
+      assistantNodeId: string;
+    }
+  | { source: 'folio-content'; type: 'GEMINI_STREAM_STATUS'; requestId: string; status: 'navigating' | 'creating_branch' | 'sending' | 'thinking' | 'streaming' }
+  | { source: 'folio-content'; type: 'GEMINI_STREAM_CHUNK'; requestId: string; text: string; geminiChatId?: string | null }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_STREAM_DONE';
+      requestId: string;
+      finalText: string;
+      geminiChatId: string | null;
+      geminiChatUrl: string;
+    }
+  | {
+      source: 'folio-content';
+      type: 'GEMINI_STREAM_ERROR';
+      requestId: string;
+      error: string;
+      partialText?: string;
+      geminiChatId?: string | null;
+    };
+
+export const CHROME_STORAGE_KEYS = {
+  CONVERSATIONS: 'folio_chat_conversations_v1',
+  THEME: 'folio_chat_theme_v1',
+  SIDEBAR_COLLAPSED: 'folio_chat_sidebar_collapsed_v1',
+  PENDING_ACTION: 'folio_pending_gemini_action_v1',
+  COLOR_PREFS: 'folio_branch_color_prefs_v1',
+} as const;

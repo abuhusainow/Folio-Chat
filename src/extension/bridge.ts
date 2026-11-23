@@ -1,0 +1,363 @@
+import { getChromeApi } from './chromeApi';
+import type {
+  ContentToFolioMessage,
+  EditGeminiPromptPayload,
+  FolioToContentMessage,
+  GeminiResponseAction,
+  PortalClipRect,
+  PortalViewportRect,
+  RegenerateGeminiResponsePayload,
+  SendPromptToGeminiPayload,
+} from './types';
+
+/**
+ * Returns true when Folio Chat is running inside the Chrome Extension
+ * (embedded as the Gemini overlay iframe).
+ */
+export function isExtensionMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('extension') === '1') return true;
+  if (window.location.protocol === 'chrome-extension:') return true;
+  return Boolean(getChromeApi()?.runtime?.id && window.parent !== window);
+}
+
+/**
+ * Sends a typed message from the Folio Chat iframe up to the Gemini content script.
+ */
+export function postToGeminiContent(message: FolioToContentMessage): void {
+  if (typeof window === 'undefined' || window.parent === window) return;
+  try {
+    window.parent.postMessage(message, 'https://gemini.google.com');
+  } catch {
+    // Fallback if parent origin differs during local preview
+    window.parent.postMessage(message, '*');
+  }
+}
+
+export function subscribeToGeminiContent(
+  handler: (msg: ContentToFolioMessage) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  const listener = (event: MessageEvent) => {
+    const data = event.data as Partial<ContentToFolioMessage> | null;
+    if (!data || typeof data !== 'object' || data.source !== 'folio-content') {
+      return;
+    }
+    handler(data as ContentToFolioMessage);
+  };
+
+  window.addEventListener('message', listener);
+  return () => window.removeEventListener('message', listener);
+}
+
+export function requestCloseFolioOverlay(): void {
+  postToGeminiContent({ source: 'folio-ui', type: 'FOLIO_CLOSE_OVERLAY' });
+}
+
+export function requestGeminiSync(): void {
+  postToGeminiContent({ source: 'folio-ui', type: 'FOLIO_REQUEST_SYNC' });
+}
+
+export function notifyFolioReady(): void {
+  postToGeminiContent({ source: 'folio-ui', type: 'FOLIO_READY' });
+}
+
+export function sendPromptThroughGemini(payload: SendPromptToGeminiPayload): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_SEND_PROMPT',
+    payload,
+  });
+}
+
+export function regenerateGeminiResponseNative(payload: RegenerateGeminiResponsePayload): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_REGENERATE_RESPONSE',
+    payload,
+  });
+}
+
+export function editGeminiPromptNative(payload: EditGeminiPromptPayload): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_EDIT_PROMPT',
+    payload,
+  });
+}
+
+export function stopGeminiGeneration(requestId?: string): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_STOP_GENERATION',
+    requestId,
+  });
+}
+
+export function openGeminiChatInNativeUI(chatId: string, closeOverlay = true): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_OPEN_GEMINI_CHAT',
+    chatId,
+    closeOverlay,
+  });
+}
+
+export function startNewGeminiChatNative(): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_NEW_GEMINI_CHAT',
+  });
+}
+
+export function renameGeminiChatNative(chatId: string, newTitle: string): void {
+  if (!chatId || !newTitle.trim()) return;
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_RENAME_GEMINI_CHAT',
+    chatId,
+    newTitle: newTitle.trim(),
+  });
+}
+
+export function pinGeminiChatNative(chatId: string): void {
+  if (!chatId) return;
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_PIN_GEMINI_CHAT',
+    chatId,
+  });
+}
+
+export function requestGeminiUiState(): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_REQUEST_UI_STATE',
+  });
+}
+
+export function requestGeminiToolsDiscovery(): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_REQUEST_TOOLS',
+  });
+}
+
+export function selectGeminiModelNative(modelLabel: string): void {
+  if (!modelLabel.trim()) return;
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_SELECT_MODEL',
+    modelLabel: modelLabel.trim(),
+  });
+}
+
+export function selectGeminiThinkingLevelNative(thinkingLevelLabel: string): void {
+  if (!thinkingLevelLabel.trim()) return;
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_SELECT_THINKING_LEVEL',
+    thinkingLevelLabel: thinkingLevelLabel.trim(),
+  });
+}
+
+export function toggleGeminiToolNative(toolLabel: string): void {
+  if (!toolLabel.trim()) return;
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_TOGGLE_TOOL',
+    toolLabel: toolLabel.trim(),
+  });
+}
+
+export function toggleGeminiTtsNative(
+  targetGeminiChatId: string | null,
+  modelTurnIndex: number,
+  nodeId: string
+): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_TOGGLE_TTS',
+    targetGeminiChatId,
+    modelTurnIndex,
+    nodeId,
+  });
+}
+
+export function triggerGeminiResponseActionNative(
+  targetGeminiChatId: string | null,
+  modelTurnIndex: number,
+  action: GeminiResponseAction
+): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_RESPONSE_ACTION',
+    targetGeminiChatId,
+    modelTurnIndex,
+    action,
+  });
+}
+
+export function requestHydrateCanvasApp(options?: {
+  targetGeminiChatId?: string | null;
+  title?: string;
+}): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_HYDRATE_CANVAS',
+    targetGeminiChatId: options?.targetGeminiChatId ?? null,
+    title: options?.title,
+  });
+}
+
+export function deleteGeminiChatsInBackground(chatIds: string[]): void {
+  const unique = Array.from(new Set(chatIds.filter(Boolean)));
+  if (unique.length === 0) return;
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_DELETE_GEMINI_CHATS',
+    chatIds: unique,
+  });
+}
+
+export function toggleGeminiDictationBridge(active: boolean): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_TOGGLE_DICTATION',
+    active,
+  });
+}
+
+export function sendGeminiFeedbackNative(
+  targetGeminiChatId: string | null,
+  modelTurnIndex: number,
+  feedback: 'good' | 'bad'
+): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_FEEDBACK_RESPONSE',
+    targetGeminiChatId,
+    modelTurnIndex,
+    feedback,
+  });
+}
+
+export function syncNativePortalFrame(payload: {
+  portalId: string;
+  frameUrl: string;
+  title: string;
+  rect: PortalViewportRect | null;
+  clipRect?: PortalClipRect | null;
+  fullscreen?: boolean;
+  reloadKey?: number;
+}): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_PORTAL_SYNC',
+    ...payload,
+  });
+}
+
+export function removeNativePortalFrame(portalId: string): void {
+  postToGeminiContent({
+    source: 'folio-ui',
+    type: 'FOLIO_PORTAL_REMOVE',
+    portalId,
+  });
+}
+
+interface MediaCacheEntry {
+  dataUrl: string;
+  mimeType: string;
+}
+
+const mediaDataCache = new Map<string, MediaCacheEntry>();
+const inflightMediaRequests = new Map<string, Promise<MediaCacheEntry | null>>();
+
+/**
+ * Fetches authenticated Gemini/Google media (`blob:` from `gemini.google.com` or
+ * cookie-gated `googleusercontent.com` / `google.com` AI images, GIFs, uploaded previews,
+ * Veo videos, audio) via the content script + MV3 background service worker so media
+ * never breaks with 403/CORP errors inside the `chrome-extension://` overlay iframe.
+ */
+export function fetchMediaViaExtension(
+  url: string,
+  options?: { forceRefresh?: boolean; targetGeminiChatId?: string | null }
+): Promise<MediaCacheEntry | null> {
+  if (typeof window === 'undefined' || !url || url.startsWith('data:')) {
+    return Promise.resolve(null);
+  }
+  if (options?.forceRefresh) {
+    mediaDataCache.delete(url);
+  } else {
+    const cached = mediaDataCache.get(url);
+    if (cached) return Promise.resolve(cached);
+  }
+
+  const existingPromise = inflightMediaRequests.get(url);
+  if (existingPromise && !options?.forceRefresh) return existingPromise;
+
+  const promise = new Promise<MediaCacheEntry | null>((resolve) => {
+    const requestId = `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      window.clearTimeout(timeoutId);
+      if (inflightMediaRequests.get(url) === promise) {
+        inflightMediaRequests.delete(url);
+      }
+    };
+
+    const finish = (entry: MediaCacheEntry | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (entry) {
+        // Keep cache bounded (max 80 entries)
+        if (mediaDataCache.size >= 80) {
+          const firstKey = mediaDataCache.keys().next().value;
+          if (firstKey) mediaDataCache.delete(firstKey);
+        }
+        mediaDataCache.set(url, entry);
+      }
+      resolve(entry);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as Partial<ContentToFolioMessage> | null;
+      if (
+        !data ||
+        data.source !== 'folio-content' ||
+        data.type !== 'GEMINI_MEDIA_RESULT' ||
+        data.requestId !== requestId
+      ) {
+        return;
+      }
+      if (data.dataUrl) {
+        finish({
+          dataUrl: data.dataUrl,
+          mimeType: data.mimeType || 'application/octet-stream',
+        });
+      } else {
+        finish(null);
+      }
+    };
+
+    const timeoutId = window.setTimeout(() => finish(null), 15_000);
+    window.addEventListener('message', onMessage);
+
+    postToGeminiContent({
+      source: 'folio-ui',
+      type: 'FOLIO_FETCH_MEDIA',
+      requestId,
+      url,
+      targetGeminiChatId: options?.targetGeminiChatId ?? null,
+    });
+  });
+
+  inflightMediaRequests.set(url, promise);
+  return promise;
+}

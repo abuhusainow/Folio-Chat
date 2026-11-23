@@ -1,0 +1,83 @@
+{
+  "manifest_version": 3,
+  "name": "Folio Chat for Gemini",
+  "version": "1.0.0",
+  "description": "Verwandelt Gemini in einen verzweigten Folio-Chat-Workspace: Jeder Branch startet einen eigenen Gemini-Chat, der im Hintergrund automatisch verbunden und im 2D-Baum getrackt wird.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.usercontent.goog/*",
+    "https://*.ggpht.com/*",
+    "https://*.googleapis.com/*",
+    "https://*.google.com/*",
+    "https://*.gstatic.com/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Folio Chat in Gemini umschalten (Alt+F)",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "mainWorld.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "sandbox": {
+    "pages": [
+      "sandbox.html"
+    ]
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; frame-src 'self' https: blob: data:",
+    "sandbox": "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads allow-pointer-lock; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob: data:; style-src 'self' 'unsafe-inline' https: data: blob:; img-src * data: blob:; font-src * data: blob: https:; connect-src * data: blob: https:; media-src * data: blob:; frame-src 'self' https: blob: data:; child-src 'self' https: blob: data:; worker-src 'self' blob: data:;"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "index.html",
+        "sandbox.html",
+        "assets/*",
+        "icons/*"
+      ],
+      "matches": [
+        "https://gemini.google.com/*"
+      ]
+    }
+  ]
+}

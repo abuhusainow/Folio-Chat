@@ -1,0 +1,2396 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  resolveIntelligencePreset,
+  type BranchColorScope,
+  type ChatAttachment,
+  type ContextMode,
+  type Conversation,
+  type DraftBranchState,
+  type IntelligencePresetId,
+  type QueuedBranchItem,
+  type WorkspaceViewMode,
+} from './types/chat';
+import { createSeedConversations } from './data/seedChats';
+import {
+  addNode,
+  createEmptyConversation,
+  deleteSubtree,
+  findBranchRootForNode,
+  getChildren,
+  getDeepestLeaf,
+  getPathToNode,
+  isBranchEntryNode,
+  toggleBranchAbandoned,
+  updateNode,
+} from './utils/treeOps';
+import {
+  CLEAR_COLOR_SENTINEL,
+  loadColorPrefsAsync,
+  loadColorPrefsSync,
+  recordUsedColor,
+  removeSavedColor,
+  resolveNodeBranchColor,
+  saveColorPrefs,
+  type BranchColorPrefs,
+} from './utils/branchColors';
+import { buildSmartBranchContext, estimateTokens } from './utils/contextBuilder';
+import { buildMergedBranchContext } from './utils/mergeContext';
+import {
+  attachGeminiChatIdToNodes,
+  collectLinkedGeminiChatIds,
+  findBranchGeminiChatId,
+  formatBranchPromptForGemini,
+  pruneDeletedSubtreeGeminiChats,
+  resolveGeminiBranchTarget,
+  syncScrapedGeminiChat,
+} from './utils/geminiSync';
+import {
+  deleteGeminiChatsInBackground,
+  editGeminiPromptNative,
+  isExtensionMode,
+  notifyFolioReady,
+  openGeminiChatInNativeUI,
+  pinGeminiChatNative,
+  regenerateGeminiResponseNative,
+  renameGeminiChatNative,
+  requestCloseFolioOverlay,
+  requestGeminiSync,
+  requestGeminiToolsDiscovery,
+  requestGeminiUiState,
+  selectGeminiModelNative,
+  selectGeminiThinkingLevelNative,
+  sendGeminiFeedbackNative,
+  sendPromptThroughGemini,
+  startNewGeminiChatNative,
+  stopGeminiGeneration,
+  subscribeToGeminiContent,
+  toggleGeminiDictationBridge,
+  toggleGeminiToolNative,
+  toggleGeminiTtsNative,
+  triggerGeminiResponseActionNative,
+} from './extension/bridge';
+import { hasChromeStorage, storageGet, storageSet } from './extension/chromeApi';
+import {
+  CHROME_STORAGE_KEYS,
+  type GeminiResponseAction,
+  type GeminiUiState,
+  type RegenerateMode,
+  type ScrapedGeminiChat,
+} from './extension/types';
+import { Sidebar } from './components/Sidebar';
+import { WorkspaceHeader } from './components/WorkspaceHeader';
+import { ChatPanel } from './components/ChatPanel';
+import { FolioColumnsView } from './components/FolioColumnsView';
+import { BranchGraph2D } from './components/BranchGraph2D';
+import { NodeInspector } from './components/NodeInspector';
+import { FloatingGraphWindow } from './components/FloatingGraphWindow';
+import { SelectionBranchPopover } from './components/SelectionBranchPopover';
+import { BranchQueueTray } from './components/BranchQueueTray';
+import {
+  loadBranchHighlightVisibility,
+  saveBranchHighlightVisibility,
+  type BranchHighlightVisibility,
+} from './utils/branchHighlights';
+
+const STORAGE_KEY = 'folio_chat_conversations_v1';
+const THEME_STORAGE_KEY = 'folio_chat_theme_v1';
+const SIDEBAR_COLLAPSED_KEY = 'folio_chat_sidebar_collapsed_v1';
+const SPLIT_RATIO_KEY = 'folio_chat_split_ratio_v1';
+
+function sanitizeConversations(rawList: unknown): Conversation[] | null {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  const cleaned: Conversation[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const conv = item as Partial<Conversation>;
+    if (typeof conv.id !== 'string' || !conv.id) continue;
+    if (!conv.nodes || typeof conv.nodes !== 'object') continue;
+
+    const validNodes: Conversation['nodes'] = {};
+    for (const [nodeId, rawNode] of Object.entries(conv.nodes)) {
+      if (!rawNode || typeof rawNode !== 'object') continue;
+      if (typeof rawNode.id !== 'string' || (rawNode.role !== 'user' && rawNode.role !== 'model')) {
+        continue;
+      }
+      validNodes[nodeId] = {
+        ...rawNode,
+        parentId: typeof rawNode.parentId === 'string' ? rawNode.parentId : null,
+        content: typeof rawNode.content === 'string' ? rawNode.content : '',
+        createdAt: typeof rawNode.createdAt === 'number' ? rawNode.createdAt : Date.now(),
+      };
+    }
+
+    const rootIds = Array.isArray(conv.rootIds)
+      ? conv.rootIds.filter((id): id is string => typeof id === 'string' && Boolean(validNodes[id]))
+      : [];
+
+    const activeNodeId =
+      typeof conv.activeNodeId === 'string' && validNodes[conv.activeNodeId]
+        ? conv.activeNodeId
+        : rootIds[0] ?? null;
+
+    const preset = resolveIntelligencePreset(conv.presetId, conv.model);
+
+    cleaned.push({
+      id: conv.id,
+      title: typeof conv.title === 'string' && conv.title.trim() ? conv.title : 'Neuer Chat',
+      createdAt: typeof conv.createdAt === 'number' ? conv.createdAt : Date.now(),
+      updatedAt: typeof conv.updatedAt === 'number' ? conv.updatedAt : Date.now(),
+      rootIds,
+      nodes: validNodes,
+      activeNodeId,
+      model: preset.model,
+      presetId: preset.id,
+      contextMode: conv.contextMode === 'full' ? 'full' : 'compact',
+      rootGeminiChatId:
+        typeof conv.rootGeminiChatId === 'string' ? conv.rootGeminiChatId : undefined,
+      linkedGeminiChatIds: Array.isArray(conv.linkedGeminiChatIds)
+        ? conv.linkedGeminiChatIds.filter((id): id is string => typeof id === 'string' && Boolean(id))
+        : undefined,
+      pinned: Boolean(conv.pinned) || undefined,
+    });
+  }
+
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function loadInitialConversations(): Conversation[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      const valid = sanitizeConversations(parsed);
+      if (valid) return valid;
+    }
+  } catch {
+    // Fall back to deterministic seed conversation
+  }
+  return createSeedConversations();
+}
+
+function getInitialViewMode(): WorkspaceViewMode {
+  return 'chat';
+}
+
+export default function App() {
+  const [conversations, setConversations] = useState<Conversation[]>(loadInitialConversations);
+  const [activeConversationId, setActiveConversationId] = useState<string>(
+    () => loadInitialConversations()[0]?.id ?? ''
+  );
+  const [viewMode, setViewMode] = useState<WorkspaceViewMode>(getInitialViewMode);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [isFloatingGraphOpen, setIsFloatingGraphOpen] = useState(false);
+  const [branchParentId, setBranchParentId] = useState<string | null>(null);
+  const [branchQuote, setBranchQuote] = useState<string | undefined>(undefined);
+  const [inlineQuote, setInlineQuote] = useState<{ nodeId: string; text: string } | null>(null);
+  const [draftBranch, setDraftBranch] = useState<DraftBranchState | null>(null);
+  const [queuedBranches, setQueuedBranches] = useState<QueuedBranchItem[]>([]);
+  const [newestQueuedBranchId, setNewestQueuedBranchId] = useState<string | null>(null);
+  const [focusedQueuedBranchRequest, setFocusedQueuedBranchRequest] = useState<{
+    itemId: string;
+    triggeredAt: number;
+  } | null>(null);
+  const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
+  const [searchHighlight, setSearchHighlight] = useState<{
+    nodeId: string;
+    query: string;
+    triggeredAt: number;
+  } | null>(null);
+  const [columnJumpTarget, setColumnJumpTarget] = useState<{
+    nodeId: string;
+    triggeredAt: number;
+  } | null>(null);
+  const [colorPrefs, setColorPrefs] = useState<BranchColorPrefs>(loadColorPrefsSync);
+  const [highlightVisibility, setHighlightVisibility] = useState<BranchHighlightVisibility>(
+    loadBranchHighlightVisibility
+  );
+  const handleChangeHighlightVisibility = useCallback((next: BranchHighlightVisibility) => {
+    setHighlightVisibility(next);
+    saveBranchHighlightVisibility(next);
+  }, []);
+  const [splitRatio, setSplitRatio] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(SPLIT_RATIO_KEY));
+      if (Number.isFinite(saved) && saved >= 24 && saved <= 76) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 50;
+  });
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLElement | null>(null);
+
+  // Dedicated fast streaming state so incoming tokens render live at 60fps
+  // without re-running localStorage serialization or 2D tree layout per token
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingNodeId, setStreamingNodeId] = useState<string | null>(null);
+  const [streamingText, setStreamingText] = useState('');
+  const [streamingPhase, setStreamingPhase] = useState<'thinking' | 'streaming'>('thinking');
+
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  const extensionMode = useMemo(() => isExtensionMode(), []);
+  const [geminiStatusText, setGeminiStatusText] = useState<string | null>(null);
+  const [geminiUiState, setGeminiUiState] = useState<GeminiUiState | null>(null);
+  const activeExtensionModelLabelRef = useRef<string | undefined>(undefined);
+  const rawExtModelLabel = geminiUiState?.activeModelLabel?.trim();
+  activeExtensionModelLabelRef.current =
+    rawExtModelLabel && rawExtModelLabel.toLowerCase() !== 'gemini'
+      ? rawExtModelLabel
+      : undefined;
+  const [speakingNodeId, setSpeakingNodeId] = useState<string | null>(null);
+  const [isDictating, setIsDictating] = useState(false);
+  const [dictationUpdate, setDictationUpdate] = useState<{ text: string; seq: number } | null>(null);
+  const dictationSeqRef = useRef(0);
+  const webSpeechRecRef = useRef<{ stop: () => void } | null>(null);
+  const [hasLoadedExtStorage, setHasLoadedExtStorage] = useState<boolean>(
+    () => !extensionMode || !hasChromeStorage()
+  );
+  const hasLoadedExtStorageRef = useRef<boolean>(hasLoadedExtStorage);
+  hasLoadedExtStorageRef.current = hasLoadedExtStorage;
+  const pendingSyncChatRef = useRef<ScrapedGeminiChat | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeStreamTargetRef = useRef<{
+    convId: string;
+    userNodeId?: string;
+    nodeId: string;
+    requestId?: string;
+  } | null>(null);
+  const lastStoppedTargetRef = useRef<{
+    convId: string;
+    userNodeId?: string;
+    nodeId: string;
+    requestId?: string;
+  } | null>(null);
+  const accumulatedRef = useRef<string>('');
+  const conversationsRef = useRef<Conversation[]>(conversations);
+  conversationsRef.current = conversations;
+
+  // Hydrate conversations from chrome.storage.local when running as Chrome Extension
+  useEffect(() => {
+    if (!extensionMode || !hasChromeStorage()) return;
+    let cancelled = false;
+    void storageGet<unknown>(CHROME_STORAGE_KEYS.CONVERSATIONS).then((stored) => {
+      if (cancelled) return;
+      const valid = sanitizeConversations(stored);
+      let baseConvs = valid ?? conversationsRef.current;
+      let nextActiveId: string | null = null;
+
+      // Apply any early GEMINI_CONTEXT_SYNC that arrived before chrome.storage finished hydrating
+      if (pendingSyncChatRef.current) {
+        const synced = syncScrapedGeminiChat(baseConvs, pendingSyncChatRef.current);
+        pendingSyncChatRef.current = null;
+        if (synced.status === 'matched' || synced.status === 'imported') {
+          baseConvs = synced.conversations;
+          nextActiveId = synced.activeConversationId;
+        }
+      }
+
+      if (valid || nextActiveId) {
+        conversationsRef.current = baseConvs;
+        setConversations(baseConvs);
+        setActiveConversationId((prev) => {
+          if (nextActiveId && baseConvs.some((c) => c.id === nextActiveId)) return nextActiveId;
+          return baseConvs.some((c) => c.id === prev) ? prev : baseConvs[0].id;
+        });
+      }
+      hasLoadedExtStorageRef.current = true;
+      setHasLoadedExtStorage(true);
+    });
+    void loadColorPrefsAsync().then((loadedPrefs) => {
+      if (!cancelled) setColorPrefs(loadedPrefs);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [extensionMode]);
+
+  // Sync theme class on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [isDark]);
+
+  // Persist split ratio
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SPLIT_RATIO_KEY, String(Math.round(splitRatio * 10) / 10));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [splitRatio]);
+
+  // Persist sidebar collapsed state
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(isSidebarCollapsed));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [isSidebarCollapsed]);
+
+  // Persist conversations in localStorage & chrome.storage.local when not actively streaming
+  useEffect(() => {
+    if (isStreaming || !hasLoadedExtStorage) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
+    } catch {
+      // Ignore storage quota errors
+    }
+    if (extensionMode && hasChromeStorage()) {
+      void storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, conversations);
+    }
+  }, [conversations, isStreaming, extensionMode, hasLoadedExtStorage]);
+
+  const activeConversation = useMemo(() => {
+    return (
+      conversations.find((c) => c.id === activeConversationId) ??
+      conversations[0] ??
+      createEmptyConversation()
+    );
+  }, [conversations, activeConversationId]);
+
+  const activeContextMode: ContextMode = activeConversation.contextMode ?? 'compact';
+
+  const updateConversationById = useCallback(
+    (convId: string, updater: (conv: Conversation) => Conversation) => {
+      setConversations((prev) => prev.map((c) => (c.id === convId ? updater(c) : c)));
+    },
+    []
+  );
+
+  // Subscribe to Gemini content script bridge in extension mode
+  useEffect(() => {
+    if (!extensionMode) return;
+
+    const unsubscribe = subscribeToGeminiContent((msg) => {
+      switch (msg.type) {
+        case 'GEMINI_RESUME_STREAM': {
+          activeStreamTargetRef.current = {
+            convId: msg.convId,
+            userNodeId: msg.userNodeId,
+            nodeId: msg.assistantNodeId,
+            requestId: msg.requestId,
+          };
+          accumulatedRef.current = '';
+          setActiveConversationId(msg.convId);
+          setIsStreaming(true);
+          setStreamingNodeId(msg.assistantNodeId);
+          setStreamingText('');
+          setStreamingPhase('thinking');
+          setGeminiStatusText('Neuer Gemini-Branch…');
+          break;
+        }
+
+        case 'GEMINI_DELETE_STATUS': {
+          if (msg.done) {
+            const statusMsg =
+              msg.deletedCount === msg.totalCount && msg.deletedCount > 0
+                ? `${msg.deletedCount} Gemini-${msg.deletedCount === 1 ? 'Chat' : 'Chats'} gelöscht`
+                : msg.deletedCount > 0
+                  ? `${msg.deletedCount}/${msg.totalCount} Gemini-Chats gelöscht`
+                  : msg.totalCount > 0
+                    ? 'Gemini-Chat nicht in Sidebar gefunden'
+                    : null;
+            setGeminiStatusText(statusMsg);
+            window.setTimeout(() => {
+              setGeminiStatusText((prev) => (prev === statusMsg ? null : prev));
+            }, 3200);
+          } else {
+            setGeminiStatusText(
+              `Lösche Gemini-Chats (${msg.deletedCount}/${msg.totalCount})…`
+            );
+          }
+          break;
+        }
+
+        case 'GEMINI_CONTEXT_SYNC': {
+          if (activeStreamTargetRef.current) return;
+          if (!hasLoadedExtStorageRef.current) {
+            pendingSyncChatRef.current = msg.chat;
+            return;
+          }
+          const synced = syncScrapedGeminiChat(conversationsRef.current, msg.chat);
+          if (synced.status === 'matched' || synced.status === 'imported') {
+            conversationsRef.current = synced.conversations;
+            setConversations(synced.conversations);
+            if (synced.activeConversationId) {
+              setActiveConversationId(synced.activeConversationId);
+            }
+            setGeminiStatusText(
+              synced.status === 'imported' ? 'Gemini-Chat importiert' : 'Mit Gemini synchronisiert'
+            );
+            window.setTimeout(() => setGeminiStatusText(null), 2600);
+          }
+          break;
+        }
+
+        case 'GEMINI_STREAM_STOPPED': {
+          const stoppedTarget = lastStoppedTargetRef.current;
+          if (
+            stoppedTarget &&
+            msg.geminiChatId &&
+            (!msg.requestId || stoppedTarget.requestId === msg.requestId)
+          ) {
+            const nodeIds = [stoppedTarget.userNodeId, stoppedTarget.nodeId].filter(
+              (id): id is string => Boolean(id)
+            );
+            const chatId = msg.geminiChatId;
+            const chatUrl = msg.geminiChatUrl;
+            updateConversationById(stoppedTarget.convId, (c) =>
+              attachGeminiChatIdToNodes(c, nodeIds, chatId, chatUrl)
+            );
+            lastStoppedTargetRef.current = null;
+          }
+          break;
+        }
+
+        case 'GEMINI_STREAM_STATUS': {
+          const target = activeStreamTargetRef.current;
+          if (!target || target.requestId !== msg.requestId) return;
+          if (msg.status === 'creating_branch') {
+            setGeminiStatusText('Neuer Gemini-Branch…');
+            setStreamingPhase('thinking');
+          } else if (msg.status === 'navigating') {
+            setGeminiStatusText('Wechsle Gemini-Chat…');
+            setStreamingPhase('thinking');
+          } else if (msg.status === 'sending') {
+            setGeminiStatusText('Sende an Gemini…');
+            setStreamingPhase('thinking');
+          } else if (msg.status === 'thinking') {
+            setGeminiStatusText('Gemini denkt nach…');
+            setStreamingPhase('thinking');
+          } else if (msg.status === 'streaming') {
+            setGeminiStatusText('Empfange von Gemini…');
+            setStreamingPhase('streaming');
+          }
+          break;
+        }
+
+        case 'GEMINI_STREAM_CHUNK': {
+          const target = activeStreamTargetRef.current;
+          if (!target || target.requestId !== msg.requestId) return;
+          accumulatedRef.current = msg.text;
+          setStreamingText(msg.text);
+          setStreamingPhase('streaming');
+
+          if (msg.geminiChatId) {
+            const nodeIds = [target.userNodeId, target.nodeId].filter(
+              (id): id is string => Boolean(id)
+            );
+            const chatId = msg.geminiChatId;
+            updateConversationById(target.convId, (c) => {
+              if (collectLinkedGeminiChatIds(c).includes(chatId) && c.nodes[target.nodeId]?.geminiChatId === chatId) {
+                return c;
+              }
+              return attachGeminiChatIdToNodes(c, nodeIds, chatId);
+            });
+          }
+          break;
+        }
+
+        case 'GEMINI_STREAM_DONE': {
+          const target = activeStreamTargetRef.current;
+          if (!target || target.requestId !== msg.requestId) return;
+          const finalContent = msg.finalText || accumulatedRef.current;
+          const nodeIds = [target.userNodeId, target.nodeId].filter(
+            (id): id is string => Boolean(id)
+          );
+
+          updateConversationById(target.convId, (c) => {
+            let next = updateNode(c, target.nodeId, {
+              content: finalContent || '*(Keine Antwort von Gemini erhalten)*',
+              tokenCount: estimateTokens(finalContent),
+              error: finalContent.trim() ? undefined : 'Es wurde keine Antwort von Gemini empfangen.',
+            });
+            if (msg.geminiChatId) {
+              next = attachGeminiChatIdToNodes(next, nodeIds, msg.geminiChatId, msg.geminiChatUrl);
+            }
+            return next;
+          });
+
+          activeStreamTargetRef.current = null;
+          accumulatedRef.current = '';
+          setStreamingText('');
+          setIsStreaming(false);
+          setStreamingNodeId(null);
+          setGeminiStatusText(null);
+          break;
+        }
+
+        case 'GEMINI_STREAM_ERROR': {
+          const target = activeStreamTargetRef.current;
+          if (!target || target.requestId !== msg.requestId) return;
+          const nodeIds = [target.userNodeId, target.nodeId].filter(
+            (id): id is string => Boolean(id)
+          );
+          updateConversationById(target.convId, (c) => {
+            let next = updateNode(c, target.nodeId, {
+              content: msg.partialText ?? accumulatedRef.current,
+              error: msg.error,
+            });
+            if (msg.geminiChatId) {
+              next = attachGeminiChatIdToNodes(next, nodeIds, msg.geminiChatId);
+            }
+            return next;
+          });
+          activeStreamTargetRef.current = null;
+          accumulatedRef.current = '';
+          setStreamingText('');
+          setIsStreaming(false);
+          setStreamingNodeId(null);
+          setGeminiStatusText(null);
+          break;
+        }
+
+        case 'GEMINI_DICTATION_STATE': {
+          setIsDictating(msg.active);
+          if (msg.error) {
+            setGeminiStatusText(msg.error);
+            window.setTimeout(() => {
+              setGeminiStatusText((prev) => (prev === msg.error ? null : prev));
+            }, 4000);
+          }
+          break;
+        }
+
+        case 'GEMINI_DICTATION_TEXT': {
+          dictationSeqRef.current += 1;
+          setDictationUpdate({ text: msg.text, seq: dictationSeqRef.current });
+          break;
+        }
+
+        case 'GEMINI_UI_STATE': {
+          setGeminiUiState(msg.state);
+          break;
+        }
+
+        case 'GEMINI_TTS_STATE': {
+          if (!msg.playing && msg.error && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            // Seamless Web Speech fallback if Gemini's native TTS button isn't present on this turn
+            const node = conversationsRef.current
+              .flatMap((c) => Object.values(c.nodes))
+              .find((n) => n.id === msg.nodeId);
+            const plain = (node?.content ?? '')
+              .replace(/```[\s\S]*?```/g, '')
+              .replace(/[#*_`>\[\]()]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (plain) {
+              window.speechSynthesis.cancel();
+              const utter = new SpeechSynthesisUtterance(plain.slice(0, 4000));
+              utter.lang = 'de-DE';
+              utter.onend = () => setSpeakingNodeId((prev) => (prev === msg.nodeId ? null : prev));
+              utter.onerror = () => setSpeakingNodeId((prev) => (prev === msg.nodeId ? null : prev));
+              setSpeakingNodeId(msg.nodeId);
+              window.speechSynthesis.speak(utter);
+              break;
+            }
+          }
+          setSpeakingNodeId(msg.playing ? msg.nodeId : null);
+          if (msg.error) {
+            setGeminiStatusText(msg.error);
+            window.setTimeout(() => {
+              setGeminiStatusText((prev) => (prev === msg.error ? null : prev));
+            }, 3500);
+          }
+          break;
+        }
+
+        case 'GEMINI_ACTION_STATUS': {
+          setGeminiStatusText(msg.message);
+          window.setTimeout(() => {
+            setGeminiStatusText((prev) => (prev === msg.message ? null : prev));
+          }, 3400);
+          break;
+        }
+      }
+    });
+
+    return unsubscribe;
+  }, [extensionMode, updateConversationById]);
+
+  // Signal FOLIO_READY only AFTER chrome.storage.local has hydrated so initial GEMINI_CONTEXT_SYNC
+  // merges on top of stored conversations and is never overwritten by a late storageGet resolve.
+  useEffect(() => {
+    if (!extensionMode || !hasLoadedExtStorage) return;
+    notifyFolioReady();
+  }, [extensionMode, hasLoadedExtStorage]);
+
+  const handleToggleDictation = useCallback(() => {
+    if (extensionMode) {
+      const nextActive = !isDictating;
+      setIsDictating(nextActive);
+      toggleGeminiDictationBridge(nextActive);
+      return;
+    }
+
+    // Standalone web fallback using Web Speech API when outside Chrome extension
+    if (isDictating) {
+      webSpeechRecRef.current?.stop();
+      webSpeechRecRef.current = null;
+      setIsDictating(false);
+      return;
+    }
+
+    const SpeechRec = (
+      window as unknown as {
+        SpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          continuous: boolean;
+          onresult: ((e: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          stop: () => void;
+        };
+        webkitSpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          continuous: boolean;
+          onresult: ((e: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          stop: () => void;
+        };
+      }
+    ).SpeechRecognition ??
+      (
+        window as unknown as {
+          webkitSpeechRecognition?: new () => {
+            lang: string;
+            interimResults: boolean;
+            continuous: boolean;
+            onresult: ((e: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+            onerror: (() => void) | null;
+            onend: (() => void) | null;
+            start: () => void;
+            stop: () => void;
+          };
+        }
+      ).webkitSpeechRecognition;
+
+    if (!SpeechRec) {
+      setGeminiStatusText('Spracherkennung wird in diesem Browser nicht unterstützt.');
+      window.setTimeout(() => setGeminiStatusText(null), 3500);
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.lang = 'de-DE';
+    rec.interimResults = true;
+    rec.continuous = true;
+    rec.onresult = (event) => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += event.results[i][0]?.transcript ?? '';
+      }
+      if (transcript.trim()) {
+        dictationSeqRef.current += 1;
+        setDictationUpdate({ text: transcript.trim(), seq: dictationSeqRef.current });
+      }
+    };
+    rec.onerror = () => {
+      setIsDictating(false);
+      webSpeechRecRef.current = null;
+    };
+    rec.onend = () => {
+      setIsDictating(false);
+      webSpeechRecRef.current = null;
+    };
+    webSpeechRecRef.current = rec;
+    setIsDictating(true);
+    rec.start();
+  }, [extensionMode, isDictating]);
+
+  // Allow Alt+F to toggle Folio Chat overlay (never close on Escape so menus/popovers/fullscreen stay safe)
+  useEffect(() => {
+    if (!extensionMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        requestCloseFolioOverlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [extensionMode]);
+
+  const stopStreaming = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    const target = activeStreamTargetRef.current;
+    if (extensionMode && target?.requestId) {
+      stopGeminiGeneration(target.requestId);
+    }
+    if (target) {
+      lastStoppedTargetRef.current = target;
+      const partial = accumulatedRef.current;
+      updateConversationById(target.convId, (c) =>
+        updateNode(c, target.nodeId, {
+          content: partial || '*(Generierung vom Nutzer gestoppt)*',
+        })
+      );
+      activeStreamTargetRef.current = null;
+    }
+    accumulatedRef.current = '';
+    setStreamingText('');
+    setIsStreaming(false);
+    setStreamingNodeId(null);
+    setGeminiStatusText(null);
+  }, [extensionMode, updateConversationById]);
+
+  const streamGeminiReply = useCallback(
+    async (
+      convId: string,
+      history: Array<{ role: 'user' | 'model'; text: string }>,
+      branchContextSummary: string | undefined,
+      userMessage: string,
+      assistantNodeId: string,
+      presetId: IntelligencePresetId,
+      attachments?: ChatAttachment[]
+    ) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      activeStreamTargetRef.current = { convId, nodeId: assistantNodeId };
+      accumulatedRef.current = '';
+
+      const preset = resolveIntelligencePreset(presetId);
+
+      setIsStreaming(true);
+      setStreamingNodeId(assistantNodeId);
+      setStreamingText('');
+      setStreamingPhase(preset.thinkingLevel === 'MINIMAL' ? 'streaming' : 'thinking');
+
+      try {
+        const response = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            history,
+            branchContextSummary,
+            message: userMessage,
+            attachments: attachments?.map((a) => ({
+              name: a.name,
+              mimeType: a.mimeType,
+              dataUrl: a.dataUrl,
+            })),
+            model: preset.model,
+            thinkingLevel: preset.thinkingLevel,
+          }),
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          let errMsg = `Fehler beim Abrufen der Antwort (HTTP ${response.status}).`;
+          try {
+            const errBody = (await response.json()) as { error?: string };
+            if (errBody.error) errMsg = errBody.error;
+          } catch {
+            // Keep fallback message
+          }
+          updateConversationById(convId, (c) =>
+            updateNode(c, assistantNodeId, { error: errMsg })
+          );
+          return;
+        }
+
+        const reader = response.body?.getReader();
+        if (!reader) {
+          updateConversationById(convId, (c) =>
+            updateNode(c, assistantNodeId, {
+              error: 'Streaming-Verbindung konnte nicht geöffnet werden.',
+            })
+          );
+          return;
+        }
+
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let receivedError = false;
+        let usedFallback = false;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split(/\r?\n\r?\n/);
+          buffer = events.pop() ?? '';
+
+          for (const rawEvent of events) {
+            const line = rawEvent.split(/\r?\n/).find((l) => l.startsWith('data:'));
+            if (!line) continue;
+
+            const payloadStr = line.slice(5).trim();
+            if (!payloadStr) continue;
+
+            try {
+              const payload = JSON.parse(payloadStr) as {
+                status?: string;
+                text?: string;
+                error?: string;
+                done?: boolean;
+                fallback?: boolean;
+              };
+
+              if (payload.fallback) {
+                usedFallback = true;
+                setStreamingPhase('streaming');
+              } else if (payload.status === 'streaming') {
+                setStreamingPhase('streaming');
+              }
+
+              if (payload.error) {
+                receivedError = true;
+                updateConversationById(convId, (c) =>
+                  updateNode(c, assistantNodeId, {
+                    content: accumulatedRef.current,
+                    error: payload.error,
+                  })
+                );
+                return;
+              }
+
+              if (payload.text) {
+                if (!accumulatedRef.current) {
+                  setStreamingPhase('streaming');
+                }
+                accumulatedRef.current += payload.text;
+                setStreamingText(accumulatedRef.current);
+              }
+            } catch {
+              // Ignore malformed partial SSE frames
+            }
+          }
+        }
+
+        if (!receivedError) {
+          const finalContent = accumulatedRef.current;
+          if (!finalContent.trim()) {
+            updateConversationById(convId, (c) =>
+              updateNode(c, assistantNodeId, {
+                content: '',
+                error:
+                  'Es wurde keine Antwort empfangen. Bitte versuche es erneut oder wechsle auf „Sofort (Flash Lite)“.',
+              })
+            );
+          } else {
+            updateConversationById(convId, (c) =>
+              updateNode(c, assistantNodeId, {
+                content: finalContent,
+                error: undefined,
+                ...(usedFallback
+                  ? { model: 'gemini-3.1-flash-lite', presetId: 'flash-lite-smart' }
+                  : {}),
+              })
+            );
+          }
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') {
+          const partial = accumulatedRef.current;
+          updateConversationById(convId, (c) =>
+            updateNode(c, assistantNodeId, {
+              content: partial || '*(Generierung vom Nutzer gestoppt)*',
+            })
+          );
+        } else {
+          updateConversationById(convId, (c) =>
+            updateNode(c, assistantNodeId, {
+              content: accumulatedRef.current,
+              error:
+                'Verbindung zum Server fehlgeschlagen. Bitte prüfe deine Netzwerkverbindung und versuche es erneut.',
+            })
+          );
+        }
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        activeStreamTargetRef.current = null;
+        accumulatedRef.current = '';
+        setStreamingText('');
+        setIsStreaming(false);
+        setStreamingNodeId(null);
+      }
+    },
+    [updateConversationById]
+  );
+
+  const handleSendMessage = useCallback(
+    (
+      content: string,
+      options?: {
+        parentId?: string | null;
+        branchLabel?: string;
+        sourceQuote?: string;
+        inlineQuote?: string;
+        isBranchStart?: boolean;
+        includeSummary?: boolean;
+        preferNativeFollowUpChip?: boolean;
+        attachments?: ChatAttachment[];
+      }
+    ) => {
+      const trimmed = content.trim();
+      const attachments = options?.attachments ?? [];
+      if ((!trimmed && attachments.length === 0) || isStreaming) return;
+
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv) return;
+
+      const effectiveParentId =
+        options && 'parentId' in options
+          ? (options.parentId ?? null)
+          : currentConv.activeNodeId;
+
+      const preset = resolveIntelligencePreset(currentConv.presetId, currentConv.model);
+      const ctxMode: ContextMode = currentConv.contextMode ?? 'compact';
+      const isExplicitBranch = Boolean(options?.isBranchStart || options?.sourceQuote);
+      const includeSummary = options?.includeSummary !== false;
+      const cleanedInlineQuote = !isExplicitBranch ? options?.inlineQuote?.trim() : undefined;
+      const displayContent =
+        trimmed ||
+        (attachments.length === 1
+          ? `Anhang: ${attachments[0].name}`
+          : `${attachments.length} Anhänge`);
+      const effectiveUserText = cleanedInlineQuote
+        ? `> „${cleanedInlineQuote}“\n\n${displayContent}`
+        : displayContent;
+
+      // Determine whether this turn continues an existing native Gemini chat or starts a brand-new branch chat
+      const branchTarget = resolveGeminiBranchTarget(
+        currentConv,
+        effectiveParentId,
+        isExplicitBranch
+      );
+
+      // Build token-efficient smart branch context BEFORE adding the new turn
+      const smartContext = buildSmartBranchContext(currentConv, effectiveParentId, {
+        mode: ctxMode,
+        isStartingNewBranch: isExplicitBranch || branchTarget.isNewBranch,
+        sourceQuote: options?.sourceQuote,
+        nextUserMessage: effectiveUserText,
+      });
+
+      // 1. Add user node under effectiveParentId
+      const userStep = addNode(currentConv, {
+        parentId: effectiveParentId,
+        role: 'user',
+        content: effectiveUserText,
+        tokenCount: estimateTokens(effectiveUserText),
+        branchLabel: options?.branchLabel,
+        sourceQuote: options?.sourceQuote,
+        isBranchStart: options?.isBranchStart,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+
+      // 2. Add placeholder assistant node as child of user node
+      const modelStep = addNode(userStep.conversation, {
+        parentId: userStep.node.id,
+        role: 'model',
+        content: '',
+        ...(extensionMode
+          ? { geminiModelLabel: activeExtensionModelLabelRef.current }
+          : { model: preset.model, presetId: preset.id }),
+        createdAt: userStep.node.createdAt + 1,
+      });
+
+      // Pre-link existing Gemini chat ID if continuing an existing branch
+      const nextConv =
+        !branchTarget.isNewBranch && branchTarget.targetGeminiChatId
+          ? attachGeminiChatIdToNodes(
+              modelStep.conversation,
+              [userStep.node.id, modelStep.node.id],
+              branchTarget.targetGeminiChatId
+            )
+          : modelStep.conversation;
+
+      const nextConversations = conversationsRef.current.map((c) =>
+        c.id === currentConv.id ? nextConv : c
+      );
+      setConversations(nextConversations);
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+      setInlineQuote(null);
+      setDraftBranch(null);
+      if (viewMode === 'graph') {
+        setInspectedNodeId(modelStep.node.id);
+      }
+
+      if (extensionMode) {
+        // Persist immediately BEFORE sending so a hard navigation to /app never loses the new branch nodes
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextConversations));
+        } catch {
+          // Ignore quota errors
+        }
+
+        const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        const promptText =
+          !trimmed && attachments.length > 0 && !branchTarget.isNewBranch
+            ? ''
+            : formatBranchPromptForGemini(smartContext, trimmed ? effectiveUserText : '', {
+                isNewBranch: branchTarget.isNewBranch,
+                sourceQuote: options?.sourceQuote,
+                branchLabel: options?.branchLabel,
+                includeSummary,
+              });
+
+        activeStreamTargetRef.current = {
+          convId: currentConv.id,
+          userNodeId: userStep.node.id,
+          nodeId: modelStep.node.id,
+          requestId,
+        };
+        accumulatedRef.current = '';
+        setIsStreaming(true);
+        setStreamingNodeId(modelStep.node.id);
+        setStreamingText('');
+        setStreamingPhase('thinking');
+
+        const dispatchToGemini = () =>
+          sendPromptThroughGemini({
+            requestId,
+            targetGeminiChatId: branchTarget.targetGeminiChatId,
+            isNewBranch: branchTarget.isNewBranch,
+            promptText,
+            preferNativeFollowUpChip: options?.preferNativeFollowUpChip,
+            attachments:
+              attachments.length > 0
+                ? attachments.map((a) => ({
+                    name: a.name,
+                    mimeType: a.mimeType,
+                    dataUrl: a.dataUrl,
+                  }))
+                : undefined,
+            convId: currentConv.id,
+            userNodeId: userStep.node.id,
+            assistantNodeId: modelStep.node.id,
+          });
+
+        if (hasChromeStorage()) {
+          void storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, nextConversations).finally(
+            dispatchToGemini
+          );
+        } else {
+          dispatchToGemini();
+        }
+        return;
+      }
+
+      const apiMessage =
+        (ctxMode === 'full' || !includeSummary) && options?.sourceQuote
+          ? `Bezug auf diese Textstelle:\n> "${options.sourceQuote}"\n\n${trimmed}`
+          : trimmed;
+
+      const effectiveHistory =
+        branchTarget.isNewBranch && !includeSummary ? [] : smartContext.history;
+      const effectiveSummary =
+        branchTarget.isNewBranch && !includeSummary
+          ? undefined
+          : smartContext.branchContextSummary;
+
+      void streamGeminiReply(
+        currentConv.id,
+        effectiveHistory,
+        effectiveSummary,
+        apiMessage,
+        modelStep.node.id,
+        preset.id,
+        attachments.length > 0 ? attachments : undefined
+      );
+    },
+    [activeConversation.id, extensionMode, isStreaming, streamGeminiReply, viewMode]
+  );
+
+  const handleRetryNode = useCallback(
+    (errorModelNodeId: string, mode: RegenerateMode = 'refresh') => {
+      if (isStreaming) return;
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv) return;
+
+      const modelNode = currentConv.nodes[errorModelNodeId];
+      if (!modelNode || !modelNode.parentId) return;
+      const userNode = currentConv.nodes[modelNode.parentId];
+      if (!userNode) return;
+
+      const preset = resolveIntelligencePreset(currentConv.presetId, currentConv.model);
+      const ctxMode: ContextMode = currentConv.contextMode ?? 'compact';
+      const isBranchRetry = Boolean(userNode.isBranchStart || userNode.sourceQuote || !userNode.geminiChatId);
+      const smartContext = buildSmartBranchContext(currentConv, userNode.parentId, {
+        mode: ctxMode,
+        isStartingNewBranch: isBranchRetry,
+        sourceQuote: userNode.sourceQuote,
+        nextUserMessage: userNode.content,
+      });
+
+      updateConversationById(currentConv.id, (c) =>
+        updateNode(c, errorModelNodeId, {
+          content: '',
+          error: undefined,
+          ...(extensionMode
+            ? {
+                geminiModelLabel: activeExtensionModelLabelRef.current,
+                model: undefined,
+                presetId: undefined,
+              }
+            : { model: preset.model, presetId: preset.id }),
+        })
+      );
+
+      if (extensionMode) {
+        const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        const targetGeminiChatId =
+          modelNode.geminiChatId ??
+          userNode.geminiChatId ??
+          findBranchGeminiChatId(currentConv, userNode.id);
+        const pathToModel = getPathToNode(currentConv, errorModelNodeId);
+        const modelTurnsInChat = pathToModel.filter(
+          (n) => n.role === 'model' && (!targetGeminiChatId || n.geminiChatId === targetGeminiChatId)
+        );
+        const userTurnsInChat = pathToModel.filter(
+          (n) => n.role === 'user' && (!targetGeminiChatId || n.geminiChatId === targetGeminiChatId)
+        );
+        const modelTurnIndex = Math.max(
+          0,
+          modelTurnsInChat.findIndex((n) => n.id === errorModelNodeId)
+        );
+        const userTurnIndex = Math.max(
+          0,
+          userTurnsInChat.findIndex((n) => n.id === userNode.id)
+        );
+        const isNewBranch = !targetGeminiChatId;
+        const promptText = formatBranchPromptForGemini(smartContext, userNode.content, {
+          isNewBranch,
+          sourceQuote: userNode.sourceQuote,
+          branchLabel: userNode.branchLabel,
+        });
+
+        activeStreamTargetRef.current = {
+          convId: currentConv.id,
+          userNodeId: userNode.id,
+          nodeId: errorModelNodeId,
+          requestId,
+        };
+        accumulatedRef.current = '';
+        setIsStreaming(true);
+        setStreamingNodeId(errorModelNodeId);
+        setStreamingText('');
+        setStreamingPhase('thinking');
+
+        if (targetGeminiChatId) {
+          // Use Gemini's native Redo/Regenerate button ("Wiederholen" / "Länger" / "Kürzer") — NEVER send a duplicate prompt!
+          regenerateGeminiResponseNative({
+            requestId,
+            targetGeminiChatId,
+            modelTurnIndex,
+            userTurnIndex,
+            mode,
+            fallbackPromptText: userNode.content,
+            convId: currentConv.id,
+            userNodeId: userNode.id,
+            assistantNodeId: errorModelNodeId,
+          });
+        } else {
+          sendPromptThroughGemini({
+            requestId,
+            targetGeminiChatId: null,
+            isNewBranch: true,
+            promptText,
+            convId: currentConv.id,
+            userNodeId: userNode.id,
+            assistantNodeId: errorModelNodeId,
+          });
+        }
+        return;
+      }
+
+      void streamGeminiReply(
+        currentConv.id,
+        smartContext.history,
+        smartContext.branchContextSummary,
+        userNode.content,
+        errorModelNodeId,
+        preset.id
+      );
+    },
+    [activeConversation.id, extensionMode, isStreaming, streamGeminiReply, updateConversationById]
+  );
+
+  /**
+   * Edits an existing user prompt IN-PLACE (no new branch or duplicate chat!)
+   * and re-generates its Gemini reply in the same chat.
+   */
+  const handleEditAndResendNode = useCallback(
+    (userNodeId: string, newContent: string) => {
+      const trimmed = newContent.trim();
+      if (!trimmed || isStreaming) return;
+
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv) return;
+
+      const userNode = currentConv.nodes[userNodeId];
+      if (!userNode || userNode.role !== 'user') return;
+
+      const preset = resolveIntelligencePreset(currentConv.presetId, currentConv.model);
+      const ctxMode: ContextMode = currentConv.contextMode ?? 'compact';
+
+      // Reuse existing model child if present, otherwise add one directly under userNode
+      const existingModelChild = getChildren(currentConv, userNodeId).find(
+        (child) => child.role === 'model'
+      );
+
+      let updatedConv = updateNode(currentConv, userNodeId, { content: trimmed });
+      let targetModelNodeId: string;
+
+      if (existingModelChild) {
+        targetModelNodeId = existingModelChild.id;
+        updatedConv = updateNode(updatedConv, targetModelNodeId, {
+          content: '',
+          error: undefined,
+          ...(extensionMode
+            ? {
+                geminiModelLabel: activeExtensionModelLabelRef.current,
+                model: undefined,
+                presetId: undefined,
+              }
+            : { model: preset.model, presetId: preset.id }),
+        });
+      } else {
+        const modelStep = addNode(updatedConv, {
+          parentId: userNodeId,
+          role: 'model',
+          content: '',
+          ...(extensionMode
+            ? { geminiModelLabel: activeExtensionModelLabelRef.current }
+            : { model: preset.model, presetId: preset.id }),
+          createdAt: Date.now(),
+        });
+        updatedConv = modelStep.conversation;
+        targetModelNodeId = modelStep.node.id;
+      }
+
+      const nextConversations = conversationsRef.current.map((c) =>
+        c.id === currentConv.id ? updatedConv : c
+      );
+      setConversations(nextConversations);
+
+      const smartContext = buildSmartBranchContext(updatedConv, userNode.parentId, {
+        mode: ctxMode,
+        isStartingNewBranch: Boolean(userNode.isBranchStart || userNode.sourceQuote),
+        sourceQuote: userNode.sourceQuote,
+        nextUserMessage: trimmed,
+      });
+
+      if (extensionMode) {
+        const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        const targetGeminiChatId =
+          userNode.geminiChatId ??
+          existingModelChild?.geminiChatId ??
+          findBranchGeminiChatId(updatedConv, userNodeId);
+        const isNewBranch = !targetGeminiChatId;
+        const promptText = formatBranchPromptForGemini(smartContext, trimmed, {
+          isNewBranch,
+          sourceQuote: userNode.sourceQuote,
+          branchLabel: userNode.branchLabel,
+        });
+        const pathToUser = getPathToNode(updatedConv, userNodeId);
+        const userTurnsInChat = pathToUser.filter(
+          (n) => n.role === 'user' && (!targetGeminiChatId || n.geminiChatId === targetGeminiChatId)
+        );
+        const userTurnIndex = Math.max(
+          0,
+          userTurnsInChat.findIndex((n) => n.id === userNodeId)
+        );
+
+        activeStreamTargetRef.current = {
+          convId: currentConv.id,
+          userNodeId,
+          nodeId: targetModelNodeId,
+          requestId,
+        };
+        accumulatedRef.current = '';
+        setIsStreaming(true);
+        setStreamingNodeId(targetModelNodeId);
+        setStreamingText('');
+        setStreamingPhase('thinking');
+
+        const dispatchToGemini = () => {
+          if (targetGeminiChatId) {
+            // Edit the existing prompt IN-PLACE via Gemini's native "Bearbeiten" + "Aktualisieren" buttons!
+            editGeminiPromptNative({
+              requestId,
+              targetGeminiChatId,
+              userTurnIndex,
+              modelTurnIndex: userTurnIndex,
+              newPromptText: trimmed,
+              fallbackPromptText: promptText,
+              convId: currentConv.id,
+              userNodeId,
+              assistantNodeId: targetModelNodeId,
+            });
+          } else {
+            sendPromptThroughGemini({
+              requestId,
+              targetGeminiChatId: null,
+              isNewBranch: true,
+              promptText,
+              convId: currentConv.id,
+              userNodeId,
+              assistantNodeId: targetModelNodeId,
+            });
+          }
+        };
+
+        if (hasChromeStorage()) {
+          void storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, nextConversations).finally(
+            dispatchToGemini
+          );
+        } else {
+          dispatchToGemini();
+        }
+        return;
+      }
+
+      void streamGeminiReply(
+        currentConv.id,
+        smartContext.history,
+        smartContext.branchContextSummary,
+        trimmed,
+        targetModelNodeId,
+        preset.id
+      );
+    },
+    [activeConversation.id, extensionMode, isStreaming, streamGeminiReply]
+  );
+
+  const resolveModelTurnTarget = useCallback(
+    (modelNodeId: string) => {
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv) return null;
+      const modelNode = currentConv.nodes[modelNodeId];
+      if (!modelNode || modelNode.role !== 'model') return null;
+      const targetGeminiChatId =
+        modelNode.geminiChatId ?? findBranchGeminiChatId(currentConv, modelNodeId);
+      const path = getPathToNode(currentConv, modelNodeId);
+      const modelTurns = path.filter(
+        (n) => n.role === 'model' && (!targetGeminiChatId || n.geminiChatId === targetGeminiChatId)
+      );
+      const modelTurnIndex = Math.max(
+        0,
+        modelTurns.findIndex((n) => n.id === modelNodeId)
+      );
+      return { currentConv, modelNode, targetGeminiChatId, modelTurnIndex };
+    },
+    [activeConversation.id]
+  );
+
+  const handleFeedbackNode = useCallback(
+    (modelNodeId: string, feedback: 'good' | 'bad') => {
+      const resolved = resolveModelTurnTarget(modelNodeId);
+      if (!resolved) return;
+      const nextFeedback = resolved.modelNode.feedback === feedback ? undefined : feedback;
+      updateConversationById(resolved.currentConv.id, (c) =>
+        updateNode(c, modelNodeId, { feedback: nextFeedback })
+      );
+      if (extensionMode) {
+        sendGeminiFeedbackNative(resolved.targetGeminiChatId, resolved.modelTurnIndex, feedback);
+      }
+    },
+    [extensionMode, resolveModelTurnTarget, updateConversationById]
+  );
+
+  const handleToggleTtsNode = useCallback(
+    (modelNodeId: string) => {
+      const resolved = resolveModelTurnTarget(modelNodeId);
+      if (!resolved) return;
+
+      if (extensionMode) {
+        toggleGeminiTtsNative(
+          resolved.targetGeminiChatId,
+          resolved.modelTurnIndex,
+          modelNodeId
+        );
+        return;
+      }
+
+      // Standalone web fallback via Web Speech Synthesis
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      if (speakingNodeId === modelNodeId) {
+        window.speechSynthesis.cancel();
+        setSpeakingNodeId(null);
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const plain = resolved.modelNode.content
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/[#*_`>\[\]()]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!plain) return;
+      const utter = new SpeechSynthesisUtterance(plain.slice(0, 4000));
+      utter.lang = 'de-DE';
+      utter.onend = () => setSpeakingNodeId((prev) => (prev === modelNodeId ? null : prev));
+      utter.onerror = () => setSpeakingNodeId((prev) => (prev === modelNodeId ? null : prev));
+      setSpeakingNodeId(modelNodeId);
+      window.speechSynthesis.speak(utter);
+    },
+    [extensionMode, resolveModelTurnTarget, speakingNodeId]
+  );
+
+  const handleResponseActionNode = useCallback(
+    (modelNodeId: string, action: GeminiResponseAction) => {
+      if (!extensionMode) return;
+      const resolved = resolveModelTurnTarget(modelNodeId);
+      if (!resolved) return;
+      triggerGeminiResponseActionNative(
+        resolved.targetGeminiChatId,
+        resolved.modelTurnIndex,
+        action
+      );
+    },
+    [extensionMode, resolveModelTurnTarget]
+  );
+
+  const handleNewConversation = () => {
+    stopStreaming();
+    const preset = resolveIntelligencePreset(activeConversation.presetId, activeConversation.model);
+    const fresh = createEmptyConversation('Neuer Chat', preset.model, preset.id);
+    setConversations((prev) => [fresh, ...prev]);
+    setActiveConversationId(fresh.id);
+    setBranchParentId(null);
+    setBranchQuote(undefined);
+    setDraftBranch(null);
+    setInspectedNodeId(null);
+    if (extensionMode) {
+      startNewGeminiChatNative();
+    }
+  };
+
+  const handleRenameConversation = (id: string, newTitle: string) => {
+    const trimmed = newTitle.trim();
+    if (!trimmed) return;
+    const targetConv = conversationsRef.current.find((c) => c.id === id);
+    updateConversationById(id, (c) => ({ ...c, title: trimmed, updatedAt: Date.now() }));
+    if (extensionMode && targetConv?.rootGeminiChatId) {
+      renameGeminiChatNative(targetConv.rootGeminiChatId, trimmed);
+    }
+  };
+
+  const handleTogglePinConversation = (id: string) => {
+    const targetConv = conversationsRef.current.find((c) => c.id === id);
+    if (!targetConv) return;
+    updateConversationById(id, (c) => ({ ...c, pinned: !c.pinned }));
+    if (extensionMode && targetConv.rootGeminiChatId) {
+      pinGeminiChatNative(targetConv.rootGeminiChatId);
+    }
+  };
+
+  const handleSelectConversation = (id: string) => {
+    stopStreaming();
+    setActiveConversationId(id);
+    setBranchParentId(null);
+    setBranchQuote(undefined);
+    setDraftBranch(null);
+    setInspectedNodeId(null);
+    setColumnJumpTarget(null);
+  };
+
+  const handleDeleteConversation = (id: string) => {
+    stopStreaming();
+    const targetConv = conversationsRef.current.find((c) => c.id === id);
+    if (extensionMode && targetConv) {
+      // Delete ALL native Gemini chats (root + every branch A..Z) belonging to this Folio conversation
+      const allLinkedChatIds = collectLinkedGeminiChatIds(targetConv);
+      if (allLinkedChatIds.length > 0) {
+        deleteGeminiChatsInBackground(allLinkedChatIds);
+      }
+    }
+
+    const remaining = conversationsRef.current.filter((c) => c.id !== id);
+    if (remaining.length === 0) {
+      const fresh = createEmptyConversation();
+      setConversations([fresh]);
+      setActiveConversationId(fresh.id);
+    } else {
+      setConversations(remaining);
+      if (id === activeConversationId) {
+        setActiveConversationId(remaining[0].id);
+      }
+    }
+    setQueuedBranches((prev) => prev.filter((q) => q.conversationId !== id));
+    setBranchParentId(null);
+    setBranchQuote(undefined);
+    setInlineQuote(null);
+    setSearchHighlight(null);
+    setDraftBranch(null);
+    setInspectedNodeId(null);
+  };
+
+  const handleSelectBranchNode = (nodeId: string, jumpToLeaf = false) => {
+    const targetId = jumpToLeaf
+      ? getDeepestLeaf(activeConversation, nodeId)
+      : nodeId;
+    updateConversationById(activeConversation.id, (c) => ({
+      ...c,
+      activeNodeId: targetId,
+    }));
+    setBranchParentId(null);
+    setBranchQuote(undefined);
+    setDraftBranch(null);
+    if (viewMode === 'graph') {
+      setInspectedNodeId(nodeId);
+    }
+  };
+
+  const handleSelectGraphNode = (nodeId: string, searchQuery?: string) => {
+    setColumnJumpTarget({ nodeId, triggeredAt: Date.now() });
+    if (searchQuery && searchQuery.trim()) {
+      handleSelectBranchNode(nodeId, true);
+      setSearchHighlight({
+        nodeId,
+        query: searchQuery.trim(),
+        triggeredAt: Date.now(),
+      });
+      if (viewMode === 'graph') {
+        setViewMode('split');
+      }
+    } else {
+      setSearchHighlight(null);
+      handleSelectBranchNode(nodeId, false);
+    }
+  };
+
+  const handleStartBranchFrom = (nodeId: string) => {
+    updateConversationById(activeConversation.id, (c) => ({
+      ...c,
+      activeNodeId: nodeId,
+    }));
+    if (viewMode === 'columns') {
+      setDraftBranch({ parentId: nodeId });
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+    } else {
+      setBranchParentId(nodeId);
+      setBranchQuote(undefined);
+    }
+    if (viewMode === 'graph') {
+      setInspectedNodeId(nodeId);
+    }
+  };
+
+  const handleOpenSideBranchPane = (draft: DraftBranchState) => {
+    updateConversationById(activeConversation.id, (c) => ({
+      ...c,
+      activeNodeId: draft.parentId,
+    }));
+    setInlineQuote(null);
+    // Stay in Split view when already in Split (never force-switch to Spalten!)
+    if (viewMode === 'split') {
+      setBranchParentId(draft.parentId);
+      setBranchQuote(draft.sourceQuote);
+      setDraftBranch(null);
+    } else {
+      setViewMode('columns');
+      setDraftBranch(draft);
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+    }
+  };
+
+  const handleBranchFromTextSelection = (
+    nodeId: string,
+    quotedText: string,
+    openSidePane: boolean
+  ) => {
+    if (openSidePane) {
+      // "Rechts verzweigen": starts a brand-new Gemini chat
+      updateConversationById(activeConversation.id, (c) => ({
+        ...c,
+        activeNodeId: nodeId,
+      }));
+      setInlineQuote(null);
+      if (viewMode === 'split') {
+        // Stay in Split view — start the branch directly inside Split's chat panel!
+        setBranchParentId(nodeId);
+        setBranchQuote(quotedText);
+        setDraftBranch(null);
+      } else {
+        setViewMode('columns');
+        setDraftBranch({ parentId: nodeId, sourceQuote: quotedText });
+        setBranchParentId(null);
+        setBranchQuote(undefined);
+      }
+    } else {
+      // "Zitieren": quotes the text right inside the CURRENT running chat (same Gemini chat!)
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+      setDraftBranch(null);
+      setInlineQuote({ nodeId, text: quotedText });
+    }
+  };
+
+  const handleQueueBranchSelection = useCallback(
+    (nodeId: string, quotedText: string) => {
+      const cleaned = quotedText.trim();
+      if (!cleaned) return;
+      const convId = activeConversation.id;
+      const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+      setQueuedBranches((prev) => {
+        // Avoid accidental duplicate entries of the exact same highlight
+        const existing = prev.find(
+          (item) =>
+            item.conversationId === convId &&
+            item.parentNodeId === nodeId &&
+            item.sourceQuote === cleaned
+        );
+        if (existing) {
+          setNewestQueuedBranchId(existing.id);
+          return prev;
+        }
+        setNewestQueuedBranchId(id);
+        return [
+          ...prev,
+          {
+            id,
+            conversationId: convId,
+            parentNodeId: nodeId,
+            sourceQuote: cleaned,
+            prompt: '',
+            includeSummary: true,
+            createdAt: Date.now(),
+          },
+        ];
+      });
+
+      window.setTimeout(() => {
+        setNewestQueuedBranchId((curr) => (curr === id ? null : curr));
+      }, 1500);
+    },
+    [activeConversation.id]
+  );
+
+  const handleSendQueuedBranch = (itemId: string) => {
+    const item = queuedBranches.find((q) => q.id === itemId);
+    if (!item || isStreaming) return;
+
+    setQueuedBranches((prev) => prev.filter((q) => q.id !== itemId));
+
+    const promptText =
+      item.prompt.trim() || `Erkläre und vertiefe diesen Punkt genauer: „${item.sourceQuote}“`;
+
+    handleSendMessage(promptText, {
+      parentId: item.parentNodeId,
+      sourceQuote: item.sourceQuote,
+      isBranchStart: true,
+      includeSummary: item.includeSummary,
+    });
+  };
+
+  const activeConvQueuedBranches = useMemo(
+    () => queuedBranches.filter((q) => q.conversationId === activeConversation.id),
+    [queuedBranches, activeConversation.id]
+  );
+
+  const handleFocusQueuedBranch = useCallback((itemId: string) => {
+    setNewestQueuedBranchId(itemId);
+    setFocusedQueuedBranchRequest({ itemId, triggeredAt: Date.now() });
+    window.setTimeout(() => {
+      setNewestQueuedBranchId((curr) => (curr === itemId ? null : curr));
+    }, 1500);
+  }, []);
+
+  const handleOpenBranchFromHighlight = (
+    branchNodeId: string,
+    targetMode?: 'chat' | 'split' | 'columns'
+  ) => {
+    if (!activeConversation.nodes[branchNodeId]) return;
+    const effectiveMode = targetMode ?? viewMode;
+    setSearchHighlight(null);
+
+    if (effectiveMode === 'columns') {
+      if (viewMode !== 'columns') {
+        setViewMode('columns');
+      }
+      setColumnJumpTarget({ nodeId: branchNodeId, triggeredAt: Date.now() });
+      return;
+    }
+
+    if (targetMode && targetMode !== viewMode) {
+      setViewMode(targetMode);
+    }
+    setColumnJumpTarget({ nodeId: branchNodeId, triggeredAt: Date.now() });
+    handleSelectBranchNode(branchNodeId, true);
+  };
+
+  const handleSetBranchColor = useCallback(
+    (
+      nodeId: string,
+      color: string | undefined,
+      scope: BranchColorScope,
+      persistAsDefault = false
+    ) => {
+      updateConversationById(activeConversation.id, (c) => {
+        if (!color) {
+          const existingNode = c.nodes[nodeId];
+          const hadOwnExplicitColor = Boolean(
+            existingNode?.branchColor && existingNode.branchColor !== CLEAR_COLOR_SENTINEL
+          );
+
+          // If this tile had its OWN color override, simply remove it so it cleanly
+          // falls back to inheriting the nearest above tile's 'subtree' color (or neutral).
+          if (hadOwnExplicitColor) {
+            return updateNode(c, nodeId, {
+              branchColor: undefined,
+              branchColorScope: undefined,
+            });
+          }
+
+          // If this tile did NOT have its own color (it was purely inheriting from above),
+          // explicitly mark it as neutral so re-clicking the inherited color resets it to default.
+          const inherited = resolveNodeBranchColor(c, nodeId);
+          if (inherited) {
+            return updateNode(c, nodeId, {
+              branchColor: CLEAR_COLOR_SENTINEL,
+              branchColorScope: scope,
+            });
+          }
+          return c;
+        }
+
+        return updateNode(c, nodeId, {
+          branchColor: color,
+          branchColorScope: scope,
+        });
+      });
+
+      if (color) {
+        setColorPrefs((prev) => {
+          const next = recordUsedColor({ ...prev, defaultScope: scope }, color, persistAsDefault);
+          saveColorPrefs(next);
+          return next;
+        });
+      }
+    },
+    [activeConversation.id, updateConversationById]
+  );
+
+  const handleChangeDefaultColorScope = useCallback(
+    (scope: BranchColorScope, nodeId?: string) => {
+      setColorPrefs((prev) => {
+        const next: BranchColorPrefs = { ...prev, defaultScope: scope };
+        saveColorPrefs(next);
+        return next;
+      });
+      if (nodeId) {
+        const clickedNode = activeConversation.nodes[nodeId];
+        if (clickedNode?.branchColor) {
+          updateConversationById(activeConversation.id, (c) =>
+            updateNode(c, nodeId, { branchColorScope: scope })
+          );
+        }
+      }
+    },
+    [activeConversation.id, activeConversation.nodes, updateConversationById]
+  );
+
+  const handleDeleteSavedColor = useCallback((color: string) => {
+    setColorPrefs((prev) => {
+      const next = removeSavedColor(prev, color);
+      saveColorPrefs(next);
+      return next;
+    });
+  }, []);
+
+  /**
+   * Merges a multi-selected collection of tiles/branches into a brand-new Gemini chat branch,
+   * visually linking all converging endpoints via `mergeParentIds` and auto-summarizing
+   * per branch whenever total tokens exceed 50% of the context window.
+   */
+  const handleCreateMergedBranch = useCallback(
+    (
+      selectedNodeIds: string[],
+      prompt: string,
+      options?: { branchLabel?: string; includeSummary?: boolean }
+    ) => {
+      const trimmed = prompt.trim();
+      if (!trimmed || isStreaming || selectedNodeIds.length === 0) return;
+
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv) return;
+
+      const preset = resolveIntelligencePreset(currentConv.presetId, currentConv.model);
+      const includeSummary = options?.includeSummary !== false;
+
+      const merged = buildMergedBranchContext(currentConv, selectedNodeIds, trimmed, {
+        includeSummary,
+        branchLabel: options?.branchLabel,
+      });
+
+      const primaryParentId =
+        merged.endpoints[merged.endpoints.length - 1] ?? currentConv.activeNodeId;
+      const defaultMergeLabel =
+        options?.branchLabel?.trim() ||
+        (merged.branchGroups.length > 1
+          ? `Merge (${merged.branchGroups.length} Zweige)`
+          : undefined);
+
+      const userStep = addNode(currentConv, {
+        parentId: primaryParentId,
+        role: 'user',
+        content: trimmed,
+        tokenCount: estimateTokens(trimmed),
+        branchLabel: defaultMergeLabel,
+        isBranchStart: true,
+        mergeParentIds: merged.endpoints,
+        mergeSourceNodeIds: Array.from(new Set(selectedNodeIds)),
+      });
+
+      const modelStep = addNode(userStep.conversation, {
+        parentId: userStep.node.id,
+        role: 'model',
+        content: '',
+        ...(extensionMode
+          ? { geminiModelLabel: activeExtensionModelLabelRef.current }
+          : { model: preset.model, presetId: preset.id }),
+        createdAt: userStep.node.createdAt + 1,
+      });
+
+      const nextConversations = conversationsRef.current.map((c) =>
+        c.id === currentConv.id ? modelStep.conversation : c
+      );
+      setConversations(nextConversations);
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+      setInlineQuote(null);
+      setDraftBranch(null);
+      if (viewMode === 'graph') {
+        setInspectedNodeId(modelStep.node.id);
+      }
+
+      if (extensionMode) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextConversations));
+        } catch {
+          // Ignore quota errors
+        }
+
+        const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        activeStreamTargetRef.current = {
+          convId: currentConv.id,
+          userNodeId: userStep.node.id,
+          nodeId: modelStep.node.id,
+          requestId,
+        };
+        accumulatedRef.current = '';
+        setIsStreaming(true);
+        setStreamingNodeId(modelStep.node.id);
+        setStreamingText('');
+        setStreamingPhase('thinking');
+
+        const dispatchToGemini = () =>
+          sendPromptThroughGemini({
+            requestId,
+            targetGeminiChatId: null,
+            isNewBranch: true,
+            promptText: merged.promptText,
+            convId: currentConv.id,
+            userNodeId: userStep.node.id,
+            assistantNodeId: modelStep.node.id,
+          });
+
+        if (hasChromeStorage()) {
+          void storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, nextConversations).finally(
+            dispatchToGemini
+          );
+        } else {
+          dispatchToGemini();
+        }
+        return;
+      }
+
+      void streamGeminiReply(
+        currentConv.id,
+        [],
+        includeSummary ? merged.promptText : undefined,
+        trimmed,
+        modelStep.node.id,
+        preset.id
+      );
+    },
+    [activeConversation.id, extensionMode, isStreaming, streamGeminiReply, viewMode]
+  );
+
+  const handleToggleAbandoned = (nodeId: string) => {
+    updateConversationById(activeConversation.id, (c) =>
+      toggleBranchAbandoned(c, nodeId)
+    );
+  };
+
+  const handleRenameBranch = (nodeId: string, label: string) => {
+    updateConversationById(activeConversation.id, (c) =>
+      updateNode(c, nodeId, { branchLabel: label || undefined })
+    );
+  };
+
+  const handleDeleteSubtree = (nodeId: string) => {
+    const currentConv = conversationsRef.current.find(
+      (c) => c.id === activeConversation.id
+    );
+    if (!currentConv) return;
+
+    // Only branch entry points ("Einstiegspunkte": Hauptbranch root or branch starts) are deletable
+    if (!isBranchEntryNode(currentConv, nodeId)) return;
+
+    const afterDelete = deleteSubtree(currentConv, nodeId);
+
+    // Deleting the Hauptbranch root deletes the entire conversation & ALL its linked Gemini chats
+    if (Object.keys(afterDelete.nodes).length === 0) {
+      handleDeleteConversation(currentConv.id);
+      return;
+    }
+
+    if (streamingNodeId && !afterDelete.nodes[streamingNodeId]) {
+      stopStreaming();
+    }
+
+    const { conversation: prunedConv, deletedChatIds } = pruneDeletedSubtreeGeminiChats(
+      currentConv,
+      afterDelete
+    );
+
+    updateConversationById(activeConversation.id, () => prunedConv);
+
+    if (extensionMode && deletedChatIds.length > 0) {
+      deleteGeminiChatsInBackground(deletedChatIds);
+    }
+    if (branchParentId && !afterDelete.nodes[branchParentId]) {
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+    }
+    if (draftBranch?.parentId && !afterDelete.nodes[draftBranch.parentId]) {
+      setDraftBranch(null);
+    }
+    if (inspectedNodeId && !afterDelete.nodes[inspectedNodeId]) {
+      setInspectedNodeId(null);
+    }
+    if (inlineQuote?.nodeId && !afterDelete.nodes[inlineQuote.nodeId]) {
+      setInlineQuote(null);
+    }
+    if (searchHighlight?.nodeId && !afterDelete.nodes[searchHighlight.nodeId]) {
+      setSearchHighlight(null);
+    }
+    setQueuedBranches((prev) =>
+      prev.filter(
+        (q) => q.conversationId !== currentConv.id || Boolean(afterDelete.nodes[q.parentNodeId])
+      )
+    );
+  };
+
+  const handleChangePreset = (presetId: IntelligencePresetId) => {
+    const preset = resolveIntelligencePreset(presetId);
+    updateConversationById(activeConversation.id, (c) => ({
+      ...c,
+      model: preset.model,
+      presetId: preset.id,
+    }));
+  };
+
+  const handleToggleContextMode = () => {
+    const nextMode: ContextMode = activeContextMode === 'compact' ? 'full' : 'compact';
+    updateConversationById(activeConversation.id, (c) => ({
+      ...c,
+      contextMode: nextMode,
+    }));
+  };
+
+  const inspectedNode =
+    inspectedNodeId && activeConversation.nodes[inspectedNodeId]
+      ? activeConversation.nodes[inspectedNodeId]
+      : null;
+
+  const inspectedDepth = inspectedNode
+    ? Math.max(0, getPathToNode(activeConversation, inspectedNode.id).length - 1)
+    : 0;
+  const inspectedChildren = inspectedNode
+    ? getChildren(activeConversation, inspectedNode.id).length
+    : 0;
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[#FAFAFB] dark:bg-[#0D1017] text-[#111318] dark:text-[#F1F3F7]">
+      {/* Left Navigation Sidebar (collapsible on desktop) */}
+      <Sidebar
+        conversations={conversations}
+        activeConversationId={activeConversation.id}
+        isOpenMobile={isMobileSidebarOpen}
+        isCollapsedDesktop={isSidebarCollapsed}
+        isDark={isDark}
+        onCloseMobile={() => setIsMobileSidebarOpen(false)}
+        onToggleCollapseDesktop={() => setIsSidebarCollapsed((prev) => !prev)}
+        onSelectConversation={handleSelectConversation}
+        onNewConversation={handleNewConversation}
+        onDeleteConversation={handleDeleteConversation}
+        onRenameConversation={handleRenameConversation}
+        onTogglePinConversation={handleTogglePinConversation}
+        onToggleTheme={() => setIsDark((prev) => !prev)}
+      />
+
+      {/* Main Workspace */}
+      <div className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
+        <WorkspaceHeader
+          conversation={activeConversation}
+          viewMode={viewMode}
+          isSidebarCollapsed={isSidebarCollapsed}
+          isFloatingGraphOpen={isFloatingGraphOpen}
+          highlightVisibility={highlightVisibility}
+          onChangeHighlightVisibility={handleChangeHighlightVisibility}
+          isExtensionMode={extensionMode}
+          geminiStatusText={geminiStatusText}
+          onChangeViewMode={(mode) => {
+            setColumnJumpTarget(null);
+            setViewMode(mode);
+            if (mode === 'graph' || mode === 'split') {
+              setIsFloatingGraphOpen(false);
+            }
+            if (mode === 'graph' && activeConversation.activeNodeId) {
+              setInspectedNodeId(activeConversation.activeNodeId);
+            }
+          }}
+          onOpenMobileSidebar={() => setIsMobileSidebarOpen(true)}
+          onExpandDesktopSidebar={() => setIsSidebarCollapsed(false)}
+          onToggleFloatingGraph={() => setIsFloatingGraphOpen((prev) => !prev)}
+          onSyncWithGemini={extensionMode ? requestGeminiSync : undefined}
+          onReturnToGemini={extensionMode ? requestCloseFolioOverlay : undefined}
+        />
+
+        <main
+          ref={splitContainerRef}
+          className={`flex flex-1 min-h-0 overflow-hidden relative ${
+            isResizingSplit ? 'select-none cursor-col-resize' : ''
+          }`}
+        >
+          {/* Mode: Folio Side-by-Side Branch Columns */}
+          {viewMode === 'columns' && (
+            <FolioColumnsView
+              conversation={activeConversation}
+              queuedBranches={activeConvQueuedBranches}
+              highlightVisibility={highlightVisibility}
+              draftBranch={draftBranch}
+              inlineQuote={inlineQuote}
+              jumpTarget={columnJumpTarget}
+              isStreaming={isStreaming}
+              streamingNodeId={streamingNodeId}
+              streamingText={streamingText}
+              streamingPhase={streamingPhase}
+              isDictating={isDictating}
+              dictationUpdate={dictationUpdate}
+              onToggleDictation={handleToggleDictation}
+              contextMode={activeContextMode}
+              onToggleContextMode={handleToggleContextMode}
+              onSendMessage={handleSendMessage}
+              onStopStreaming={stopStreaming}
+              onRetryNode={handleRetryNode}
+              onFeedbackNode={handleFeedbackNode}
+              speakingNodeId={speakingNodeId}
+              onToggleTtsNode={handleToggleTtsNode}
+              onResponseActionNode={extensionMode ? handleResponseActionNode : undefined}
+              onOpenGeminiChat={
+                extensionMode ? (chatId) => openGeminiChatInNativeUI(chatId, true) : undefined
+              }
+              geminiTools={extensionMode ? geminiUiState?.tools : undefined}
+              hasGeminiToolsDrawer={extensionMode ? Boolean(geminiUiState?.hasToolsDrawer) : false}
+              onToggleGeminiTool={extensionMode ? toggleGeminiToolNative : undefined}
+              onRequestGeminiTools={extensionMode ? requestGeminiToolsDiscovery : undefined}
+              isExtensionMode={extensionMode}
+              geminiUiState={extensionMode ? geminiUiState : null}
+              onSelectGeminiModel={extensionMode ? selectGeminiModelNative : undefined}
+              onSelectGeminiThinkingLevel={
+                extensionMode ? selectGeminiThinkingLevelNative : undefined
+              }
+              onRequestGeminiUiState={extensionMode ? requestGeminiUiState : undefined}
+              onChangePreset={handleChangePreset}
+              onEditAndResendNode={handleEditAndResendNode}
+              onSelectBranchNode={handleSelectBranchNode}
+              onOpenBranchFromHighlight={handleOpenBranchFromHighlight}
+              onFocusQueuedBranch={handleFocusQueuedBranch}
+              onOpenDraftBranch={(draft) => setDraftBranch(draft)}
+              onCloseDraftBranch={() => setDraftBranch(null)}
+              onClearInlineQuote={() => setInlineQuote(null)}
+              onRenameBranch={handleRenameBranch}
+              onToggleAbandoned={handleToggleAbandoned}
+              onDeleteSubtree={handleDeleteSubtree}
+            />
+          )}
+
+          {/* Mode: Linear Chat Flow or Split */}
+          {(viewMode === 'chat' || viewMode === 'split') && (
+            <div
+              style={
+                viewMode === 'split'
+                  ? { flexBasis: `${splitRatio}%`, flexGrow: 0, flexShrink: 0 }
+                  : undefined
+              }
+              className={
+                viewMode === 'split'
+                  ? 'w-full md:w-auto h-full min-w-0 max-w-full'
+                  : 'w-full h-full min-w-0'
+              }
+            >
+              <ChatPanel
+                conversation={activeConversation}
+                viewMode={viewMode}
+                queuedBranches={activeConvQueuedBranches}
+                highlightVisibility={highlightVisibility}
+                branchParentId={branchParentId}
+                branchQuote={branchQuote}
+                inlineQuote={inlineQuote?.text}
+                searchHighlight={searchHighlight}
+                jumpTarget={columnJumpTarget}
+                isStreaming={isStreaming}
+                streamingNodeId={streamingNodeId}
+                streamingText={streamingText}
+                streamingPhase={streamingPhase}
+                isDictating={isDictating}
+                dictationUpdate={dictationUpdate}
+                onToggleDictation={handleToggleDictation}
+                contextMode={activeContextMode}
+                onToggleContextMode={handleToggleContextMode}
+                onSendMessage={handleSendMessage}
+                onStopStreaming={stopStreaming}
+                onRetryNode={handleRetryNode}
+                onFeedbackNode={handleFeedbackNode}
+                speakingNodeId={speakingNodeId}
+                onToggleTtsNode={handleToggleTtsNode}
+                onResponseActionNode={extensionMode ? handleResponseActionNode : undefined}
+                onOpenGeminiChat={
+                  extensionMode ? (chatId) => openGeminiChatInNativeUI(chatId, true) : undefined
+                }
+                geminiTools={extensionMode ? geminiUiState?.tools : undefined}
+                hasGeminiToolsDrawer={extensionMode ? Boolean(geminiUiState?.hasToolsDrawer) : false}
+                onToggleGeminiTool={extensionMode ? toggleGeminiToolNative : undefined}
+                onRequestGeminiTools={extensionMode ? requestGeminiToolsDiscovery : undefined}
+                isExtensionMode={extensionMode}
+                geminiUiState={extensionMode ? geminiUiState : null}
+                onSelectGeminiModel={extensionMode ? selectGeminiModelNative : undefined}
+                onSelectGeminiThinkingLevel={
+                  extensionMode ? selectGeminiThinkingLevelNative : undefined
+                }
+                onRequestGeminiUiState={extensionMode ? requestGeminiUiState : undefined}
+                onChangePreset={handleChangePreset}
+                onEditAndResendNode={handleEditAndResendNode}
+                onSelectBranchNode={handleSelectBranchNode}
+                onOpenBranchFromHighlight={handleOpenBranchFromHighlight}
+                onFocusQueuedBranch={handleFocusQueuedBranch}
+                onStartBranchFrom={handleStartBranchFrom}
+                onOpenSideBranchPane={handleOpenSideBranchPane}
+                onCancelBranchTarget={() => {
+                  setBranchParentId(null);
+                  setBranchQuote(undefined);
+                }}
+                onClearInlineQuote={() => setInlineQuote(null)}
+                onClearSearchHighlight={() => setSearchHighlight(null)}
+                onToggleAbandoned={handleToggleAbandoned}
+                onDeleteSubtree={handleDeleteSubtree}
+              />
+            </div>
+          )}
+
+          {/* Draggable Split Resize Handle */}
+          {viewMode === 'split' && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Split-Größe anpassen (Doppelklick zum Zurücksetzen)"
+              title="Ziehen zum Anpassen · Doppelklick für 50/50"
+              data-testid="split-resize-handle"
+              onDoubleClick={() => setSplitRatio(50)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                const container = splitContainerRef.current;
+                if (!container) return;
+                setIsResizingSplit(true);
+                const rect = container.getBoundingClientRect();
+                const onMove = (ev: PointerEvent) => {
+                  if (rect.width <= 0) return;
+                  const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+                  setSplitRatio(Math.max(24, Math.min(76, pct)));
+                };
+                const onUp = () => {
+                  setIsResizingSplit(false);
+                  window.removeEventListener('pointermove', onMove);
+                  window.removeEventListener('pointerup', onUp);
+                  window.removeEventListener('pointercancel', onUp);
+                };
+                window.addEventListener('pointermove', onMove);
+                window.addEventListener('pointerup', onUp);
+                window.addEventListener('pointercancel', onUp);
+              }}
+              className={`hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-slate-200/80 dark:border-slate-800/90 transition-colors ${
+                isResizingSplit
+                  ? 'bg-blue-500/30 border-blue-500'
+                  : 'bg-slate-100/70 dark:bg-slate-900/70 hover:bg-blue-500/20 hover:border-blue-400'
+              }`}
+            >
+              <span className="h-8 w-0.5 rounded-full bg-slate-300 dark:bg-slate-700" aria-hidden="true" />
+            </div>
+          )}
+
+          {/* Mode: 2D Branch Graph (Split right pane or Full view) */}
+          {(viewMode === 'split' || viewMode === 'graph') && (
+            <div
+              className={
+                viewMode === 'split'
+                  ? 'hidden md:flex flex-1 h-full min-w-0'
+                  : 'flex w-full h-full min-w-0'
+              }
+            >
+              <BranchGraph2D
+                conversation={activeConversation}
+                selectedNodeId={
+                  viewMode === 'graph' ? inspectedNodeId : activeConversation.activeNodeId
+                }
+                branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
+                colorPrefs={colorPrefs}
+                onSelectNode={handleSelectGraphNode}
+                onStartBranchFrom={handleStartBranchFrom}
+                onSetBranchColor={handleSetBranchColor}
+                onChangeDefaultColorScope={handleChangeDefaultColorScope}
+                onDeleteSavedColor={handleDeleteSavedColor}
+                onRenameBranch={handleRenameBranch}
+                onCreateMergedBranch={handleCreateMergedBranch}
+                onDeleteSubtree={handleDeleteSubtree}
+              />
+
+              {viewMode === 'graph' && inspectedNode && (
+                <NodeInspector
+                  node={inspectedNode}
+                  depth={inspectedDepth}
+                  childCount={inspectedChildren}
+                  canDelete={isBranchEntryNode(activeConversation, inspectedNode.id)}
+                  isRootBranch={inspectedNode.parentId === null}
+                  isStreaming={isStreaming}
+                  onClose={() => setInspectedNodeId(null)}
+                  onOpenInChat={(nodeId) => {
+                    handleSelectBranchNode(nodeId, false);
+                    setViewMode('split');
+                  }}
+                  onOpenGeminiChat={
+                    extensionMode
+                      ? (chatId) => openGeminiChatInNativeUI(chatId, true)
+                      : undefined
+                  }
+                  onBranchAndSend={(parentId, prompt, branchLabel) =>
+                    handleSendMessage(prompt, {
+                      parentId,
+                      branchLabel,
+                      isBranchStart: true,
+                    })
+                  }
+                  onRenameBranch={handleRenameBranch}
+                  onToggleAbandoned={handleToggleAbandoned}
+                  onDeleteSubtree={handleDeleteSubtree}
+                />
+              )}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Floating Text-Selection Branching Toolbar */}
+      <SelectionBranchPopover
+        onBranchSelection={handleBranchFromTextSelection}
+        onQueueBranchSelection={handleQueueBranchSelection}
+      />
+
+      {/* Floating Draggable Branch-Merkliste (Reading Queue) */}
+      <BranchQueueTray
+        items={activeConvQueuedBranches}
+        isStreaming={isStreaming}
+        newestItemId={newestQueuedBranchId}
+        focusedItemRequest={focusedQueuedBranchRequest}
+        onUpdatePrompt={(itemId, prompt) =>
+          setQueuedBranches((prev) =>
+            prev.map((q) => (q.id === itemId ? { ...q, prompt } : q))
+          )
+        }
+        onToggleItemSummary={(itemId) =>
+          setQueuedBranches((prev) =>
+            prev.map((q) =>
+              q.id === itemId ? { ...q, includeSummary: !q.includeSummary } : q
+            )
+          )
+        }
+        onSendItem={handleSendQueuedBranch}
+        onRemoveItem={(itemId) =>
+          setQueuedBranches((prev) => prev.filter((q) => q.id !== itemId))
+        }
+        onClearAll={() =>
+          setQueuedBranches((prev) =>
+            prev.filter((q) => q.conversationId !== activeConversation.id)
+          )
+        }
+        onFocusSourceNode={(nodeId) => handleSelectGraphNode(nodeId)}
+      />
+
+      {/* Detached Floating 2D-Baum Window (only in Flow & Spalten where 2D tree isn't already open) */}
+      {isFloatingGraphOpen && (viewMode === 'chat' || viewMode === 'columns') && (
+        <FloatingGraphWindow
+          conversation={activeConversation}
+          branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
+          colorPrefs={colorPrefs}
+          onSelectNode={handleSelectGraphNode}
+          onStartBranchFrom={(nodeId) => {
+            if (viewMode === 'columns') {
+              handleOpenSideBranchPane({ parentId: nodeId });
+            } else {
+              handleStartBranchFrom(nodeId);
+            }
+          }}
+          onSetBranchColor={handleSetBranchColor}
+          onChangeDefaultColorScope={handleChangeDefaultColorScope}
+          onDeleteSavedColor={handleDeleteSavedColor}
+          onRenameBranch={handleRenameBranch}
+          onCreateMergedBranch={handleCreateMergedBranch}
+          onDeleteSubtree={handleDeleteSubtree}
+          onClose={() => setIsFloatingGraphOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

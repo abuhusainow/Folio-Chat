@@ -1,0 +1,125 @@
+/* Folio Chat Chrome Extension — Gemini UI Toggle & Fullscreen Overlay */
+
+.folio-gemini-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+  color: #ffffff;
+  font-family: "Google Sans", "DM Sans", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.28);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.folio-gemini-toggle-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.38);
+  background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%);
+}
+
+.folio-gemini-toggle-btn:active {
+  transform: translateY(0);
+}
+
+.folio-gemini-toggle-btn.folio-btn-inline {
+  margin-left: 10px;
+  z-index: 1000;
+}
+
+.folio-gemini-toggle-btn.folio-btn-floating {
+  position: fixed;
+  top: 12px;
+  right: 76px;
+  z-index: 2147483000;
+}
+
+.folio-gemini-toggle-btn.folio-btn-tracked {
+  border-color: rgba(16, 185, 129, 0.45);
+  box-shadow: 0 2px 12px rgba(16, 185, 129, 0.28);
+}
+
+.folio-gemini-toggle-btn .folio-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.folio-gemini-toggle-btn .folio-btn-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+#folio-chat-overlay-container {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 2147483640;
+  background: #fafafb;
+  transition: opacity 0.16s ease;
+}
+
+#folio-chat-overlay-container.folio-overlay-hidden {
+  display: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+#folio-chat-overlay-container.folio-overlay-visible {
+  display: block;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.folio-overlay-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+}
+
+/* Native https://gemini.google.com Live Portal layer for interactive web apps
+   whose CSP restricts framing to frame-ancestors https://gemini.google.com */
+#folio-native-portal-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483645;
+}
+
+#folio-native-portal-layer.folio-portal-hidden {
+  display: none !important;
+}
+
+.folio-portal-clip {
+  position: fixed;
+  overflow: hidden;
+  pointer-events: none;
+  background: transparent;
+}
+
+.folio-portal-iframe {
+  position: absolute;
+  border: 0;
+  background: #ffffff;
+  pointer-events: auto;
+  display: block;
+}

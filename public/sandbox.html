@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Folio Chat Interactive Sandbox</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #ffffff;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #folio-app-frame {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background: #ffffff;
+      }
+    </style>
+  </head>
+  <body>
+    <iframe
+      id="folio-app-frame"
+      title="Folio Chat Interactive Preview"
+      allow="accelerometer; autoplay; clipboard-read; clipboard-write; fullscreen; gyroscope"
+    ></iframe>
+    <script>
+      (function () {
+        var frame = document.getElementById('folio-app-frame');
+        var currentAppId = null;
+
+        function buildCompatShim(appId) {
+          var safeAppId = JSON.stringify(appId || '');
+          return (
+            '<script data-folio-compat="1">' +
+            '(function(){' +
+            'function makeMemStorage(){var s=Object.create(null);return{' +
+            'getItem:function(k){return Object.prototype.hasOwnProperty.call(s,String(k))?s[String(k)]:null;},' +
+            'setItem:function(k,v){s[String(k)]=String(v);},' +
+            'removeItem:function(k){delete s[String(k)];},' +
+            'clear:function(){s=Object.create(null);},' +
+            'key:function(i){var ks=Object.keys(s);return i>=0&&i<ks.length?ks[i]:null;},' +
+            'get length(){return Object.keys(s).length;}' +
+            '};}' +
+            '["localStorage","sessionStorage"].forEach(function(name){' +
+            'try{var t=window[name];var p="__folio_test__";t.setItem(p,"1");t.removeItem(p);}' +
+            'catch(_){try{Object.defineProperty(window,name,{value:makeMemStorage(),configurable:true});}catch(__){}}' +
+            '});' +
+            'try{var origPush=history.pushState,origRepl=history.replaceState;' +
+            'if(origPush){history.pushState=function(){try{return origPush.apply(history,arguments);}catch(_){}};}' +
+            'if(origRepl){history.replaceState=function(){try{return origRepl.apply(history,arguments);}catch(_){}};}' +
+            '}catch(_){}' +
+            'var appId=' + safeAppId + ';' +
+            'window.addEventListener("error",function(ev){' +
+            'try{if(ev&&ev.message){window.parent.postMessage({type:"FOLIO_SANDBOX_ERROR",appId:appId,message:String(ev.message)},"*");}}catch(_){}' +
+            '});' +
+            '})();' +
+            '<\/script>'
+          );
+        }
+
+        function injectCompatShim(html, appId) {
+          var shim = buildCompatShim(appId);
+          var headOpenRe = /<head\b[^>]*>/i;
+          if (headOpenRe.test(html)) {
+            return html.replace(headOpenRe, function (match) {
+              return match + '\n' + shim;
+            });
+          }
+          var htmlOpenRe = /<html\b[^>]*>/i;
+          if (htmlOpenRe.test(html)) {
+            return html.replace(htmlOpenRe, function (match) {
+              return match + '\n<head>' + shim + '</head>';
+            });
+          }
+          return (
+            '<!doctype html><html><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />' +
+            shim +
+            '</head><body>' +
+            html +
+            '</body></html>'
+          );
+        }
+
+        function notifyReady() {
+          try {
+            window.parent.postMessage({ type: 'FOLIO_SANDBOX_READY' }, '*');
+          } catch (_) {
+            // Ignore if opened standalone
+          }
+        }
+
+        window.addEventListener('message', function (event) {
+          var data = event && event.data;
+          if (!data || typeof data !== 'object') return;
+
+          if (data.type === 'FOLIO_SANDBOX_ERROR' && event.source === frame.contentWindow) {
+            try {
+              window.parent.postMessage(
+                {
+                  type: 'FOLIO_SANDBOX_ERROR',
+                  appId: data.appId || currentAppId,
+                  message: data.message || 'Unbekannter Laufzeitfehler',
+                },
+                '*'
+              );
+            } catch (_) {
+              // Ignore
+            }
+            return;
+          }
+
+          if (data.type === 'FOLIO_SANDBOX_RENDER' && typeof data.html === 'string') {
+            currentAppId = data.appId || null;
+            var preparedHtml = injectCompatShim(data.html, currentAppId);
+
+            // Replace inner iframe on every render so global JS state, timers & listeners reset cleanly
+            var nextFrame = document.createElement('iframe');
+            nextFrame.id = 'folio-app-frame';
+            nextFrame.title = data.title || 'Folio Chat Interactive Preview';
+            nextFrame.allow =
+              'accelerometer; autoplay; clipboard-read; clipboard-write; fullscreen; gyroscope';
+            nextFrame.srcdoc = preparedHtml;
+
+            if (frame && frame.parentNode) {
+              frame.parentNode.replaceChild(nextFrame, frame);
+            } else {
+              document.body.appendChild(nextFrame);
+            }
+            frame = nextFrame;
+
+            try {
+              window.parent.postMessage(
+                { type: 'FOLIO_SANDBOX_RENDERED', appId: currentAppId },
+                '*'
+              );
+            } catch (_) {
+              // Ignore
+            }
+          }
+        });
+
+        notifyReady();
+        if (document.readyState !== 'complete') {
+          window.addEventListener('load', notifyReady, { once: true });
+        }
+      })();
+    </script>
+  </body>
+</html>

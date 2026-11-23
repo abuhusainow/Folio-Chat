@@ -1,0 +1,217 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addNode,
+  buildApiHistory,
+  createEmptyConversation,
+  deleteSubtree,
+  getActiveBranchBreadcrumb,
+  getBranchStats,
+  getDeepestLeaf,
+  getPathToNode,
+  getSiblingInfo,
+  isBranchEntryNode,
+  splitPathIntoBranchColumns,
+  toggleBranchAbandoned,
+} from './treeOps';
+import { buildBranchOutline } from './branchOutline';
+import { createSeedConversations } from '../data/seedChats';
+
+test('creates multi-level branches and isolates API history per branch', () => {
+  let conv = createEmptyConversation();
+
+  const r1 = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'Hallo Gemini' });
+  conv = r1.conversation;
+  assert.equal(conv.title, 'Hallo Gemini');
+
+  const m1 = addNode(conv, { id: 'm1', parentId: 'u1', role: 'model', content: 'Antwort 1' });
+  conv = m1.conversation;
+
+  // Branch A off m1
+  const b1u = addNode(conv, {
+    id: 'b1u',
+    parentId: 'm1',
+    role: 'user',
+    content: 'Pfad A vertiefen',
+    branchLabel: 'Pfad A',
+  });
+  conv = b1u.conversation;
+  const b1m = addNode(conv, { id: 'b1m', parentId: 'b1u', role: 'model', content: 'Antwort A' });
+  conv = b1m.conversation;
+
+  // Branch B off m1 (sibling of Branch A)
+  const b2u = addNode(conv, {
+    id: 'b2u',
+    parentId: 'm1',
+    role: 'user',
+    content: 'Pfad B testen',
+    branchLabel: 'Pfad B',
+  });
+  conv = b2u.conversation;
+
+  // Sub-branch A1 off b1m
+  const b1a = addNode(conv, {
+    id: 'b1a',
+    parentId: 'b1m',
+    role: 'user',
+    content: 'Sub-Branch A1',
+    branchLabel: 'Sub A1',
+  });
+  conv = b1a.conversation;
+
+  // Verify branch isolation: API history for Branch B must NOT contain Branch A messages
+  const historyB = buildApiHistory(conv, 'b2u');
+  assert.deepEqual(
+    historyB.map((m) => m.text),
+    ['Hallo Gemini', 'Antwort 1', 'Pfad B testen']
+  );
+
+  // Verify path for Sub-Branch A1
+  const pathA1 = getPathToNode(conv, 'b1a');
+  assert.deepEqual(
+    pathA1.map((n) => n.id),
+    ['u1', 'm1', 'b1u', 'b1m', 'b1a']
+  );
+
+  // Sibling info at fork point
+  const siblingInfo = getSiblingInfo(conv, 'b2u');
+  assert.equal(siblingInfo.total, 2);
+  assert.equal(siblingInfo.index, 1);
+
+  // Breadcrumb reflects nested branch path
+  const crumb = getActiveBranchBreadcrumb(conv, 'b1a');
+  assert.deepEqual(crumb, ['Hauptpfad', 'Pfad A', 'Sub A1']);
+});
+
+test('toggles abandoned branch status and reports branch statistics accurately', () => {
+  const [seed] = createSeedConversations();
+  const stats = getBranchStats(seed);
+
+  assert.equal(stats.totalNodes, 12);
+  assert.equal(stats.branchCount, 4); // Sub1A, Sub1B, Branch2, Branch3
+  assert.equal(stats.maxDepth, 6);
+  assert.equal(stats.abandonedCount, 1); // n_b3_m is abandoned
+  assert.equal(stats.forkCount, 2); // n_root_m1 (3 children) and n_b1_m (2 children)
+
+  const resumed = toggleBranchAbandoned(seed, 'n_b3_m');
+  assert.equal(resumed.nodes['n_b3_m'].status, 'active');
+  assert.equal(getBranchStats(resumed).abandonedCount, 0);
+
+  const reAbandoned = toggleBranchAbandoned(resumed, 'n_b3_m');
+  assert.equal(reAbandoned.nodes['n_b3_m'].status, 'abandoned');
+});
+
+test('deletes a subtree cleanly and recovers activeNodeId safely', () => {
+  const [seed] = createSeedConversations();
+  // Active node is n_b1_sub1_m (inside Branch 1 -> Sub-Branch 1A)
+  assert.equal(seed.activeNodeId, 'n_b1_sub1_m');
+
+  // Delete Sub-Branch 1A root (n_b1_sub1_u); should remove n_b1_sub1_u and n_b1_sub1_m
+  const updated = deleteSubtree(seed, 'n_b1_sub1_u');
+  assert.equal(updated.nodes['n_b1_sub1_u'], undefined);
+  assert.equal(updated.nodes['n_b1_sub1_m'], undefined);
+  assert.ok(updated.nodes['n_b1_sub2_m']);
+  // Active node should fall back cleanly to remaining sibling leaf n_b1_sub2_m
+  assert.equal(updated.activeNodeId, 'n_b1_sub2_m');
+
+  // Deepest leaf helper from Branch 1 root reaches n_b1_sub2_m
+  assert.equal(getDeepestLeaf(updated, 'n_b1_u'), 'n_b1_sub2_m');
+});
+
+test('splits active path into side-by-side Folio branch columns', () => {
+  const [seed] = createSeedConversations();
+  const cols = splitPathIntoBranchColumns(seed, seed.activeNodeId);
+
+  assert.equal(cols.length, 3);
+  assert.equal(cols[0].title, 'Hauptchat');
+  assert.deepEqual(
+    cols[0].nodes.map((n) => n.id),
+    ['n_root_u1', 'n_root_m1']
+  );
+
+  assert.equal(cols[1].title, 'Pendler-Kompass');
+  assert.equal(cols[1].originNodeId, 'n_root_m1');
+  assert.equal(cols[1].siblingInfo.total, 3);
+
+  assert.equal(cols[2].title, 'GTFS-RT & Daten');
+  assert.equal(cols[2].originNodeId, 'n_b1_m');
+  assert.equal(cols[2].siblingInfo.total, 2);
+
+  // Adding a regular continuation keeps it inside column 3
+  const followUp = addNode(seed, {
+    id: 'u_follow',
+    parentId: 'n_b1_sub1_m',
+    role: 'user',
+    content: 'Noch ein Detail zu Redis?',
+  });
+  const colsWithFollowUp = splitPathIntoBranchColumns(followUp.conversation, 'u_follow');
+  assert.equal(colsWithFollowUp.length, 3);
+  assert.equal(colsWithFollowUp[2].nodes.length, 3);
+
+  // Creating an explicit text-selection branch spawns a new 4th column even as first child
+  const quotedBranch = addNode(seed, {
+    id: 'u_quote',
+    parentId: 'n_b1_sub1_m',
+    role: 'user',
+    content: 'Erkläre OpenTripPlanner genauer',
+    sourceQuote: 'OpenTripPlanner 2 / Motis',
+    isBranchStart: true,
+  });
+  const colsWithQuote = splitPathIntoBranchColumns(quotedBranch.conversation, 'u_quote');
+  assert.equal(colsWithQuote.length, 4);
+  assert.equal(colsWithQuote[3].sourceQuote, 'OpenTripPlanner 2 / Motis');
+  assert.equal(colsWithQuote[3].originNodeId, 'n_b1_sub1_m');
+});
+
+test('isBranchEntryNode matches the exact 1:1 set of 2D-tree Einstiegspunkte (never intermediate prompts or outputs)', () => {
+  let conv = createEmptyConversation('Mechatronics');
+  const u1 = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'Root prompt', createdAt: 100 });
+  const m1 = addNode(u1.conversation, { id: 'm1', parentId: 'u1', role: 'model', content: 'Root reply 1', createdAt: 101 });
+  // Continuation turn inside Hauptchat (NOT a branch entry point!)
+  const u2 = addNode(m1.conversation, { id: 'u2', parentId: 'm1', role: 'user', content: 'Follow-up in Hauptchat', createdAt: 102 });
+  const m2 = addNode(u2.conversation, { id: 'm2', parentId: 'u2', role: 'model', content: 'Root reply 2', createdAt: 103 });
+  // Branch 1 off m1
+  const b1u1 = addNode(m2.conversation, { id: 'b1u1', parentId: 'm1', role: 'user', content: 'Branch 1 start', isBranchStart: true, createdAt: 200 });
+  const b1m1 = addNode(b1u1.conversation, { id: 'b1m1', parentId: 'b1u1', role: 'model', content: 'Branch 1 reply 1', createdAt: 201 });
+  // Continuation inside Branch 1 (NOT a branch entry point!)
+  const b1u2 = addNode(b1m1.conversation, { id: 'b1u2', parentId: 'b1m1', role: 'user', content: 'Branch 1 follow-up', createdAt: 202 });
+  const b1m2 = addNode(b1u2.conversation, { id: 'b1m2', parentId: 'b1u2', role: 'model', content: 'Branch 1 reply 2', createdAt: 203 });
+  // Sub-branch off b1m2
+  const b1sub = addNode(b1m2.conversation, { id: 'b1sub', parentId: 'b1m2', role: 'user', content: 'Sub-branch start', isBranchStart: true, createdAt: 300 });
+  const b1subm = addNode(b1sub.conversation, { id: 'b1subm', parentId: 'b1sub', role: 'model', content: 'Sub-branch reply', createdAt: 301 });
+  // Merge branch from m2 + b1m2
+  const mergeU = addNode(b1subm.conversation, {
+    id: 'mergeU',
+    parentId: 'm2',
+    role: 'user',
+    content: 'Merge synthesis',
+    isBranchStart: true,
+    mergeParentIds: ['m2', 'b1m2'],
+    mergeSourceNodeIds: ['m2', 'b1m2'],
+    createdAt: 400,
+  });
+  const mergeM = addNode(mergeU.conversation, { id: 'mergeM', parentId: 'mergeU', role: 'model', content: 'Merged reply', createdAt: 401 });
+  conv = mergeM.conversation;
+
+  const outlineEntryIds = new Set(buildBranchOutline(conv).map((e) => e.rootNodeId));
+  const deletableIds = new Set(
+    Object.keys(conv.nodes).filter((id) => isBranchEntryNode(conv, id))
+  );
+
+  assert.deepEqual(deletableIds, outlineEntryIds);
+  assert.deepEqual(
+    Array.from(deletableIds).sort(),
+    ['b1sub', 'b1u1', 'mergeU', 'u1']
+  );
+
+  // Intermediate user prompts and ALL model outputs must NOT be deletable
+  for (const nonEntryId of ['m1', 'u2', 'm2', 'b1m1', 'b1u2', 'b1m2', 'b1subm', 'mergeM']) {
+    assert.equal(isBranchEntryNode(conv, nonEntryId), false, `${nonEntryId} must not be deletable`);
+  }
+
+  // Deleting b1u1 cleans dangling references in mergeU.mergeParentIds / mergeSourceNodeIds
+  const afterDel = deleteSubtree(conv, 'b1u1');
+  assert.deepEqual(afterDel.nodes['mergeU']?.mergeParentIds, ['m2']);
+  assert.deepEqual(afterDel.nodes['mergeU']?.mergeSourceNodeIds, ['m2']);
+});
+

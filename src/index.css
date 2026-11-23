@@ -1,0 +1,434 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Architectural dot-grid backdrop for 2D branch canvas */
+.branch-canvas-grid {
+  background-image: radial-gradient(circle, rgba(15, 23, 42, 0.11) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.dark .branch-canvas-grid {
+  background-image: radial-gradient(circle, rgba(226, 232, 240, 0.11) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}
+
+/* Markdown prose inside chat messages — calibrated to match Gemini Luminous typography */
+.chat-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.chat-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.chat-markdown p {
+  margin-top: 0.75rem;
+  margin-bottom: 0.85rem;
+  line-height: 1.75;
+}
+
+.chat-markdown p + ul,
+.chat-markdown p + ol {
+  margin-top: 0.45rem;
+}
+
+.chat-markdown strong,
+.chat-markdown b {
+  font-weight: 600;
+}
+
+.chat-markdown h1,
+.chat-markdown h2,
+.chat-markdown h3,
+.chat-markdown h4 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.38;
+  margin-top: 1.55rem;
+  margin-bottom: 0.5rem;
+}
+
+.chat-markdown h1 {
+  font-size: 1.375rem;
+  margin-top: 1.7rem;
+}
+
+.chat-markdown h2 {
+  font-size: 1.1875rem;
+}
+
+.chat-markdown h3 {
+  font-size: 1.0625rem;
+  margin-top: 1.35rem;
+  margin-bottom: 0.45rem;
+}
+
+.chat-markdown h4 {
+  font-size: 1rem;
+  margin-top: 1.15rem;
+  margin-bottom: 0.35rem;
+}
+
+.chat-markdown ul {
+  list-style-type: circle;
+  padding-left: 1.85rem;
+  margin-top: 0.55rem;
+  margin-bottom: 0.95rem;
+}
+
+.chat-markdown ul ul {
+  list-style-type: disc;
+  margin-top: 0.35rem;
+  margin-bottom: 0.35rem;
+}
+
+.chat-markdown ol {
+  list-style-type: decimal;
+  padding-left: 1.85rem;
+  margin-top: 0.55rem;
+  margin-bottom: 0.95rem;
+}
+
+.chat-markdown li {
+  padding-left: 0.35rem;
+  margin-top: 0.55rem;
+  margin-bottom: 0.55rem;
+  line-height: 1.72;
+}
+
+.chat-markdown li::marker {
+  color: currentColor;
+  font-weight: 400;
+}
+
+.chat-markdown li > p {
+  margin-top: 0.35rem;
+  margin-bottom: 0.35rem;
+  line-height: 1.72;
+}
+
+.chat-markdown li > p:first-child {
+  margin-top: 0;
+}
+
+.chat-markdown li > p:last-child {
+  margin-bottom: 0;
+}
+
+.chat-markdown blockquote {
+  border-left: 3px solid rgba(100, 116, 139, 0.35);
+  padding-left: 0.95rem;
+  margin: 0.85rem 0;
+  color: rgba(71, 85, 105, 0.95);
+}
+
+.dark .chat-markdown blockquote {
+  border-left-color: rgba(148, 163, 184, 0.35);
+  color: rgba(203, 213, 225, 0.9);
+}
+
+.chat-markdown hr {
+  border: 0;
+  border-top: 1px solid rgba(148, 163, 184, 0.28);
+  margin: 1.35rem 0;
+}
+
+.chat-markdown code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.25rem;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.dark .chat-markdown code:not(pre code) {
+  background: rgba(248, 250, 252, 0.1);
+}
+
+.chat-markdown pre {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.55;
+  overflow-x: auto;
+  padding: 0.85rem 1rem;
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+  border-radius: 0.5rem;
+  background: #141821;
+  color: #e2e8f0;
+}
+
+.chat-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.875rem;
+}
+
+.chat-markdown th,
+.chat-markdown td {
+  border: 1px solid rgba(100, 116, 139, 0.25);
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+
+.chat-markdown th {
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.dark .chat-markdown th {
+  background: rgba(248, 250, 252, 0.04);
+}
+
+.chat-markdown img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid rgba(100, 116, 139, 0.22);
+}
+
+.dark .chat-markdown img {
+  border-color: rgba(148, 163, 184, 0.2);
+}
+
+/* Gemini-style KaTeX math rendering (display + inline) */
+.chat-markdown .katex-display {
+  margin: 1.5rem 0;
+  padding: 0.2rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.chat-markdown li .katex-display {
+  margin: 1.25rem 0;
+}
+
+.chat-markdown .katex-display > .katex {
+  display: inline-block;
+  text-align: initial;
+  font-size: 1.28em;
+}
+
+.chat-markdown .katex {
+  font-size: 1.18em;
+  line-height: 1.2;
+  color: inherit;
+}
+
+.folio-column-markdown .katex-display {
+  margin: 1.1rem 0;
+}
+
+.folio-column-markdown .katex-display > .katex {
+  font-size: 1.16em;
+}
+
+.chat-markdown .katex .katex-mathml {
+  position: absolute;
+  clip: rect(1px, 1px, 1px, 1px);
+  clip-path: inset(50%);
+  padding: 0;
+  border: 0;
+  height: 1px;
+  width: 1px;
+  overflow: hidden;
+}
+
+/* Native CSS Custom Highlight for in-chat search results (zero DOM mutation) */
+::highlight(folio-search-hit) {
+  background-color: #fde047;
+  color: #111827;
+}
+
+.dark ::highlight(folio-search-hit) {
+  background-color: #facc15;
+  color: #0f172a;
+}
+
+/* Interactive inline highlights for branched ("Rechts verzweigen") & queued ("Vormerken") passages */
+.folio-branch-mark {
+  color: inherit;
+  border-radius: 3px;
+  padding: 0.04em 0.14em;
+  margin: 0 -0.05em;
+  cursor: pointer;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.folio-branch-mark:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 1px;
+}
+
+.folio-branch-mark--branch {
+  background-color: rgba(59, 130, 246, 0.13);
+  border-bottom: 1.5px solid rgba(37, 99, 235, 0.58);
+}
+
+.folio-branch-mark--branch:hover {
+  background-color: rgba(59, 130, 246, 0.24);
+  border-bottom-color: rgba(37, 99, 235, 0.9);
+}
+
+.dark .folio-branch-mark--branch {
+  background-color: rgba(96, 165, 250, 0.18);
+  border-bottom-color: rgba(96, 165, 250, 0.68);
+}
+
+.dark .folio-branch-mark--branch:hover {
+  background-color: rgba(96, 165, 250, 0.3);
+  border-bottom-color: rgba(147, 197, 253, 0.95);
+}
+
+.folio-branch-mark--branch.folio-branch-mark--open {
+  background-color: rgba(59, 130, 246, 0.21);
+  border-bottom: 2px solid rgba(37, 99, 235, 0.85);
+}
+
+.dark .folio-branch-mark--branch.folio-branch-mark--open {
+  background-color: rgba(96, 165, 250, 0.26);
+  border-bottom-color: rgba(147, 197, 253, 0.92);
+}
+
+.folio-branch-mark--branch.folio-branch-mark--custom {
+  background-color: var(--branch-mark-bg, rgba(59, 130, 246, 0.15));
+  border-bottom-color: var(--branch-mark-border, rgba(37, 99, 235, 0.65));
+}
+
+.folio-branch-mark--branch.folio-branch-mark--custom:hover {
+  background-color: var(--branch-mark-bg-hover, rgba(59, 130, 246, 0.28));
+}
+
+.folio-branch-mark--queued {
+  background-color: rgba(139, 92, 246, 0.12);
+  border-bottom: 1.5px dashed rgba(124, 58, 237, 0.68);
+}
+
+.folio-branch-mark--queued:hover {
+  background-color: rgba(139, 92, 246, 0.22);
+  border-bottom-color: rgba(124, 58, 237, 0.95);
+}
+
+.dark .folio-branch-mark--queued {
+  background-color: rgba(167, 139, 250, 0.18);
+  border-bottom-color: rgba(167, 139, 250, 0.72);
+}
+
+.dark .folio-branch-mark--queued:hover {
+  background-color: rgba(167, 139, 250, 0.3);
+  border-bottom-color: rgba(196, 181, 253, 0.95);
+}
+
+.folio-branch-mark--draft {
+  background-color: rgba(14, 165, 233, 0.16);
+  border-bottom: 1.5px dotted rgba(2, 132, 199, 0.8);
+}
+
+.dark .folio-branch-mark--draft {
+  background-color: rgba(56, 189, 248, 0.22);
+  border-bottom-color: rgba(125, 211, 252, 0.85);
+}
+
+.folio-branch-mark--multi {
+  border-bottom-style: double;
+  border-bottom-width: 3px;
+}
+
+@keyframes folio-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0.15;
+  }
+}
+
+/* Inline blinking cursor attached to the active trailing Markdown block while streaming */
+.chat-markdown-streaming > p:last-child::after,
+.chat-markdown-streaming > ul:last-child > li:last-child::after,
+.chat-markdown-streaming > ol:last-child > li:last-child::after,
+.chat-markdown-streaming > ul:last-child > li:last-child > p:last-child::after,
+.chat-markdown-streaming > ol:last-child > li:last-child > p:last-child::after,
+.chat-markdown-streaming > h1:last-child::after,
+.chat-markdown-streaming > h2:last-child::after,
+.chat-markdown-streaming > h3:last-child::after,
+.chat-markdown-streaming > blockquote:last-child > p:last-child::after,
+.chat-markdown-streaming > pre:last-child > code:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.16em;
+  border-radius: 1px;
+  background-color: #2563eb;
+  animation: folio-caret-blink 0.9s ease-in-out infinite;
+}
+
+.dark .chat-markdown-streaming > p:last-child::after,
+.dark .chat-markdown-streaming > ul:last-child > li:last-child::after,
+.dark .chat-markdown-streaming > ol:last-child > li:last-child::after,
+.dark .chat-markdown-streaming > ul:last-child > li:last-child > p:last-child::after,
+.dark .chat-markdown-streaming > ol:last-child > li:last-child > p:last-child::after,
+.dark .chat-markdown-streaming > h1:last-child::after,
+.dark .chat-markdown-streaming > h2:last-child::after,
+.dark .chat-markdown-streaming > h3:last-child::after,
+.dark .chat-markdown-streaming > blockquote:last-child > p:last-child::after,
+.dark .chat-markdown-streaming > pre:last-child > code:last-child::after {
+  background-color: #60a5fa;
+}
+

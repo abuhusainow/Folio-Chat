@@ -1,0 +1,6 @@
+{
+  "name": "Folio Chat",
+  "description": "Verzweigter Gemini-Chat mit unbegrenzten Sub-Branches und interaktiver 2D-Baumansicht.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
