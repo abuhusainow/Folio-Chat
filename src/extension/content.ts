@@ -8,6 +8,7 @@ import {
 } from '../utils/geminiSync';
 import { computePortalGeometry } from '../utils/portalGeometry';
 import {
+  formatShortcut,
   getDefaultShortcuts,
   isWindowsPlatform,
   matchesShortcut,
@@ -304,12 +305,12 @@ function createFolioButton(): HTMLButtonElement {
   btn.id = BUTTON_ID;
   btn.type = 'button';
   btn.className = 'folio-gemini-toggle-btn';
-  btn.setAttribute('aria-label', 'Zu Folio Chat wechseln');
-  btn.title = 'Folio Chat öffnen (verzweigte Gemini-Chats verwalten)';
+  btn.setAttribute('aria-label', 'Folio Chat öffnen');
+  btn.title = 'Folio Chat öffnen';
 
   btn.innerHTML = `
     <span class="folio-btn-icon" aria-hidden="true">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
         <line x1="6" y1="3" x2="6" y2="15"></line>
         <circle cx="18" cy="6" r="3"></circle>
         <circle cx="6" cy="18" r="3"></circle>
@@ -317,7 +318,6 @@ function createFolioButton(): HTMLButtonElement {
       </svg>
     </span>
     <span class="folio-btn-label">Folio Chat</span>
-    <span class="folio-btn-badge" style="display: none;"></span>
   `;
 
   btn.addEventListener('click', (e) => {
@@ -329,79 +329,115 @@ function createFolioButton(): HTMLButtonElement {
   return btn;
 }
 
+let sidenavResizeObserver: ResizeObserver | null = null;
+
+function syncSidenavCollapsedState(btn: HTMLElement): void {
+  if (!btn.classList.contains('folio-btn-sidenav')) {
+    btn.classList.remove('folio-nav-collapsed');
+    return;
+  }
+  const bardSidenav = btn.closest('bard-sidenav');
+  const historyContainer = btn.closest('.sidenav-with-history-container');
+  const hasCollapsedClass = Boolean(
+    bardSidenav?.classList.contains('collapsed') ||
+      historyContainer?.classList.contains('collapsed')
+  );
+  const sidenav =
+    bardSidenav ||
+    btn.closest('side-navigation-content, mat-sidenav, nav') ||
+    btn.parentElement;
+  const width = sidenav ? sidenav.getBoundingClientRect().width : 0;
+  // Gemini's collapsed icon rail is 52px wide; expanded sidebar is 288px
+  const isCollapsed = hasCollapsedClass || (width > 0 && width < 140);
+  btn.classList.toggle('folio-nav-collapsed', isCollapsed);
+}
+
+function findGeminiSidenavAnchor(): Element | null {
+  const selectors = [
+    'gem-nav-list-item[data-test-id="new-chat-button"]',
+    'side-nav-action-button[data-test-id="new-chat-button"]',
+    '[data-test-id="new-chat-button"]',
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el && el.parentElement) {
+      return el;
+    }
+  }
+  return null;
+}
+
 /**
- * Updates the badge on the injected Gemini button if the current Gemini chat
- * is already tracked inside a Folio Chat branch tree.
+ * Updates the tooltip on the injected Gemini menu button (no count badge).
  */
 function updateButtonTrackingBadge(): void {
   const btn = document.getElementById(BUTTON_ID);
   if (!btn) return;
-  const badge = btn.querySelector('.folio-btn-badge') as HTMLSpanElement | null;
-  if (!badge) return;
 
+  const shortcutLabel = formatShortcut(activeShortcuts.toggleOverlay, contentIsWindows);
   const currentChatId = extractGeminiChatId(window.location.href);
-  if (!currentChatId) {
-    badge.style.display = 'none';
-    badge.textContent = '';
-    btn.classList.remove('folio-btn-tracked');
-    return;
-  }
-
-  const matchedConv = cachedConversations.find((conv) =>
-    collectLinkedGeminiChatIds(conv).includes(currentChatId)
-  );
+  const matchedConv = currentChatId
+    ? cachedConversations.find((conv) =>
+        collectLinkedGeminiChatIds(conv).includes(currentChatId)
+      )
+    : undefined;
 
   if (matchedConv) {
-    const linkedCount = collectLinkedGeminiChatIds(matchedConv).length;
-    badge.textContent = linkedCount > 1 ? `${linkedCount} Chats` : 'Verknüpft';
-    badge.style.display = 'inline-flex';
-    btn.classList.add('folio-btn-tracked');
-    btn.title = `Teil des Folio-Baums „${matchedConv.title}“ (${linkedCount} verknüpfte Gemini-Chats) — Klicken zum Öffnen`;
+    btn.title = `Folio Chat öffnen (${shortcutLabel}) — „${matchedConv.title}“`;
   } else {
-    badge.style.display = 'none';
-    badge.textContent = '';
-    btn.classList.remove('folio-btn-tracked');
-    btn.title = 'Folio Chat öffnen (verzweigte Gemini-Chats verwalten)';
+    btn.title = `Folio Chat öffnen (${shortcutLabel})`;
   }
 }
 
 /**
- * Mounts the "Folio Chat" toggle button inside Gemini's UI.
- * Prefers Gemini's top header bar if present, otherwise floats cleanly in the top-right.
+ * Mounts the "Folio Chat" toggle button inside Gemini's left navigation menu
+ * (adapting automatically to expanded menu vs collapsed icon rail).
  */
 function ensureToggleButtonMounted(): void {
-  if (document.getElementById(BUTTON_ID)) {
+  const existing = document.getElementById(BUTTON_ID) as HTMLButtonElement | null;
+  const anchor = findGeminiSidenavAnchor();
+
+  if (existing) {
+    // If previously mounted as fallback floating button and the sidebar is now available, migrate into sidebar
+    if (existing.classList.contains('folio-btn-floating') && anchor?.parentElement) {
+      existing.classList.remove('folio-btn-floating');
+      existing.classList.add('folio-btn-sidenav');
+      anchor.parentElement.insertBefore(existing, anchor.nextSibling);
+      attachSidenavObserver(existing);
+    }
+    syncSidenavCollapsedState(existing);
     updateButtonTrackingBadge();
     return;
   }
 
   const btn = createFolioButton();
 
-  // Try to place inside Gemini's top bar right-hand controls for a native look
-  const headerTargets = [
-    'bard-mode-switcher',
-    'header .right-section',
-    '.top-bar-actions',
-    'top-bar-actions',
-  ];
-
-  let mountedInline = false;
-  for (const sel of headerTargets) {
-    const anchor = document.querySelector(sel);
-    if (anchor && anchor.parentElement) {
-      btn.classList.add('folio-btn-inline');
-      anchor.parentElement.insertBefore(btn, anchor.nextSibling);
-      mountedInline = true;
-      break;
-    }
-  }
-
-  if (!mountedInline) {
+  if (anchor && anchor.parentElement) {
+    btn.classList.add('folio-btn-sidenav');
+    anchor.parentElement.insertBefore(btn, anchor.nextSibling);
+    attachSidenavObserver(btn);
+    syncSidenavCollapsedState(btn);
+  } else {
     btn.classList.add('folio-btn-floating');
     document.documentElement.appendChild(btn);
   }
 
   updateButtonTrackingBadge();
+}
+
+function attachSidenavObserver(btn: HTMLElement): void {
+  sidenavResizeObserver?.disconnect();
+  sidenavResizeObserver = null;
+  if (typeof ResizeObserver === 'undefined') return;
+  const target =
+    btn.closest('bard-sidenav, side-navigation-content, mat-sidenav, nav') ||
+    btn.parentElement;
+  if (!target) return;
+  sidenavResizeObserver = new ResizeObserver(() => {
+    const liveBtn = document.getElementById(BUTTON_ID);
+    if (liveBtn) syncSidenavCollapsedState(liveBtn);
+  });
+  sidenavResizeObserver.observe(target);
 }
 
 async function loadCachedConversations(): Promise<void> {
@@ -1342,6 +1378,7 @@ let activeShortcuts: ShortcutMap = getDefaultShortcuts(contentIsWindows);
 void storageGet<unknown>(CHROME_STORAGE_KEYS.SHORTCUTS).then((stored) => {
   if (stored && typeof stored === 'object') {
     activeShortcuts = normalizeShortcuts(stored, contentIsWindows);
+    updateButtonTrackingBadge();
   }
 });
 
@@ -1356,6 +1393,7 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
   const shortcutChange = changes[CHROME_STORAGE_KEYS.SHORTCUTS];
   if (shortcutChange && shortcutChange.newValue && typeof shortcutChange.newValue === 'object') {
     activeShortcuts = normalizeShortcuts(shortcutChange.newValue, contentIsWindows);
+    updateButtonTrackingBadge();
   }
 });
 
@@ -1408,7 +1446,8 @@ function scheduleLateMiniAppSync(): void {
 }
 
 const domObserver = new MutationObserver(() => {
-  if (!document.getElementById(BUTTON_ID)) {
+  const existingBtn = document.getElementById(BUTTON_ID);
+  if (!existingBtn || existingBtn.classList.contains('folio-btn-floating')) {
     ensureToggleButtonMounted();
   }
   if (window.location.href !== lastKnownHref) {
