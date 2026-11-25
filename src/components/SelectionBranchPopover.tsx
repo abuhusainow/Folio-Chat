@@ -20,6 +20,13 @@ import {
   normalizeHexColor,
   type BranchColorPrefs,
 } from '../utils/branchColors';
+import {
+  formatShortcut,
+  getDefaultShortcuts,
+  isWindowsPlatform,
+  matchesShortcut,
+  type ShortcutMap,
+} from '../utils/shortcuts';
 
 interface SelectionState {
   nodeId: string;
@@ -56,6 +63,8 @@ export interface SelectionBranchPopoverProps {
   ) => void;
   onDeleteNoteHighlight?: (highlightId: string) => void;
   onOpenNoteInNotes?: (highlightId: string) => void;
+  shortcuts?: ShortcutMap;
+  isWindows?: boolean;
 }
 
 function extractSelectionAnchor(
@@ -117,7 +126,22 @@ export function SelectionBranchPopover({
   onUpdateNoteHighlight,
   onDeleteNoteHighlight,
   onOpenNoteInNotes,
+  shortcuts,
+  isWindows,
 }: SelectionBranchPopoverProps) {
+  const detectedWindows = useMemo(() => isWindows ?? isWindowsPlatform(), [isWindows]);
+  const activeShortcuts = useMemo(
+    () => shortcuts ?? getDefaultShortcuts(detectedWindows),
+    [shortcuts, detectedWindows]
+  );
+  const queueShortcutLabel = useMemo(
+    () => formatShortcut(activeShortcuts.queueBranch, detectedWindows),
+    [activeShortcuts.queueBranch, detectedWindows]
+  );
+  const highlightShortcutLabel = useMemo(
+    () => formatShortcut(activeShortcuts.highlightSelection, detectedWindows),
+    [activeShortcuts.highlightSelection, detectedWindows]
+  );
   const [selection, setSelection] = useState<SelectionState | null>(null);
   const [colorTrayOpen, setColorTrayOpen] = useState(false);
   const [confirmPill, setConfirmPill] = useState<ConfirmPillState | null>(null);
@@ -270,13 +294,10 @@ export function SelectionBranchPopover({
         }
       }
 
-      // Shortcut Alt+H (Option+H on macOS): immediately highlight selected text with last-used color
+      // Shortcut for Highlight ("Markieren"): immediately highlight selected text with last-used color
       if (
         onCreateNoteHighlight &&
-        e.altKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        (e.code === 'KeyH' || e.key.toLowerCase() === 'h')
+        matchesShortcut(e, activeShortcuts.highlightSelection)
       ) {
         const current = selectionRef.current ?? extractCurrentSelection();
         if (current) {
@@ -287,9 +308,9 @@ export function SelectionBranchPopover({
         }
       }
 
-      // Shortcut Alt+B (Option+B on macOS): collect highlighted text (or queue without selection) into Branch-Merkliste
+      // Shortcut for Queue ("Vormerken"): collect highlighted text (or queue without selection) into Branch-Merkliste
       if (!onQueueBranchSelection && !onQueueBranchWithoutSelection) return;
-      if (e.altKey && !e.metaKey && !e.ctrlKey && (e.code === 'KeyB' || e.key.toLowerCase() === 'b')) {
+      if (matchesShortcut(e, activeShortcuts.queueBranch)) {
         const current = selectionRef.current ?? extractCurrentSelection();
         if (current && onQueueBranchSelection) {
           e.preventDefault();
@@ -325,6 +346,7 @@ export function SelectionBranchPopover({
       window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [
+    activeShortcuts,
     extractCurrentSelection,
     onCreateNoteHighlight,
     onQueueBranchSelection,
@@ -578,13 +600,13 @@ export function SelectionBranchPopover({
         <button
           type="button"
           onClick={(e) => {
-            if (e.altKey && onQueueBranchSelection) {
+            if ((detectedWindows ? e.ctrlKey || e.altKey : e.altKey) && onQueueBranchSelection) {
               triggerQueue();
             } else {
               trigger(true);
             }
           }}
-          title="Neuen Gemini-Chat als Abzweigung rechts starten (Alt+Klick zum Vormerken)"
+          title={`Neuen Gemini-Chat als Abzweigung rechts starten (${detectedWindows ? 'Strg' : 'Alt'}+Klick zum Vormerken)`}
           className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 transition-colors whitespace-nowrap cursor-pointer"
         >
           <PanelRightOpen className="h-3.5 w-3.5" aria-hidden="true" />
@@ -596,13 +618,13 @@ export function SelectionBranchPopover({
             type="button"
             onClick={triggerQueue}
             data-testid="selection-queue-branch-btn"
-            title="Für später in der Branch-Merkliste sammeln ohne den Lesefluss zu unterbrechen (Alt+B)"
+            title={`Für später in der Branch-Merkliste sammeln ohne den Lesefluss zu unterbrechen (${queueShortcutLabel})`}
             className="inline-flex items-center gap-1.5 rounded-lg bg-violet-50 dark:bg-violet-950/50 border border-violet-200/80 dark:border-violet-800/80 px-2.5 py-1.5 text-xs font-medium text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/60 transition-colors whitespace-nowrap cursor-pointer"
           >
             <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Vormerken</span>
             <kbd className="hidden sm:inline-block rounded bg-violet-100/90 dark:bg-violet-900/70 px-1 py-0.5 font-mono text-[10px] text-violet-600 dark:text-violet-300">
-              Alt+B
+              {queueShortcutLabel}
             </kbd>
           </button>
         )}
@@ -613,7 +635,7 @@ export function SelectionBranchPopover({
               type="button"
               onClick={() => triggerCreateHighlight(selection)}
               data-testid="selection-highlight-btn"
-              title="Textstelle farbig markieren & in Notes sammeln (Alt+H)"
+              title={`Textstelle farbig markieren & in Notes sammeln (${highlightShortcutLabel})`}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 transition-colors whitespace-nowrap cursor-pointer"
             >
               <Highlighter className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -627,7 +649,7 @@ export function SelectionBranchPopover({
               />
               <span>Markieren</span>
               <kbd className="hidden sm:inline-block rounded bg-amber-100/90 dark:bg-amber-900/70 px-1 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-200">
-                Alt+H
+                {highlightShortcutLabel}
               </kbd>
             </button>
             <button

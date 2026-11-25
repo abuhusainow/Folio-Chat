@@ -35,6 +35,7 @@ interface WorkspaceHeaderProps {
   onToggleFloatingGraph: () => void;
   onSyncWithGemini?: () => void;
   onReturnToGemini?: () => void;
+  toggleOverlayShortcutLabel?: string;
 }
 
 export function WorkspaceHeader({
@@ -53,6 +54,7 @@ export function WorkspaceHeader({
   onToggleFloatingGraph,
   onSyncWithGemini,
   onReturnToGemini,
+  toggleOverlayShortcutLabel = 'Alt+F',
 }: WorkspaceHeaderProps) {
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const [syncMenuOpen, setSyncMenuOpen] = useState(false);
@@ -557,7 +559,7 @@ export function WorkspaceHeader({
               <button
                 type="button"
                 onClick={onReturnToGemini}
-                title="Zurück zur normalen Gemini-Ansicht (Alt+F)"
+                title={`Zurück zur normalen Gemini-Ansicht (${toggleOverlayShortcutLabel})`}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 px-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />

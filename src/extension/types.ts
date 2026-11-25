@@ -352,8 +352,10 @@ export const CHROME_STORAGE_KEYS = {
   CONVERSATIONS: 'folio_chat_conversations_v1',
   CONVERSATION_TOMBSTONES: 'folio_chat_tombstones_v1',
   DRIVE_SYNC_STATE: 'folio_drive_sync_state_v1',
+  DRIVE_WEB_AUTH_TOKEN: 'folio_drive_web_auth_token_v1',
   THEME: 'folio_chat_theme_v1',
   SIDEBAR_COLLAPSED: 'folio_chat_sidebar_collapsed_v1',
   PENDING_ACTION: 'folio_pending_gemini_action_v1',
   COLOR_PREFS: 'folio_branch_color_prefs_v1',
+  SHORTCUTS: 'folio_chat_shortcuts_v1',
 } as const;

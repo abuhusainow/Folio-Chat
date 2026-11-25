@@ -102,6 +102,7 @@ import {
 } from './types/sync';
 import { Sidebar } from './components/Sidebar';
 import { DriveSyncPanel } from './components/DriveSyncPanel';
+import { ShortcutsMenu } from './components/ShortcutsMenu';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { ChatPanel } from './components/ChatPanel';
 import { FolioColumnsView } from './components/FolioColumnsView';
@@ -116,6 +117,18 @@ import {
   saveBranchHighlightVisibility,
   type BranchHighlightVisibility,
 } from './utils/branchHighlights';
+import {
+  formatShortcut,
+  getDefaultShortcuts,
+  isWindowsPlatform,
+  loadShortcutsFromLocalStorage,
+  matchesShortcut,
+  normalizeShortcuts,
+  saveShortcutsToLocalStorage,
+  type ShortcutActionId,
+  type ShortcutBinding,
+  type ShortcutMap,
+} from './utils/shortcuts';
 
 const STORAGE_KEY = 'folio_chat_conversations_v1';
 const TOMBSTONES_STORAGE_KEY = 'folio_chat_tombstones_v1';
@@ -300,6 +313,32 @@ export default function App() {
     saveBranchHighlightVisibility(next);
   }, []);
 
+  const isWindows = useMemo(() => isWindowsPlatform(), []);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() =>
+    loadShortcutsFromLocalStorage(isWindows)
+  );
+  const handleChangeShortcut = useCallback(
+    (actionId: ShortcutActionId, binding: ShortcutBinding) => {
+      setShortcuts((prev) => {
+        const next: ShortcutMap = { ...prev, [actionId]: binding };
+        saveShortcutsToLocalStorage(next);
+        if (hasChromeStorage()) {
+          void storageSet(CHROME_STORAGE_KEYS.SHORTCUTS, next);
+        }
+        return next;
+      });
+    },
+    []
+  );
+  const handleResetShortcuts = useCallback(() => {
+    const defaults = getDefaultShortcuts(isWindows);
+    setShortcuts(defaults);
+    saveShortcutsToLocalStorage(defaults);
+    if (hasChromeStorage()) {
+      void storageSet(CHROME_STORAGE_KEYS.SHORTCUTS, defaults);
+    }
+  }, [isWindows]);
+
   useEffect(() => {
     if (viewMode === 'chat' || viewMode === 'columns' || viewMode === 'split') {
       lastChatViewModeRef.current = viewMode;
@@ -459,10 +498,31 @@ export default function App() {
     void loadColorPrefsAsync().then((loadedPrefs) => {
       if (!cancelled) setColorPrefs(loadedPrefs);
     });
+    void storageGet<unknown>(CHROME_STORAGE_KEYS.SHORTCUTS).then((storedShortcuts) => {
+      if (!cancelled && storedShortcuts && typeof storedShortcuts === 'object') {
+        const normalized = normalizeShortcuts(storedShortcuts, isWindows);
+        setShortcuts(normalized);
+        saveShortcutsToLocalStorage(normalized);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [extensionMode]);
+  }, [extensionMode, isWindows]);
+
+  // Allow toggling Folio Chat overlay from inside the iframe via configured shortcut
+  useEffect(() => {
+    if (!extensionMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.isTrusted) return;
+      if (matchesShortcut(e, shortcuts.toggleOverlay)) {
+        e.preventDefault();
+        requestCloseFolioOverlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [extensionMode, shortcuts.toggleOverlay]);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -2646,14 +2706,22 @@ export default function App() {
         onTogglePinConversation={handleTogglePinConversation}
         onToggleTheme={() => setIsDark((prev) => !prev)}
         footerSlot={
-          <DriveSyncPanel
-            syncState={driveSyncState}
-            isExtensionMode={extensionMode}
-            redirectUrl={extensionRedirectUrl}
-            onConnect={handleConnectDriveSync}
-            onDisconnect={handleDisconnectDriveSync}
-            onSyncNow={handleTriggerDriveSync}
-          />
+          <>
+            <DriveSyncPanel
+              syncState={driveSyncState}
+              isExtensionMode={extensionMode}
+              redirectUrl={extensionRedirectUrl}
+              onConnect={handleConnectDriveSync}
+              onDisconnect={handleDisconnectDriveSync}
+              onSyncNow={handleTriggerDriveSync}
+            />
+            <ShortcutsMenu
+              shortcuts={shortcuts}
+              isWindows={isWindows}
+              onChangeShortcut={handleChangeShortcut}
+              onResetShortcuts={handleResetShortcuts}
+            />
+          </>
         }
       />
 
@@ -2687,6 +2755,7 @@ export default function App() {
           onToggleFloatingGraph={() => setIsFloatingGraphOpen((prev) => !prev)}
           onSyncWithGemini={extensionMode ? requestGeminiSync : undefined}
           onReturnToGemini={extensionMode ? requestCloseFolioOverlay : undefined}
+          toggleOverlayShortcutLabel={formatShortcut(shortcuts.toggleOverlay, isWindows)}
         />
 
         <main
@@ -2751,6 +2820,8 @@ export default function App() {
               onRenameBranch={handleRenameBranch}
               onToggleAbandoned={handleToggleAbandoned}
               onDeleteSubtree={handleDeleteSubtree}
+              shortcuts={shortcuts}
+              isWindows={isWindows}
             />
           )}
 
@@ -2960,6 +3031,8 @@ export default function App() {
         onUpdateNoteHighlight={handleUpdateNoteHighlight}
         onDeleteNoteHighlight={handleDeleteNoteHighlight}
         onOpenNoteInNotes={handleOpenNoteInNotes}
+        shortcuts={shortcuts}
+        isWindows={isWindows}
       />
 
       {/* Floating Draggable Branch-Merkliste (Reading Queue) */}
@@ -2971,6 +3044,7 @@ export default function App() {
         canAddWithoutSelection={Boolean(resolveDefaultQueueParentNodeId())}
         onAddWithoutSelection={() => handleQueueBranchWithoutSelection()}
         resolveParentLabel={resolveQueuedParentLabel}
+        queueShortcutLabel={formatShortcut(shortcuts.queueBranch, isWindows)}
         onUpdatePrompt={(itemId, prompt) =>
           setQueuedBranches((prev) =>
             prev.map((q) => (q.id === itemId ? { ...q, prompt } : q))

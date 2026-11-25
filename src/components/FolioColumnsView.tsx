@@ -91,6 +91,13 @@ import {
 } from './BranchHighlightPopover';
 import { StreamingText } from './StreamingText';
 import { GeminiComposer } from './GeminiComposer';
+import {
+  formatShortcut,
+  getDefaultShortcuts,
+  isWindowsPlatform,
+  matchesShortcut,
+  type ShortcutMap,
+} from '../utils/shortcuts';
 
 interface FolioColumnsViewProps {
   conversation: Conversation;
@@ -162,6 +169,8 @@ interface FolioColumnsViewProps {
   onRenameBranch?: (nodeId: string, label: string) => void;
   onToggleAbandoned: (nodeId: string) => void;
   onDeleteSubtree: (nodeId: string) => void;
+  shortcuts?: ShortcutMap;
+  isWindows?: boolean;
 }
 
 type ColumnLayoutPreset = 'default' | 2 | 3 | 4;
@@ -228,7 +237,22 @@ export function FolioColumnsView({
   onRenameBranch,
   onToggleAbandoned,
   onDeleteSubtree,
+  shortcuts,
+  isWindows,
 }: FolioColumnsViewProps) {
+  const detectedWindows = useMemo(() => isWindows ?? isWindowsPlatform(), [isWindows]);
+  const activeShortcuts = useMemo(
+    () => shortcuts ?? getDefaultShortcuts(detectedWindows),
+    [shortcuts, detectedWindows]
+  );
+  const prevColumnLabel = useMemo(
+    () => formatShortcut(activeShortcuts.prevColumn, detectedWindows),
+    [activeShortcuts.prevColumn, detectedWindows]
+  );
+  const nextColumnLabel = useMemo(
+    () => formatShortcut(activeShortcuts.nextColumn, detectedWindows),
+    [activeShortcuts.nextColumn, detectedWindows]
+  );
   const [columnInputs, setColumnInputs] = useState<Record<string, string>>({});
   const [columnAttachments, setColumnAttachments] = useState<Record<string, ChatAttachment[]>>({});
   const [dictatingWindowRootId, setDictatingWindowRootId] = useState<string | null>(null);
@@ -825,20 +849,27 @@ export function FolioColumnsView({
     [focusedWindowRootId]
   );
 
-  // Keyboard navigation between open parallel windows (Alt+Left / Alt+Right)
+  // Keyboard navigation between open parallel windows (configurable: Strg+←/→ on Windows, Alt+←/→ on macOS)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && e.key === 'ArrowLeft') {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable);
+      if (isEditable) return;
+
+      if (matchesShortcut(e, activeShortcuts.prevColumn)) {
         e.preventDefault();
         handleStepWindow(-1);
-      } else if (e.altKey && e.key === 'ArrowRight') {
+      } else if (matchesShortcut(e, activeShortcuts.nextColumn)) {
         e.preventDefault();
         handleStepWindow(1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleStepWindow]);
+  }, [activeShortcuts.prevColumn, activeShortcuts.nextColumn, handleStepWindow]);
 
   // Reset Draft Branch Pane inputs whenever a new draft opens (checkbox defaults to ON)
   useEffect(() => {
@@ -1167,8 +1198,8 @@ export function FolioColumnsView({
                 type="button"
                 onClick={() => handleStepWindow(-1)}
                 disabled={focusedIdx <= 0}
-                aria-label="Zum linken Fenster wechseln (Alt+←)"
-                title="Linkes Fenster (Alt+←)"
+                aria-label={`Zum linken Fenster wechseln (${prevColumnLabel})`}
+                title={`Linkes Fenster (${prevColumnLabel})`}
                 className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
               >
                 <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1177,8 +1208,8 @@ export function FolioColumnsView({
                 type="button"
                 onClick={() => handleStepWindow(1)}
                 disabled={focusedIdx >= openWindows.length - 1}
-                aria-label="Zum rechten Fenster wechseln (Alt+→)"
-                title="Rechtes Fenster (Alt+→)"
+                aria-label={`Zum rechten Fenster wechseln (${nextColumnLabel})`}
+                title={`Rechtes Fenster (${nextColumnLabel})`}
                 className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
               >
                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />

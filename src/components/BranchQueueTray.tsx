@@ -34,6 +34,7 @@ interface BranchQueueTrayProps {
   onRemoveItem: (itemId: string) => void;
   onClearAll: () => void;
   onFocusSourceNode?: (nodeId: string) => void;
+  queueShortcutLabel?: string;
 }
 
 /**
@@ -56,6 +57,7 @@ export function BranchQueueTray({
   onRemoveItem,
   onClearAll,
   onFocusSourceNode,
+  queueShortcutLabel = 'Alt+B',
 }: BranchQueueTrayProps) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [collapsedPos, setCollapsedPos] = useState<{ x: number; y: number } | null>(null);
@@ -308,7 +310,7 @@ export function BranchQueueTray({
               disabled={!canAddWithoutSelection}
               onClick={onAddWithoutSelection}
               data-testid="branch-queue-add-unquoted-btn"
-              title="Neue Abzweigung ohne Markierung hinzufügen (Alt+B)"
+              title={`Neue Abzweigung ohne Markierung hinzufügen (${queueShortcutLabel})`}
               aria-label="Neue Abzweigung ohne Markierung hinzufügen"
               className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-violet-700 dark:text-violet-300 bg-violet-50/90 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/70 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer mr-0.5"
             >
@@ -488,7 +490,7 @@ export function BranchQueueTray({
           <span>= Summary pro Branch wählbar</span>
         </span>
         <span className="shrink-0">
-          Markieren / + · <kbd className="font-mono">Alt+B</kbd>
+          Markieren / + · <kbd className="font-mono">{queueShortcutLabel}</kbd>
         </span>
       </div>
     </aside>

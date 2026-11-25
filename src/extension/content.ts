@@ -7,6 +7,13 @@ import {
   extractGeminiChatId,
 } from '../utils/geminiSync';
 import { computePortalGeometry } from '../utils/portalGeometry';
+import {
+  getDefaultShortcuts,
+  isWindowsPlatform,
+  matchesShortcut,
+  normalizeShortcuts,
+  type ShortcutMap,
+} from '../utils/shortcuts';
 import { getChromeApi, storageGet, storageRemove, storageSet } from './chromeApi';
 import {
   captureLiveImageBySrc,
@@ -1329,7 +1336,16 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg) => {
   }
 });
 
-// React to conversation updates in chrome.storage.local so the Gemini button badge stays live
+const contentIsWindows = isWindowsPlatform();
+let activeShortcuts: ShortcutMap = getDefaultShortcuts(contentIsWindows);
+
+void storageGet<unknown>(CHROME_STORAGE_KEYS.SHORTCUTS).then((stored) => {
+  if (stored && typeof stored === 'object') {
+    activeShortcuts = normalizeShortcuts(stored, contentIsWindows);
+  }
+});
+
+// React to conversation & shortcut updates in chrome.storage.local
 chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
   const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
@@ -1337,12 +1353,16 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
     cachedConversations = convChange.newValue as Conversation[];
     updateButtonTrackingBadge();
   }
+  const shortcutChange = changes[CHROME_STORAGE_KEYS.SHORTCUTS];
+  if (shortcutChange && shortcutChange.newValue && typeof shortcutChange.newValue === 'object') {
+    activeShortcuts = normalizeShortcuts(shortcutChange.newValue, contentIsWindows);
+  }
 });
 
-// Keyboard shortcut: Alt+F toggles Folio Chat overlay (ignore synthetic events from native DOM actions!)
+// Keyboard shortcut toggles Folio Chat overlay (ignore synthetic events from native DOM actions!)
 window.addEventListener('keydown', (e) => {
   if (!e.isTrusted) return;
-  if (e.altKey && e.key.toLowerCase() === 'f') {
+  if (matchesShortcut(e, activeShortcuts.toggleOverlay)) {
     e.preventDefault();
     setOverlayOpen(!overlayOpen, true);
   }
