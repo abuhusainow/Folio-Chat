@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   resolveIntelligencePreset,
+  type ActiveViewportMarker,
   type BranchColorScope,
   type ChatAttachment,
   type ContextMode,
   type Conversation,
+  type ConversationNotes,
   type DraftBranchState,
+  type HighlightAnchor,
   type IntelligencePresetId,
   type QueuedBranchItem,
   type WorkspaceViewMode,
@@ -15,9 +18,11 @@ import {
   addNode,
   createEmptyConversation,
   deleteSubtree,
+  deriveBranchLabel,
   findBranchRootForNode,
   getChildren,
   getDeepestLeaf,
+  getLinearBranchLeaf,
   getPathToNode,
   isBranchEntryNode,
   toggleBranchAbandoned,
@@ -28,11 +33,18 @@ import {
   loadColorPrefsAsync,
   loadColorPrefsSync,
   recordUsedColor,
+  recordUsedHighlightColor,
   removeSavedColor,
   resolveNodeBranchColor,
   saveColorPrefs,
   type BranchColorPrefs,
 } from './utils/branchColors';
+import {
+  appendNoteHighlight,
+  deleteNoteHighlight,
+  markOrphanedHighlights,
+  updateNoteHighlight,
+} from './utils/notesOps';
 import { buildSmartBranchContext, estimateTokens } from './utils/contextBuilder';
 import { buildMergedBranchContext } from './utils/mergeContext';
 import {
@@ -45,8 +57,12 @@ import {
   syncScrapedGeminiChat,
 } from './utils/geminiSync';
 import {
+  connectGoogleDriveSync,
   deleteGeminiChatsInBackground,
+  disconnectGoogleDriveSync,
   editGeminiPromptNative,
+  getExtensionRedirectUrl,
+  getGoogleDriveSyncStatus,
   isExtensionMode,
   notifyFolioReady,
   openGeminiChatInNativeUI,
@@ -63,13 +79,15 @@ import {
   sendPromptThroughGemini,
   startNewGeminiChatNative,
   stopGeminiGeneration,
+  subscribeToDriveSyncUpdates,
   subscribeToGeminiContent,
   toggleGeminiDictationBridge,
   toggleGeminiToolNative,
   toggleGeminiTtsNative,
   triggerGeminiResponseActionNative,
+  triggerGoogleDriveSync,
 } from './extension/bridge';
-import { hasChromeStorage, storageGet, storageSet } from './extension/chromeApi';
+import { getChromeApi, hasChromeStorage, storageGet, storageSet } from './extension/chromeApi';
 import {
   CHROME_STORAGE_KEYS,
   type GeminiResponseAction,
@@ -77,7 +95,13 @@ import {
   type RegenerateMode,
   type ScrapedGeminiChat,
 } from './extension/types';
+import {
+  DEFAULT_DRIVE_SYNC_STATE,
+  type ConversationTombstones,
+  type DriveSyncState,
+} from './types/sync';
 import { Sidebar } from './components/Sidebar';
+import { DriveSyncPanel } from './components/DriveSyncPanel';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { ChatPanel } from './components/ChatPanel';
 import { FolioColumnsView } from './components/FolioColumnsView';
@@ -86,6 +110,7 @@ import { NodeInspector } from './components/NodeInspector';
 import { FloatingGraphWindow } from './components/FloatingGraphWindow';
 import { SelectionBranchPopover } from './components/SelectionBranchPopover';
 import { BranchQueueTray } from './components/BranchQueueTray';
+import { NotesView } from './components/NotesView';
 import {
   loadBranchHighlightVisibility,
   saveBranchHighlightVisibility,
@@ -93,9 +118,33 @@ import {
 } from './utils/branchHighlights';
 
 const STORAGE_KEY = 'folio_chat_conversations_v1';
+const TOMBSTONES_STORAGE_KEY = 'folio_chat_tombstones_v1';
 const THEME_STORAGE_KEY = 'folio_chat_theme_v1';
 const SIDEBAR_COLLAPSED_KEY = 'folio_chat_sidebar_collapsed_v1';
 const SPLIT_RATIO_KEY = 'folio_chat_split_ratio_v1';
+
+function sanitizeTombstones(raw: unknown): ConversationTombstones {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const cleaned: ConversationTombstones = {};
+  for (const [id, ts] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof id === 'string' && id && typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+      cleaned[id] = ts;
+    }
+  }
+  return cleaned;
+}
+
+function loadInitialTombstones(): ConversationTombstones {
+  try {
+    const raw = window.localStorage.getItem(TOMBSTONES_STORAGE_KEY);
+    if (raw) {
+      return sanitizeTombstones(JSON.parse(raw) as unknown);
+    }
+  } catch {
+    // Ignore malformed localStorage
+  }
+  return {};
+}
 
 function sanitizeConversations(rawList: unknown): Conversation[] | null {
   if (!Array.isArray(rawList) || rawList.length === 0) return null;
@@ -132,6 +181,32 @@ function sanitizeConversations(rawList: unknown): Conversation[] | null {
 
     const preset = resolveIntelligencePreset(conv.presetId, conv.model);
 
+    const rawNotes = conv.notes;
+    const validNotes: ConversationNotes | undefined =
+      rawNotes &&
+      typeof rawNotes === 'object' &&
+      Array.isArray(rawNotes.highlights) &&
+      Array.isArray(rawNotes.blocks)
+        ? {
+            docTitle: typeof rawNotes.docTitle === 'string' ? rawNotes.docTitle : 'Notizen',
+            highlights: rawNotes.highlights.filter(
+              (h) =>
+                Boolean(h) &&
+                typeof h === 'object' &&
+                typeof h.id === 'string' &&
+                typeof h.nodeId === 'string' &&
+                typeof h.quote === 'string'
+            ),
+            blocks: rawNotes.blocks.filter(
+              (b) =>
+                Boolean(b) &&
+                typeof b === 'object' &&
+                typeof b.id === 'string' &&
+                (b.type === 'thought' || b.type === 'callout')
+            ),
+          }
+        : undefined;
+
     cleaned.push({
       id: conv.id,
       title: typeof conv.title === 'string' && conv.title.trim() ? conv.title : 'Neuer Chat',
@@ -149,6 +224,7 @@ function sanitizeConversations(rawList: unknown): Conversation[] | null {
         ? conv.linkedGeminiChatIds.filter((id): id is string => typeof id === 'string' && Boolean(id))
         : undefined,
       pinned: Boolean(conv.pinned) || undefined,
+      ...(validNotes ? { notes: validNotes } : {}),
     });
   }
 
@@ -206,8 +282,15 @@ export default function App() {
   } | null>(null);
   const [columnJumpTarget, setColumnJumpTarget] = useState<{
     nodeId: string;
+    highlightId?: string;
     triggeredAt: number;
+    forceNewWindow?: boolean;
   } | null>(null);
+  const [unreadNotesCount, setUnreadNotesCount] = useState(0);
+  const [focusNoteHighlightId, setFocusNoteHighlightId] = useState<string | null>(null);
+  const lastChatViewModeRef = useRef<'chat' | 'columns' | 'split'>('split');
+  const [chatVisibleNodeId, setChatVisibleNodeId] = useState<string | null>(null);
+  const [columnViewportMarkers, setColumnViewportMarkers] = useState<ActiveViewportMarker[]>([]);
   const [colorPrefs, setColorPrefs] = useState<BranchColorPrefs>(loadColorPrefsSync);
   const [highlightVisibility, setHighlightVisibility] = useState<BranchHighlightVisibility>(
     loadBranchHighlightVisibility
@@ -216,6 +299,15 @@ export default function App() {
     setHighlightVisibility(next);
     saveBranchHighlightVisibility(next);
   }, []);
+
+  useEffect(() => {
+    if (viewMode === 'chat' || viewMode === 'columns' || viewMode === 'split') {
+      lastChatViewModeRef.current = viewMode;
+    }
+    if (viewMode === 'notes') {
+      setUnreadNotesCount(0);
+    }
+  }, [viewMode]);
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = Number(window.localStorage.getItem(SPLIT_RATIO_KEY));
@@ -280,16 +372,41 @@ export default function App() {
   const accumulatedRef = useRef<string>('');
   const conversationsRef = useRef<Conversation[]>(conversations);
   conversationsRef.current = conversations;
+  const isStreamingRef = useRef<boolean>(isStreaming);
+  isStreamingRef.current = isStreaming;
 
-  // Hydrate conversations from chrome.storage.local when running as Chrome Extension
+  const [conversationTombstones, setConversationTombstones] = useState<ConversationTombstones>(
+    loadInitialTombstones
+  );
+  const tombstonesRef = useRef<ConversationTombstones>(conversationTombstones);
+  tombstonesRef.current = conversationTombstones;
+
+  const [driveSyncState, setDriveSyncState] = useState<DriveSyncState>(DEFAULT_DRIVE_SYNC_STATE);
+  const driveSyncStateRef = useRef<DriveSyncState>(driveSyncState);
+  driveSyncStateRef.current = driveSyncState;
+
+  const skipNextConvStorageWriteRef = useRef<boolean>(false);
+  const skipNextTombstoneStorageWriteRef = useRef<boolean>(false);
+  const lastVisibilitySyncRef = useRef<number>(0);
+  const extensionRedirectUrl = useMemo(
+    () => (extensionMode ? getExtensionRedirectUrl() : undefined),
+    [extensionMode]
+  );
+
+  // Hydrate conversations, tombstones & Drive sync state from chrome.storage.local when running as Chrome Extension
   useEffect(() => {
     if (!extensionMode || !hasChromeStorage()) return;
     let cancelled = false;
-    void storageGet<unknown>(CHROME_STORAGE_KEYS.CONVERSATIONS).then((stored) => {
+    void Promise.all([
+      storageGet<unknown>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+      storageGet<unknown>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+      storageGet<unknown>(CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE),
+    ]).then(([storedConvs, storedTombstones, storedDriveState]) => {
       if (cancelled) return;
-      const valid = sanitizeConversations(stored);
+      const valid = sanitizeConversations(storedConvs);
       let baseConvs = valid ?? conversationsRef.current;
       let nextActiveId: string | null = null;
+      let modifiedByPendingSync = false;
 
       // Apply any early GEMINI_CONTEXT_SYNC that arrived before chrome.storage finished hydrating
       if (pendingSyncChatRef.current) {
@@ -298,10 +415,14 @@ export default function App() {
         if (synced.status === 'matched' || synced.status === 'imported') {
           baseConvs = synced.conversations;
           nextActiveId = synced.activeConversationId;
+          modifiedByPendingSync = true;
         }
       }
 
       if (valid || nextActiveId) {
+        if (valid && !modifiedByPendingSync) {
+          skipNextConvStorageWriteRef.current = true;
+        }
         conversationsRef.current = baseConvs;
         setConversations(baseConvs);
         setActiveConversationId((prev) => {
@@ -309,6 +430,29 @@ export default function App() {
           return baseConvs.some((c) => c.id === prev) ? prev : baseConvs[0].id;
         });
       }
+
+      const remoteTombstones = sanitizeTombstones(storedTombstones);
+      if (Object.keys(remoteTombstones).length > 0) {
+        const mergedTombstones: ConversationTombstones = { ...tombstonesRef.current };
+        let changed = false;
+        for (const [id, ts] of Object.entries(remoteTombstones)) {
+          if (!mergedTombstones[id] || ts > mergedTombstones[id]) {
+            mergedTombstones[id] = ts;
+            changed = true;
+          }
+        }
+        if (changed) {
+          skipNextTombstoneStorageWriteRef.current =
+            JSON.stringify(mergedTombstones) === JSON.stringify(remoteTombstones);
+          tombstonesRef.current = mergedTombstones;
+          setConversationTombstones(mergedTombstones);
+        }
+      }
+
+      if (storedDriveState && typeof storedDriveState === 'object') {
+        setDriveSyncState(storedDriveState as DriveSyncState);
+      }
+
       hasLoadedExtStorageRef.current = true;
       setHasLoadedExtStorage(true);
     });
@@ -356,10 +500,140 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
+    if (skipNextConvStorageWriteRef.current) {
+      skipNextConvStorageWriteRef.current = false;
+      return;
+    }
     if (extensionMode && hasChromeStorage()) {
       void storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, conversations);
     }
   }, [conversations, isStreaming, extensionMode, hasLoadedExtStorage]);
+
+  // Persist deleted conversation tombstones for cross-device Google Drive Sync
+  useEffect(() => {
+    if (!hasLoadedExtStorage) return;
+    try {
+      window.localStorage.setItem(TOMBSTONES_STORAGE_KEY, JSON.stringify(conversationTombstones));
+    } catch {
+      // Ignore storage quota errors
+    }
+    if (skipNextTombstoneStorageWriteRef.current) {
+      skipNextTombstoneStorageWriteRef.current = false;
+      return;
+    }
+    if (extensionMode && hasChromeStorage()) {
+      void storageSet(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES, conversationTombstones);
+    }
+  }, [conversationTombstones, extensionMode, hasLoadedExtStorage]);
+
+  // Subscribe to Google Drive Sync status & remote updates + pull on tab visibility
+  useEffect(() => {
+    if (!extensionMode) return;
+    let cancelled = false;
+
+    const applyRemoteDriveUpdate = (remoteConvs?: unknown, remoteTombstones?: unknown) => {
+      if (remoteTombstones !== undefined) {
+        const cleanedTombstones = sanitizeTombstones(remoteTombstones);
+        if (JSON.stringify(cleanedTombstones) !== JSON.stringify(tombstonesRef.current)) {
+          skipNextTombstoneStorageWriteRef.current = true;
+          tombstonesRef.current = cleanedTombstones;
+          setConversationTombstones(cleanedTombstones);
+        }
+      }
+
+      if (remoteConvs !== undefined) {
+        // Never clobber an active stream; when streaming ends, local persistence triggers a lossless merge
+        if (isStreamingRef.current || activeStreamTargetRef.current) {
+          return;
+        }
+        const sanitized = sanitizeConversations(remoteConvs);
+        const nextConvs =
+          sanitized ??
+          (Array.isArray(remoteConvs) && remoteConvs.length === 0
+            ? [createEmptyConversation()]
+            : null);
+        if (!nextConvs) return;
+        if (JSON.stringify(nextConvs) === JSON.stringify(conversationsRef.current)) {
+          return;
+        }
+        skipNextConvStorageWriteRef.current = true;
+        conversationsRef.current = nextConvs;
+        setConversations(nextConvs);
+        setActiveConversationId((prev) =>
+          nextConvs.some((c) => c.id === prev) ? prev : nextConvs[0].id
+        );
+      }
+    };
+
+    void getGoogleDriveSyncStatus().then((resp) => {
+      if (!cancelled && resp?.state) {
+        setDriveSyncState(resp.state);
+      }
+    });
+
+    const unsubscribe = subscribeToDriveSyncUpdates((update) => {
+      if (cancelled) return;
+      if (update.state) {
+        setDriveSyncState(update.state);
+      }
+      applyRemoteDriveUpdate(update.conversations, update.tombstones);
+    });
+
+    // Standalone chrome-extension:// tab fallback: mirror storage.onChanged for conversations & tombstones
+    const chromeApi = getChromeApi();
+    const storageChangeListener = (
+      changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+      areaName: string
+    ) => {
+      if (cancelled || areaName !== 'local') return;
+      const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
+      const tombChange = changes[CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES];
+      if (convChange || tombChange) {
+        applyRemoteDriveUpdate(convChange?.newValue, tombChange?.newValue);
+      }
+    };
+    if (typeof window !== 'undefined' && window.parent === window) {
+      chromeApi?.storage?.onChanged?.addListener(storageChangeListener);
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const status = driveSyncStateRef.current.status;
+      if (status === 'disconnected' || status === 'syncing') return;
+      const now = Date.now();
+      if (now - lastVisibilitySyncRef.current < 15_000) return;
+      lastVisibilitySyncRef.current = now;
+      void triggerGoogleDriveSync({ interactive: false });
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [extensionMode]);
+
+  const handleConnectDriveSync = useCallback(async (customClientId?: string) => {
+    const resp = await connectGoogleDriveSync(customClientId);
+    if (resp?.state) {
+      setDriveSyncState(resp.state);
+    }
+  }, []);
+
+  const handleDisconnectDriveSync = useCallback(async () => {
+    const resp = await disconnectGoogleDriveSync();
+    if (resp?.state) {
+      setDriveSyncState(resp.state);
+    }
+  }, []);
+
+  const handleTriggerDriveSync = useCallback(async (interactive = false) => {
+    const resp = await triggerGoogleDriveSync({ interactive });
+    if (resp?.state) {
+      setDriveSyncState(resp.state);
+    }
+  }, []);
 
   const activeConversation = useMemo(() => {
     return (
@@ -1495,6 +1769,8 @@ export default function App() {
     setBranchQuote(undefined);
     setDraftBranch(null);
     setInspectedNodeId(null);
+    setUnreadNotesCount(0);
+    setFocusNoteHighlightId(null);
     if (extensionMode) {
       startNewGeminiChatNative();
     }
@@ -1527,10 +1803,19 @@ export default function App() {
     setDraftBranch(null);
     setInspectedNodeId(null);
     setColumnJumpTarget(null);
+    setUnreadNotesCount(0);
+    setFocusNoteHighlightId(null);
   };
 
   const handleDeleteConversation = (id: string) => {
     stopStreaming();
+    const deletedAt = Date.now();
+    setConversationTombstones((prev) => {
+      const next = { ...prev, [id]: deletedAt };
+      tombstonesRef.current = next;
+      return next;
+    });
+
     const targetConv = conversationsRef.current.find((c) => c.id === id);
     if (extensionMode && targetConv) {
       // Delete ALL native Gemini chats (root + every branch A..Z) belonging to this Folio conversation
@@ -1558,6 +1843,8 @@ export default function App() {
     setSearchHighlight(null);
     setDraftBranch(null);
     setInspectedNodeId(null);
+    setUnreadNotesCount(0);
+    setFocusNoteHighlightId(null);
   };
 
   const handleSelectBranchNode = (nodeId: string, jumpToLeaf = false) => {
@@ -1577,7 +1864,7 @@ export default function App() {
   };
 
   const handleSelectGraphNode = (nodeId: string, searchQuery?: string) => {
-    setColumnJumpTarget({ nodeId, triggeredAt: Date.now() });
+    setColumnJumpTarget({ nodeId, triggeredAt: Date.now(), forceNewWindow: false });
     if (searchQuery && searchQuery.trim()) {
       handleSelectBranchNode(nodeId, true);
       setSearchHighlight({
@@ -1590,9 +1877,61 @@ export default function App() {
       }
     } else {
       setSearchHighlight(null);
-      handleSelectBranchNode(nodeId, false);
+      // Keep the full linear branch open (never truncate subsequent continuation turns below `nodeId`!),
+      // while `columnJumpTarget` scrolls the chat directly to `nodeId`.
+      const linearLeafId = getLinearBranchLeaf(activeConversation, nodeId);
+      updateConversationById(activeConversation.id, (c) => ({
+        ...c,
+        activeNodeId: linearLeafId,
+      }));
+      setChatVisibleNodeId(nodeId);
+      setBranchParentId(null);
+      setBranchQuote(undefined);
+      setDraftBranch(null);
+      if (viewMode === 'graph') {
+        setInspectedNodeId(nodeId);
+      }
     }
   };
+
+  const handleOpenNodeAsWindow = useCallback(
+    (nodeId: string) => {
+      if (!activeConversation.nodes[nodeId]) return;
+      if (viewMode !== 'columns') {
+        setViewMode('columns');
+      }
+      setColumnJumpTarget({ nodeId, triggeredAt: Date.now(), forceNewWindow: true });
+    },
+    [activeConversation.nodes, viewMode]
+  );
+
+  const activeViewportMarkers: ActiveViewportMarker[] = useMemo(() => {
+    if (viewMode === 'columns') {
+      return columnViewportMarkers;
+    }
+    const targetId =
+      viewMode === 'graph'
+        ? (inspectedNodeId ?? activeConversation.activeNodeId)
+        : (chatVisibleNodeId && activeConversation.nodes[chatVisibleNodeId]
+            ? chatVisibleNodeId
+            : activeConversation.activeNodeId);
+    if (!targetId || !activeConversation.nodes[targetId]) return [];
+    return [
+      {
+        nodeId: targetId,
+        windowId: 'main',
+        isFocused: true,
+        color: '#2563EB',
+      },
+    ];
+  }, [
+    activeConversation.activeNodeId,
+    activeConversation.nodes,
+    chatVisibleNodeId,
+    columnViewportMarkers,
+    inspectedNodeId,
+    viewMode,
+  ]);
 
   const handleStartBranchFrom = (nodeId: string) => {
     updateConversationById(activeConversation.id, (c) => ({
@@ -1704,18 +2043,106 @@ export default function App() {
     [activeConversation.id]
   );
 
+  const handleFocusQueuedBranch = useCallback((itemId: string) => {
+    setNewestQueuedBranchId(itemId);
+    setFocusedQueuedBranchRequest({ itemId, triggeredAt: Date.now() });
+    window.setTimeout(() => {
+      setNewestQueuedBranchId((curr) => (curr === itemId ? null : curr));
+    }, 1500);
+  }, []);
+
+  const resolveDefaultQueueParentNodeId = useCallback((): string | null => {
+    const nodes = activeConversation.nodes;
+    const activeId = activeConversation.activeNodeId;
+    if (activeId && nodes[activeId]) {
+      if (nodes[activeId].role === 'model') return activeId;
+      const modelReply = Object.values(nodes).find(
+        (n) => n.parentId === activeId && n.role === 'model'
+      );
+      if (modelReply) return modelReply.id;
+      return activeId;
+    }
+    const modelNodes = Object.values(nodes)
+      .filter((n) => n.role === 'model')
+      .sort((a, b) => b.createdAt - a.createdAt);
+    if (modelNodes.length > 0) return modelNodes[0].id;
+    const allNodes = Object.values(nodes).sort((a, b) => b.createdAt - a.createdAt);
+    return allNodes[0]?.id ?? null;
+  }, [activeConversation.activeNodeId, activeConversation.nodes]);
+
+  const handleQueueBranchWithoutSelection = useCallback(
+    (nodeId?: string) => {
+      const targetNodeId = nodeId ?? resolveDefaultQueueParentNodeId();
+      if (!targetNodeId || !activeConversation.nodes[targetNodeId]) return;
+      const convId = activeConversation.id;
+
+      // Reuse an existing empty unquoted card for the same message instead of stacking blank cards
+      const existingEmpty = queuedBranches.find(
+        (item) =>
+          item.conversationId === convId &&
+          item.parentNodeId === targetNodeId &&
+          !item.sourceQuote?.trim() &&
+          !item.prompt.trim()
+      );
+      if (existingEmpty) {
+        handleFocusQueuedBranch(existingEmpty.id);
+        return;
+      }
+
+      const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setQueuedBranches((prev) => [
+        ...prev,
+        {
+          id,
+          conversationId: convId,
+          parentNodeId: targetNodeId,
+          sourceQuote: undefined,
+          prompt: '',
+          includeSummary: true,
+          createdAt: Date.now(),
+        },
+      ]);
+      handleFocusQueuedBranch(id);
+    },
+    [
+      activeConversation.id,
+      activeConversation.nodes,
+      handleFocusQueuedBranch,
+      queuedBranches,
+      resolveDefaultQueueParentNodeId,
+    ]
+  );
+
+  const resolveQueuedParentLabel = useCallback(
+    (nodeId: string): string | null => {
+      const node = activeConversation.nodes[nodeId];
+      if (!node) return null;
+      const clean = node.content
+        .replace(/[#*_`>~[\]()]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!clean) return null;
+      return clean.length > 44 ? `${clean.slice(0, 44).trimEnd()}…` : clean;
+    },
+    [activeConversation.nodes]
+  );
+
   const handleSendQueuedBranch = (itemId: string) => {
     const item = queuedBranches.find((q) => q.id === itemId);
     if (!item || isStreaming) return;
 
+    const cleanedQuote = item.sourceQuote?.trim() || undefined;
+    const trimmedPrompt = item.prompt.trim();
+    if (!trimmedPrompt && !cleanedQuote) return;
+
     setQueuedBranches((prev) => prev.filter((q) => q.id !== itemId));
 
     const promptText =
-      item.prompt.trim() || `Erkläre und vertiefe diesen Punkt genauer: „${item.sourceQuote}“`;
+      trimmedPrompt || `Erkläre und vertiefe diesen Punkt genauer: „${cleanedQuote}“`;
 
     handleSendMessage(promptText, {
       parentId: item.parentNodeId,
-      sourceQuote: item.sourceQuote,
+      sourceQuote: cleanedQuote,
       isBranchStart: true,
       includeSummary: item.includeSummary,
     });
@@ -1725,14 +2152,6 @@ export default function App() {
     () => queuedBranches.filter((q) => q.conversationId === activeConversation.id),
     [queuedBranches, activeConversation.id]
   );
-
-  const handleFocusQueuedBranch = useCallback((itemId: string) => {
-    setNewestQueuedBranchId(itemId);
-    setFocusedQueuedBranchRequest({ itemId, triggeredAt: Date.now() });
-    window.setTimeout(() => {
-      setNewestQueuedBranchId((curr) => (curr === itemId ? null : curr));
-    }, 1500);
-  }, []);
 
   const handleOpenBranchFromHighlight = (
     branchNodeId: string,
@@ -1835,6 +2254,156 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleSelectHighlightColor = useCallback((hex: string) => {
+    setColorPrefs((prev) => {
+      const next = recordUsedHighlightColor(prev, hex);
+      saveColorPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleChangeNotes = useCallback(
+    (nextNotes: ConversationNotes) => {
+      updateConversationById(activeConversation.id, (c) => ({
+        ...c,
+        notes: nextNotes,
+        updatedAt: Date.now(),
+      }));
+    },
+    [activeConversation.id, updateConversationById]
+  );
+
+  const handleCreateNoteHighlight = useCallback(
+    (nodeId: string, quote: string, color: string, anchor?: HighlightAnchor): string | null => {
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv) return null;
+
+      const branchRootId = findBranchRootForNode(currentConv, nodeId);
+      const branchRoot = branchRootId ? currentConv.nodes[branchRootId] : undefined;
+      const sourceBranchLabel =
+        !branchRoot || branchRoot.parentId === null
+          ? 'Hauptchat'
+          : branchRoot.branchLabel?.trim() ||
+            (branchRoot.sourceQuote ? deriveBranchLabel(branchRoot.sourceQuote, 28) : undefined) ||
+            deriveBranchLabel(branchRoot.content, 28);
+
+      const now = Date.now();
+      const created = appendNoteHighlight(currentConv.notes, {
+        nodeId,
+        quote,
+        color,
+        anchor,
+        sourceBranchLabel,
+        now,
+      });
+
+      updateConversationById(currentConv.id, (c) => {
+        const next = appendNoteHighlight(c.notes, {
+          id: created.highlight.id,
+          nodeId,
+          quote,
+          color,
+          anchor,
+          sourceBranchLabel,
+          now,
+        });
+        return {
+          ...c,
+          notes: next.notes,
+          updatedAt: now,
+        };
+      });
+
+      handleSelectHighlightColor(color);
+      if (viewMode !== 'notes') {
+        setUnreadNotesCount((prev) => prev + 1);
+      }
+      return created.highlight.id;
+    },
+    [activeConversation.id, handleSelectHighlightColor, updateConversationById, viewMode]
+  );
+
+  const handleUpdateNoteHighlight = useCallback(
+    (highlightId: string, patch: { color?: string; note?: string }) => {
+      updateConversationById(activeConversation.id, (c) => {
+        if (!c.notes) return c;
+        const nextNotes = updateNoteHighlight(c.notes, highlightId, patch);
+        if (nextNotes === c.notes) return c;
+        return {
+          ...c,
+          notes: nextNotes,
+          updatedAt: Date.now(),
+        };
+      });
+      if (patch.color) {
+        handleSelectHighlightColor(patch.color);
+      }
+    },
+    [activeConversation.id, handleSelectHighlightColor, updateConversationById]
+  );
+
+  const handleDeleteNoteHighlight = useCallback(
+    (highlightId: string) => {
+      updateConversationById(activeConversation.id, (c) => {
+        if (!c.notes) return c;
+        const nextNotes = deleteNoteHighlight(c.notes, highlightId);
+        if (nextNotes === c.notes) return c;
+        return {
+          ...c,
+          notes: nextNotes,
+          updatedAt: Date.now(),
+        };
+      });
+    },
+    [activeConversation.id, updateConversationById]
+  );
+
+  const handleOpenNoteInNotes = useCallback((highlightId: string) => {
+    setFocusNoteHighlightId(highlightId);
+    setUnreadNotesCount(0);
+    setViewMode('notes');
+  }, []);
+
+  const handleOpenFromNotesInFullChat = useCallback(
+    (nodeId: string, highlightId?: string) => {
+      const currentConv = conversationsRef.current.find(
+        (c) => c.id === activeConversation.id
+      );
+      if (!currentConv || !currentConv.nodes[nodeId]) return;
+
+      if (!highlightVisibility.enabled || !highlightVisibility.showNotes) {
+        handleChangeHighlightVisibility({
+          ...highlightVisibility,
+          enabled: true,
+          showNotes: true,
+        });
+      }
+
+      const targetViewMode = lastChatViewModeRef.current || 'split';
+      setViewMode(targetViewMode);
+      const linearLeafId = getLinearBranchLeaf(currentConv, nodeId);
+      updateConversationById(currentConv.id, (c) => ({
+        ...c,
+        activeNodeId: linearLeafId,
+      }));
+      setChatVisibleNodeId(nodeId);
+      setColumnJumpTarget({
+        nodeId,
+        highlightId,
+        triggeredAt: Date.now(),
+        forceNewWindow: false,
+      });
+    },
+    [
+      activeConversation.id,
+      handleChangeHighlightVisibility,
+      highlightVisibility,
+      updateConversationById,
+    ]
+  );
 
   /**
    * Merges a multi-selected collection of tiles/branches into a brand-new Gemini chat branch,
@@ -1995,7 +2564,14 @@ export default function App() {
       afterDelete
     );
 
-    updateConversationById(activeConversation.id, () => prunedConv);
+    const finalConv = prunedConv.notes
+      ? {
+          ...prunedConv,
+          notes: markOrphanedHighlights(prunedConv.notes, Object.keys(prunedConv.nodes)),
+        }
+      : prunedConv;
+
+    updateConversationById(activeConversation.id, () => finalConv);
 
     if (extensionMode && deletedChatIds.length > 0) {
       deleteGeminiChatsInBackground(deletedChatIds);
@@ -2069,6 +2645,16 @@ export default function App() {
         onRenameConversation={handleRenameConversation}
         onTogglePinConversation={handleTogglePinConversation}
         onToggleTheme={() => setIsDark((prev) => !prev)}
+        footerSlot={
+          <DriveSyncPanel
+            syncState={driveSyncState}
+            isExtensionMode={extensionMode}
+            redirectUrl={extensionRedirectUrl}
+            onConnect={handleConnectDriveSync}
+            onDisconnect={handleDisconnectDriveSync}
+            onSyncNow={handleTriggerDriveSync}
+          />
+        }
       />
 
       {/* Main Workspace */}
@@ -2080,11 +2666,15 @@ export default function App() {
           isFloatingGraphOpen={isFloatingGraphOpen}
           highlightVisibility={highlightVisibility}
           onChangeHighlightVisibility={handleChangeHighlightVisibility}
+          unreadNotesCount={unreadNotesCount}
           isExtensionMode={extensionMode}
           geminiStatusText={geminiStatusText}
           onChangeViewMode={(mode) => {
             setColumnJumpTarget(null);
             setViewMode(mode);
+            if (mode === 'notes') {
+              setUnreadNotesCount(0);
+            }
             if (mode === 'graph' || mode === 'split') {
               setIsFloatingGraphOpen(false);
             }
@@ -2114,6 +2704,7 @@ export default function App() {
               draftBranch={draftBranch}
               inlineQuote={inlineQuote}
               jumpTarget={columnJumpTarget}
+              onViewportMarkersChange={setColumnViewportMarkers}
               isStreaming={isStreaming}
               streamingNodeId={streamingNodeId}
               streamingText={streamingText}
@@ -2149,6 +2740,11 @@ export default function App() {
               onSelectBranchNode={handleSelectBranchNode}
               onOpenBranchFromHighlight={handleOpenBranchFromHighlight}
               onFocusQueuedBranch={handleFocusQueuedBranch}
+              colorPrefs={colorPrefs}
+              onUpdateNoteHighlight={handleUpdateNoteHighlight}
+              onDeleteNoteHighlight={handleDeleteNoteHighlight}
+              onOpenNoteInNotes={handleOpenNoteInNotes}
+              onQueueBranchNode={handleQueueBranchWithoutSelection}
               onOpenDraftBranch={(draft) => setDraftBranch(draft)}
               onCloseDraftBranch={() => setDraftBranch(null)}
               onClearInlineQuote={() => setInlineQuote(null)}
@@ -2217,6 +2813,12 @@ export default function App() {
                 onSelectBranchNode={handleSelectBranchNode}
                 onOpenBranchFromHighlight={handleOpenBranchFromHighlight}
                 onFocusQueuedBranch={handleFocusQueuedBranch}
+                colorPrefs={colorPrefs}
+                onUpdateNoteHighlight={handleUpdateNoteHighlight}
+                onDeleteNoteHighlight={handleDeleteNoteHighlight}
+                onOpenNoteInNotes={handleOpenNoteInNotes}
+                onQueueBranchNode={handleQueueBranchWithoutSelection}
+                onVisibleNodeChange={setChatVisibleNodeId}
                 onStartBranchFrom={handleStartBranchFrom}
                 onOpenSideBranchPane={handleOpenSideBranchPane}
                 onCancelBranchTarget={() => {
@@ -2286,8 +2888,10 @@ export default function App() {
                   viewMode === 'graph' ? inspectedNodeId : activeConversation.activeNodeId
                 }
                 branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
+                viewportMarkers={activeViewportMarkers}
                 colorPrefs={colorPrefs}
                 onSelectNode={handleSelectGraphNode}
+                onOpenNodeAsWindow={handleOpenNodeAsWindow}
                 onStartBranchFrom={handleStartBranchFrom}
                 onSetBranchColor={handleSetBranchColor}
                 onChangeDefaultColorScope={handleChangeDefaultColorScope}
@@ -2329,6 +2933,20 @@ export default function App() {
               )}
             </div>
           )}
+          {/* Mode: Structured Notes & Highlights */}
+          {viewMode === 'notes' && (
+            <NotesView
+              conversation={activeConversation}
+              colorPrefs={colorPrefs}
+              isDarkMode={isDark}
+              onChangeNotes={handleChangeNotes}
+              onSelectHighlightColor={handleSelectHighlightColor}
+              onOpenInFullChat={handleOpenFromNotesInFullChat}
+              focusHighlightId={focusNoteHighlightId}
+              onClearFocusHighlight={() => setFocusNoteHighlightId(null)}
+              highlightVisibility={highlightVisibility}
+            />
+          )}
         </main>
       </div>
 
@@ -2336,6 +2954,12 @@ export default function App() {
       <SelectionBranchPopover
         onBranchSelection={handleBranchFromTextSelection}
         onQueueBranchSelection={handleQueueBranchSelection}
+        onQueueBranchWithoutSelection={() => handleQueueBranchWithoutSelection()}
+        colorPrefs={colorPrefs}
+        onCreateNoteHighlight={handleCreateNoteHighlight}
+        onUpdateNoteHighlight={handleUpdateNoteHighlight}
+        onDeleteNoteHighlight={handleDeleteNoteHighlight}
+        onOpenNoteInNotes={handleOpenNoteInNotes}
       />
 
       {/* Floating Draggable Branch-Merkliste (Reading Queue) */}
@@ -2344,6 +2968,9 @@ export default function App() {
         isStreaming={isStreaming}
         newestItemId={newestQueuedBranchId}
         focusedItemRequest={focusedQueuedBranchRequest}
+        canAddWithoutSelection={Boolean(resolveDefaultQueueParentNodeId())}
+        onAddWithoutSelection={() => handleQueueBranchWithoutSelection()}
+        resolveParentLabel={resolveQueuedParentLabel}
         onUpdatePrompt={(itemId, prompt) =>
           setQueuedBranches((prev) =>
             prev.map((q) => (q.id === itemId ? { ...q, prompt } : q))
@@ -2373,8 +3000,10 @@ export default function App() {
         <FloatingGraphWindow
           conversation={activeConversation}
           branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
+          viewportMarkers={activeViewportMarkers}
           colorPrefs={colorPrefs}
           onSelectNode={handleSelectGraphNode}
+          onOpenNodeAsWindow={handleOpenNodeAsWindow}
           onStartBranchFrom={(nodeId) => {
             if (viewMode === 'columns') {
               handleOpenSideBranchPane({ parentId: nodeId });

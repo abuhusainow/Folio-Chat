@@ -1,13 +1,24 @@
-import { getChromeApi } from './chromeApi';
-import type {
-  ContentToFolioMessage,
-  EditGeminiPromptPayload,
-  FolioToContentMessage,
-  GeminiResponseAction,
-  PortalClipRect,
-  PortalViewportRect,
-  RegenerateGeminiResponsePayload,
-  SendPromptToGeminiPayload,
+import type { Conversation } from '../types/chat';
+import {
+  DEFAULT_DRIVE_SYNC_STATE,
+  type ConversationTombstones,
+  type DriveSyncState,
+  type DriveSyncStatusResponse,
+  type DriveSyncSummary,
+} from '../types/sync';
+import { getChromeApi, getDriveRedirectUrl } from './chromeApi';
+import {
+  CHROME_STORAGE_KEYS,
+  type BackgroundDriveSyncRequest,
+  type BackgroundDriveSyncResponse,
+  type ContentToFolioMessage,
+  type EditGeminiPromptPayload,
+  type FolioToContentMessage,
+  type GeminiResponseAction,
+  type PortalClipRect,
+  type PortalViewportRect,
+  type RegenerateGeminiResponsePayload,
+  type SendPromptToGeminiPayload,
 } from './types';
 
 /**
@@ -360,4 +371,215 @@ export function fetchMediaViaExtension(
 
   inflightMediaRequests.set(url, promise);
   return promise;
+}
+
+// ============================================================================
+// Google Drive appDataFolder Sync Bridge
+// ============================================================================
+
+export interface DriveSyncUpdateEvent {
+  state: DriveSyncState;
+  result?: DriveSyncSummary;
+  conversations?: Conversation[];
+  tombstones?: ConversationTombstones;
+}
+
+export function getExtensionRedirectUrl(): string | undefined {
+  return getDriveRedirectUrl();
+}
+
+function sendDriveSyncRequest(
+  request: BackgroundDriveSyncRequest,
+  timeoutMs: number
+): Promise<DriveSyncStatusResponse> {
+  if (typeof window === 'undefined' || !isExtensionMode()) {
+    return Promise.resolve({ state: DEFAULT_DRIVE_SYNC_STATE });
+  }
+
+  // Direct extension-page fallback (e.g. if opened in its own chrome-extension:// tab)
+  const chromeApi = getChromeApi();
+  if (window.parent === window && chromeApi?.runtime?.sendMessage) {
+    return new Promise((resolve) => {
+      try {
+        chromeApi.runtime!.sendMessage!(request, (rawResp: unknown) => {
+          const lastErr = chromeApi.runtime?.lastError?.message;
+          const resp = rawResp as BackgroundDriveSyncResponse | undefined;
+          if (lastErr || !resp?.state) {
+            resolve({
+              state: {
+                ...DEFAULT_DRIVE_SYNC_STATE,
+                status: 'error',
+                lastError:
+                  lastErr ||
+                  resp?.error ||
+                  'Google Drive Sync konnte nicht erreicht werden.',
+              },
+            });
+            return;
+          }
+          resolve({ state: resp.state, result: resp.result });
+        });
+      } catch (err) {
+        resolve({
+          state: {
+            ...DEFAULT_DRIVE_SYNC_STATE,
+            status: 'error',
+            lastError:
+              err instanceof Error ? err.message : 'Google Drive Sync fehlgeschlagen.',
+          },
+        });
+      }
+    });
+  }
+
+  return new Promise((resolve) => {
+    const requestId = `drive_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      window.clearTimeout(timeoutId);
+    };
+
+    const finish = (response: DriveSyncStatusResponse) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(response);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as Partial<ContentToFolioMessage> | null;
+      if (
+        !data ||
+        data.source !== 'folio-content' ||
+        data.type !== 'DRIVE_SYNC_STATE_UPDATED' ||
+        data.requestId !== requestId ||
+        !data.state
+      ) {
+        return;
+      }
+      finish({ state: data.state, result: data.result });
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      finish({
+        state: {
+          ...DEFAULT_DRIVE_SYNC_STATE,
+          status: 'error',
+          lastError: 'Zeitüberschreitung bei der Google Drive Synchronisierung.',
+        },
+      });
+    }, timeoutMs);
+
+    window.addEventListener('message', onMessage);
+
+    switch (request.type) {
+      case 'DRIVE_SYNC_CONNECT':
+        postToGeminiContent({
+          source: 'folio-ui',
+          type: 'DRIVE_SYNC_CONNECT',
+          requestId,
+          customClientId: request.customClientId,
+        });
+        break;
+      case 'DRIVE_SYNC_DISCONNECT':
+        postToGeminiContent({
+          source: 'folio-ui',
+          type: 'DRIVE_SYNC_DISCONNECT',
+          requestId,
+        });
+        break;
+      case 'DRIVE_SYNC_NOW':
+        postToGeminiContent({
+          source: 'folio-ui',
+          type: 'DRIVE_SYNC_NOW',
+          requestId,
+          interactive: request.interactive,
+        });
+        break;
+      case 'DRIVE_SYNC_GET_STATUS':
+        postToGeminiContent({
+          source: 'folio-ui',
+          type: 'DRIVE_SYNC_GET_STATUS',
+          requestId,
+        });
+        break;
+    }
+  });
+}
+
+export function connectGoogleDriveSync(
+  customClientId?: string
+): Promise<DriveSyncStatusResponse> {
+  return sendDriveSyncRequest(
+    {
+      type: 'DRIVE_SYNC_CONNECT',
+      customClientId: customClientId?.trim() || undefined,
+    },
+    120_000
+  );
+}
+
+export function disconnectGoogleDriveSync(): Promise<DriveSyncStatusResponse> {
+  return sendDriveSyncRequest({ type: 'DRIVE_SYNC_DISCONNECT' }, 15_000);
+}
+
+export function triggerGoogleDriveSync(options?: {
+  interactive?: boolean;
+}): Promise<DriveSyncStatusResponse> {
+  return sendDriveSyncRequest(
+    {
+      type: 'DRIVE_SYNC_NOW',
+      interactive: options?.interactive,
+    },
+    options?.interactive ? 120_000 : 45_000
+  );
+}
+
+export function getGoogleDriveSyncStatus(): Promise<DriveSyncStatusResponse> {
+  return sendDriveSyncRequest({ type: 'DRIVE_SYNC_GET_STATUS' }, 15_000);
+}
+
+export function subscribeToDriveSyncUpdates(
+  handler: (update: DriveSyncUpdateEvent) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  const messageListener = (event: MessageEvent) => {
+    const data = event.data as Partial<ContentToFolioMessage> | null;
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      data.source !== 'folio-content' ||
+      data.type !== 'DRIVE_SYNC_STATE_UPDATED' ||
+      !data.state
+    ) {
+      return;
+    }
+    handler({
+      state: data.state,
+      result: data.result,
+      conversations: data.conversations,
+      tombstones: data.tombstones,
+    });
+  };
+
+  window.addEventListener('message', messageListener);
+
+  // If opened directly in a standalone extension tab (no content.ts parent), mirror storage changes
+  if (window.parent === window) {
+    const chromeApi = getChromeApi();
+    chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      const stateChange = changes[CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE];
+      if (stateChange?.newValue && typeof stateChange.newValue === 'object') {
+        handler({ state: stateChange.newValue as DriveSyncState });
+      }
+    });
+  }
+
+  return () => {
+    window.removeEventListener('message', messageListener);
+  };
 }

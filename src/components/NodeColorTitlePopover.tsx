@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowLeft, Ban, Check, Palette, Plus, Tag, X } from 'lucide-react';
+import { ArrowLeft, Ban, Check, Palette, PanelRightOpen, Plus, Tag, X } from 'lucide-react';
 import type { BranchColorScope } from '../types/chat';
 import {
   darkenHex,
@@ -18,6 +18,7 @@ interface NodeColorTitlePopoverProps {
   onChangeDefaultScope: (scope: BranchColorScope) => void;
   onDeleteSavedColor: (color: string) => void;
   onSaveTitle: (title: string) => void;
+  onOpenAsOwnWindow?: () => void;
   onClose: () => void;
 }
 
@@ -31,6 +32,7 @@ export function NodeColorTitlePopover({
   onChangeDefaultScope,
   onDeleteSavedColor,
   onSaveTitle,
+  onOpenAsOwnWindow,
   onClose,
 }: NodeColorTitlePopoverProps) {
   const [view, setView] = useState<'main' | 'palette'>('main');
@@ -247,6 +249,23 @@ export function NodeColorTitlePopover({
               </button>
             </div>
           </form>
+
+          {onOpenAsOwnWindow && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                data-testid="popover-open-own-window-btn"
+                onClick={() => {
+                  onOpenAsOwnWindow();
+                  onClose();
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/70 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:bg-blue-50/70 hover:text-blue-700 dark:hover:border-blue-500/70 dark:hover:bg-blue-950/40 dark:hover:text-blue-300 transition-colors cursor-pointer"
+              >
+                <PanelRightOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Als eigenes Fenster öffnen</span>
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         /* View 2: Full Saved/Default Colors Grid (max 6 columns) + Custom Color Picker */

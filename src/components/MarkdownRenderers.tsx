@@ -16,7 +16,12 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import type { WorkspaceViewMode } from '../types/chat';
-import { darkenHex, hexToRgba } from '../utils/branchColors';
+import {
+  darkenHex,
+  DEFAULT_HIGHLIGHT_COLOR,
+  getNoteHighlightCssVars,
+  hexToRgba,
+} from '../utils/branchColors';
 import {
   getPrimaryHighlight,
   type TextBranchHighlight,
@@ -301,6 +306,8 @@ type FolioMarkProps = HTMLAttributes<HTMLElement> & {
   'data-branch-highlight-ids'?: string;
   'data-branch-highlight-kind'?: string;
   'data-branch-highlight-count'?: string;
+  'data-note-highlight-id'?: string;
+  'data-has-note-comment'?: string;
 };
 
 function FolioMarkdownMark({
@@ -311,6 +318,8 @@ function FolioMarkdownMark({
   'data-branch-highlight-ids': idsAttr,
   'data-branch-highlight-kind': kindAttr,
   'data-branch-highlight-count': countAttr,
+  'data-note-highlight-id': noteHighlightIdAttr,
+  'data-has-note-comment': hasNoteCommentAttr,
   ...rest
 }: FolioMarkProps) {
   const ctx = useContext(BranchHighlightContext);
@@ -333,13 +342,34 @@ function FolioMarkdownMark({
   }
 
   const primary = getPrimaryHighlight(matched);
+  const noteHl = matched.find((h) => h.kind === 'note');
   const effectiveKind = primary?.kind ?? (kindAttr as TextBranchHighlight['kind'] | undefined) ?? 'branch';
   const count = matched.length || Number(countAttr || 1);
   const viewMode = ctx?.viewMode;
 
+  const hasBranchOrQueued = matched.some(
+    (h) => h.kind === 'branch' || h.kind === 'queued' || h.kind === 'draft'
+  );
+
   let tooltip = 'Verknüpften Branch öffnen';
   if (matched.length > 1) {
-    tooltip = `${matched.length} verknüpfte Branches/Vormerkungen – Klicken zum Auswählen`;
+    if (noteHl && hasBranchOrQueued) {
+      tooltip = `${matched.length} Markierungen & Branches – Klicken zum Auswählen`;
+    } else if (noteHl) {
+      tooltip = `${matched.length} Markierungen – Klicken zum Auswählen`;
+    } else {
+      tooltip = `${matched.length} verknüpfte Branches/Vormerkungen – Klicken zum Auswählen`;
+    }
+  } else if (primary?.kind === 'note' || (noteHl && !hasBranchOrQueued)) {
+    const activeNote = primary?.kind === 'note' ? primary : noteHl;
+    const rawComment = activeNote?.noteComment?.trim().replace(/\s+/g, ' ') ?? '';
+    if (rawComment) {
+      const excerpt =
+        rawComment.length > 90 ? `${rawComment.slice(0, 89).trimEnd()}…` : rawComment;
+      tooltip = `Notiz: „${excerpt}“ – Klicken zum Bearbeiten / In Notes öffnen`;
+    } else {
+      tooltip = 'Markierung – Klicken zum Bearbeiten / In Notes öffnen';
+    }
   } else if (primary?.kind === 'queued') {
     tooltip = `Vorgemerkt: „${primary.label}“ – Klicken zum Öffnen in der Branch-Merkliste`;
   } else if (primary?.kind === 'draft') {
@@ -361,6 +391,25 @@ function FolioMarkdownMark({
     customStyle['--branch-mark-bg'] = hexToRgba(primary.color, primary.isOpen ? 0.34 : 0.24);
     customStyle['--branch-mark-bg-hover'] = hexToRgba(primary.color, 0.42);
     customStyle['--branch-mark-border'] = darkenHex(primary.color, 0.35);
+  }
+  if (noteHl) {
+    const noteColor = noteHl.color ?? DEFAULT_HIGHLIGHT_COLOR;
+    const isDark =
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains('dark');
+    const lightVars = getNoteHighlightCssVars(noteColor, false);
+    const darkVars = getNoteHighlightCssVars(noteColor, true);
+    const activeVars = isDark ? darkVars : lightVars;
+
+    for (const [key, val] of Object.entries(activeVars)) {
+      customStyle[key as `--${string}`] = val;
+    }
+    customStyle['--note-hl-bg-light'] = lightVars['--note-hl-bg'];
+    customStyle['--note-hl-bg-hover-light'] = lightVars['--note-hl-bg-hover'];
+    customStyle['--note-hl-border-light'] = lightVars['--note-hl-border'];
+    customStyle['--note-hl-bg-dark'] = darkVars['--note-hl-bg'];
+    customStyle['--note-hl-bg-hover-dark'] = darkVars['--note-hl-bg-hover'];
+    customStyle['--note-hl-border-dark'] = darkVars['--note-hl-border'];
   }
 
   const triggerClick = (el: HTMLElement) => {
@@ -389,6 +438,7 @@ function FolioMarkdownMark({
   const markClasses = [
     'folio-branch-mark',
     `folio-branch-mark--${effectiveKind}`,
+    (noteHl || noteHighlightIdAttr) && effectiveKind !== 'note' ? 'folio-branch-mark--note' : '',
     primary?.isOpen ? 'folio-branch-mark--open' : '',
     primary?.kind === 'branch' && primary.color ? 'folio-branch-mark--custom' : '',
     count > 1 ? 'folio-branch-mark--multi' : '',
@@ -396,6 +446,13 @@ function FolioMarkdownMark({
   ]
     .filter(Boolean)
     .join(' ');
+
+  const resolvedNoteHighlightId = noteHl
+    ? (noteHl.noteHighlightId ?? noteHl.id)
+    : noteHighlightIdAttr;
+  const resolvedHasNoteComment = noteHl?.noteComment?.trim()
+    ? 'true'
+    : hasNoteCommentAttr;
 
   return (
     <mark
@@ -407,6 +464,8 @@ function FolioMarkdownMark({
       data-branch-highlight-ids={idsAttr}
       data-branch-highlight-kind={effectiveKind}
       data-branch-highlight-count={String(count)}
+      data-note-highlight-id={resolvedNoteHighlightId}
+      data-has-note-comment={resolvedHasNoteComment}
       style={customStyle}
       className={markClasses}
       onClick={handleClick}

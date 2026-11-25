@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   GitBranch,
@@ -37,6 +37,31 @@ export function GraphNavigationBubble({
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('all');
+  const [isLabelRevealed, setIsLabelRevealed] = useState(false);
+  const revealTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (revealTimerRef.current !== null) {
+        window.clearTimeout(revealTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleRevealEnter = () => {
+    if (revealTimerRef.current !== null) window.clearTimeout(revealTimerRef.current);
+    revealTimerRef.current = window.setTimeout(() => {
+      setIsLabelRevealed(true);
+    }, 7000);
+  };
+
+  const handleRevealLeave = () => {
+    if (revealTimerRef.current !== null) {
+      window.clearTimeout(revealTimerRef.current);
+      revealTimerRef.current = null;
+    }
+    setIsLabelRevealed(false);
+  };
 
   const outline = useMemo(() => buildBranchOutline(conversation), [conversation]);
   const activeBranchRootId = useMemo(
@@ -55,34 +80,44 @@ export function GraphNavigationBubble({
     <div className="relative">
       <button
         type="button"
-        onClick={() => setIsOpen((prev) => !prev)}
         onPointerDown={(e) => e.stopPropagation()}
+        onClick={() => {
+          handleRevealLeave();
+          setIsOpen((prev) => !prev);
+        }}
+        onMouseEnter={handleRevealEnter}
+        onMouseLeave={handleRevealLeave}
         aria-expanded={isOpen}
         data-testid="graph-nav-bubble-toggle"
-        title={isOpen ? 'Branch-Navigation schließen' : 'Branch-Navigation & Suche öffnen'}
         aria-label={isOpen ? 'Branch-Navigation schließen' : 'Branch-Navigation und Suche öffnen'}
-        className={`inline-flex h-[30px] items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium shadow-sm backdrop-blur-sm transition-colors cursor-pointer whitespace-nowrap ${
+        className={`inline-flex h-[30px] items-center justify-center rounded-full border px-2 text-xs font-medium shadow-sm backdrop-blur-sm transition-all cursor-pointer whitespace-nowrap ${
           isOpen
             ? 'border-blue-500 bg-blue-600 text-white'
             : 'border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-[#141821]/95 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-700 dark:hover:border-blue-500 dark:hover:text-blue-300'
         }`}
       >
         <ListTree
-          className={`h-3.5 w-3.5 ${isOpen ? 'text-white' : 'text-blue-600 dark:text-blue-400'}`}
+          className={`h-3.5 w-3.5 shrink-0 ${isOpen ? 'text-white' : 'text-blue-600 dark:text-blue-400'}`}
           aria-hidden="true"
         />
-        <span>Navigation</span>
-        {outline.length > 0 && (
-          <span
-            className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-              isOpen
-                ? 'bg-white/20 text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            {outline.length}
-          </span>
-        )}
+        <span
+          className={`inline-flex items-center gap-1.5 overflow-hidden transition-all duration-300 ease-out ${
+            isLabelRevealed ? 'max-w-[140px] opacity-100 ml-1.5' : 'max-w-0 opacity-0 ml-0'
+          }`}
+        >
+          <span>Navigation</span>
+          {outline.length > 0 && (
+            <span
+              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                isOpen
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {outline.length}
+            </span>
+          )}
+        </span>
       </button>
 
       {isOpen && (

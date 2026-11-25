@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { Maximize2, Minimize2, Network, X } from 'lucide-react';
-import type { BranchColorScope, Conversation } from '../types/chat';
+import type { ActiveViewportMarker, BranchColorScope, Conversation } from '../types/chat';
 import type { BranchColorPrefs } from '../utils/branchColors';
 import { BranchGraph2D } from './BranchGraph2D';
 
 interface FloatingGraphWindowProps {
   conversation: Conversation;
   branchParentId: string | null;
+  viewportMarkers?: ActiveViewportMarker[];
   colorPrefs?: BranchColorPrefs;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
+  onOpenNodeAsWindow?: (nodeId: string) => void;
   onStartBranchFrom: (nodeId: string) => void;
   onSetBranchColor?: (
     nodeId: string,
@@ -35,8 +37,10 @@ interface FloatingGraphWindowProps {
 export function FloatingGraphWindow({
   conversation,
   branchParentId,
+  viewportMarkers,
   colorPrefs,
   onSelectNode,
+  onOpenNodeAsWindow,
   onStartBranchFrom,
   onSetBranchColor,
   onChangeDefaultColorScope,
@@ -181,8 +185,10 @@ export function FloatingGraphWindow({
           conversation={conversation}
           selectedNodeId={conversation.activeNodeId}
           branchParentId={branchParentId}
+          viewportMarkers={viewportMarkers}
           colorPrefs={colorPrefs}
           onSelectNode={onSelectNode}
+          onOpenNodeAsWindow={onOpenNodeAsWindow}
           onStartBranchFrom={onStartBranchFrom}
           onSetBranchColor={onSetBranchColor}
           onChangeDefaultColorScope={onChangeDefaultColorScope}

@@ -9,6 +9,7 @@ import {
   Menu,
   MessageSquareText,
   Network,
+  NotebookPen,
   PanelLeftOpen,
   PanelsTopLeft,
   RefreshCw,
@@ -25,6 +26,7 @@ interface WorkspaceHeaderProps {
   isFloatingGraphOpen: boolean;
   highlightVisibility: BranchHighlightVisibility;
   onChangeHighlightVisibility: (next: BranchHighlightVisibility) => void;
+  unreadNotesCount?: number;
   isExtensionMode?: boolean;
   geminiStatusText?: string | null;
   onChangeViewMode: (mode: WorkspaceViewMode) => void;
@@ -42,6 +44,7 @@ export function WorkspaceHeader({
   isFloatingGraphOpen,
   highlightVisibility,
   onChangeHighlightVisibility,
+  unreadNotesCount = 0,
   isExtensionMode = false,
   geminiStatusText,
   onChangeViewMode,
@@ -100,7 +103,9 @@ export function WorkspaceHeader({
 
   const anyHighlightsActive =
     highlightVisibility.enabled &&
-    (highlightVisibility.showBranches || highlightVisibility.showQueued);
+    (highlightVisibility.showBranches ||
+      highlightVisibility.showQueued ||
+      highlightVisibility.showNotes);
 
   const breadcrumbs = getActiveBranchBreadcrumb(conversation, conversation.activeNodeId);
   const stats = getBranchStats(conversation);
@@ -217,6 +222,26 @@ export function WorkspaceHeader({
           <Network className="h-3.5 w-3.5" aria-hidden="true" />
           <span>2D-Baum</span>
         </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'notes'}
+          onClick={() => onChangeViewMode('notes')}
+          className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            viewMode === 'notes'
+              ? 'bg-white dark:bg-[#1A202E] text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          <NotebookPen className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Notes</span>
+          {unreadNotesCount > 0 && viewMode !== 'notes' && (
+            <span className="text-[10.5px] font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
+              • {unreadNotesCount}
+            </span>
+          )}
+        </button>
       </div>
 
       {/* Right Zone: Max 4 Quiet Controls (Model selector moved into Composer) */}
@@ -269,24 +294,20 @@ export function WorkspaceHeader({
                   role="menuitemcheckbox"
                   aria-checked={highlightVisibility.enabled}
                   data-testid="highlight-toggle-master"
-                  onClick={() =>
+                  onClick={() => {
+                    const nextEnabled = !highlightVisibility.enabled;
+                    const allOff =
+                      !highlightVisibility.showBranches &&
+                      !highlightVisibility.showQueued &&
+                      !highlightVisibility.showNotes;
                     onChangeHighlightVisibility({
                       ...highlightVisibility,
-                      enabled: !highlightVisibility.enabled,
-                      showBranches:
-                        !highlightVisibility.enabled &&
-                        !highlightVisibility.showBranches &&
-                        !highlightVisibility.showQueued
-                          ? true
-                          : highlightVisibility.showBranches,
-                      showQueued:
-                        !highlightVisibility.enabled &&
-                        !highlightVisibility.showBranches &&
-                        !highlightVisibility.showQueued
-                          ? true
-                          : highlightVisibility.showQueued,
-                    })
-                  }
+                      enabled: nextEnabled,
+                      showBranches: nextEnabled && allOff ? true : highlightVisibility.showBranches,
+                      showQueued: nextEnabled && allOff ? true : highlightVisibility.showQueued,
+                      showNotes: nextEnabled && allOff ? true : highlightVisibility.showNotes,
+                    });
+                  }}
                   className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   <span className="font-medium text-slate-800 dark:text-slate-100">
@@ -322,7 +343,8 @@ export function WorkspaceHeader({
                       : true;
                     onChangeHighlightVisibility({
                       ...highlightVisibility,
-                      enabled: nextShow || highlightVisibility.showQueued,
+                      enabled:
+                        nextShow || highlightVisibility.showQueued || highlightVisibility.showNotes,
                       showBranches: nextShow,
                     });
                   }}
@@ -361,7 +383,8 @@ export function WorkspaceHeader({
                       : true;
                     onChangeHighlightVisibility({
                       ...highlightVisibility,
-                      enabled: nextShow || highlightVisibility.showBranches,
+                      enabled:
+                        nextShow || highlightVisibility.showBranches || highlightVisibility.showNotes,
                       showQueued: nextShow,
                     });
                   }}
@@ -388,8 +411,50 @@ export function WorkspaceHeader({
                   )}
                 </button>
 
+                {/* Sub-toggle: Note Highlights */}
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={highlightVisibility.enabled && highlightVisibility.showNotes}
+                  data-testid="highlight-toggle-notes"
+                  onClick={() => {
+                    const nextShow = highlightVisibility.enabled
+                      ? !highlightVisibility.showNotes
+                      : true;
+                    onChangeHighlightVisibility({
+                      ...highlightVisibility,
+                      enabled:
+                        nextShow ||
+                        highlightVisibility.showBranches ||
+                        highlightVisibility.showQueued,
+                      showNotes: nextShow,
+                    });
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer ${
+                    !highlightVisibility.enabled ? 'opacity-55' : ''
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block h-3.5 w-5 rounded-[3px] bg-amber-400/25 border-b-2 border-amber-500/80 dark:border-amber-400/80 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                        Notiz-Markierungen
+                      </div>
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
+                        Farbige Textmarkierungen &amp; Notes
+                      </div>
+                    </div>
+                  </div>
+                  {highlightVisibility.enabled && highlightVisibility.showNotes && (
+                    <Check className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+                  )}
+                </button>
+
                 <div className="mt-1 pt-1.5 px-2.5 pb-1 border-t border-slate-100 dark:border-slate-800 text-[10.5px] text-slate-400 dark:text-slate-500">
-                  Klick auf eine Markierung öffnet den zugehörigen Branch.
+                  Klick auf eine Markierung öffnet den Branch oder die Notiz.
                 </div>
               </div>
             )}

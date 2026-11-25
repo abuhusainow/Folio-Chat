@@ -1,4 +1,5 @@
 import type { Conversation } from '../types/chat';
+import { DEFAULT_DRIVE_SYNC_STATE } from '../types/sync';
 import {
   buildGeminiBaseAppUrl,
   buildGeminiChatUrl,
@@ -40,6 +41,9 @@ import {
 } from './geminiDom';
 import {
   CHROME_STORAGE_KEYS,
+  type BackgroundDriveSyncBroadcast,
+  type BackgroundDriveSyncRequest,
+  type BackgroundDriveSyncResponse,
   type ContentToFolioMessage,
   type EditGeminiPromptPayload,
   type FolioToContentMessage,
@@ -751,6 +755,71 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
   }
 }
 
+function forwardDriveSyncToBackground(
+  request: BackgroundDriveSyncRequest,
+  requestId?: string
+): void {
+  if (!chromeApi?.runtime?.sendMessage) {
+    sendToFolioUI({
+      source: 'folio-content',
+      type: 'DRIVE_SYNC_STATE_UPDATED',
+      requestId,
+      state: {
+        ...DEFAULT_DRIVE_SYNC_STATE,
+        status: 'error',
+        lastError: 'Background-Service nicht verfügbar.',
+      },
+    });
+    return;
+  }
+
+  try {
+    chromeApi.runtime.sendMessage(request, (rawResp: unknown) => {
+      const lastErr = chromeApi.runtime?.lastError?.message;
+      const resp = rawResp as BackgroundDriveSyncResponse | undefined;
+      if (lastErr || !resp || !resp.state) {
+        sendToFolioUI({
+          source: 'folio-content',
+          type: 'DRIVE_SYNC_STATE_UPDATED',
+          requestId,
+          state: {
+            ...DEFAULT_DRIVE_SYNC_STATE,
+            status: 'error',
+            lastError:
+              lastErr ||
+              resp?.error ||
+              'Google Drive Sync konnte den Background-Service nicht erreichen.',
+          },
+        });
+        return;
+      }
+      sendToFolioUI({
+        source: 'folio-content',
+        type: 'DRIVE_SYNC_STATE_UPDATED',
+        requestId,
+        state: resp.state,
+        result: resp.result,
+        conversations: resp.conversations,
+        tombstones: resp.tombstones,
+      });
+    });
+  } catch (err) {
+    sendToFolioUI({
+      source: 'folio-content',
+      type: 'DRIVE_SYNC_STATE_UPDATED',
+      requestId,
+      state: {
+        ...DEFAULT_DRIVE_SYNC_STATE,
+        status: 'error',
+        lastError:
+          err instanceof Error
+            ? err.message
+            : 'Google Drive Sync Anfrage fehlgeschlagen.',
+      },
+    });
+  }
+}
+
 async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
   switch (msg.type) {
     case 'FOLIO_READY': {
@@ -1051,6 +1120,32 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       break;
     }
 
+    case 'DRIVE_SYNC_CONNECT': {
+      forwardDriveSyncToBackground(
+        { type: 'DRIVE_SYNC_CONNECT', customClientId: msg.customClientId },
+        msg.requestId
+      );
+      break;
+    }
+
+    case 'DRIVE_SYNC_DISCONNECT': {
+      forwardDriveSyncToBackground({ type: 'DRIVE_SYNC_DISCONNECT' }, msg.requestId);
+      break;
+    }
+
+    case 'DRIVE_SYNC_NOW': {
+      forwardDriveSyncToBackground(
+        { type: 'DRIVE_SYNC_NOW', interactive: msg.interactive },
+        msg.requestId
+      );
+      break;
+    }
+
+    case 'DRIVE_SYNC_GET_STATUS': {
+      forwardDriveSyncToBackground({ type: 'DRIVE_SYNC_GET_STATUS' }, msg.requestId);
+      break;
+    }
+
     case 'FOLIO_FETCH_MEDIA': {
       const { requestId, url } = msg;
       try {
@@ -1214,11 +1309,23 @@ window.addEventListener('message', (event) => {
   void handleFolioMessage(data as FolioToContentMessage);
 });
 
-// Listen for toolbar icon toggle from background service worker
+// Listen for toolbar icon toggle and Drive Sync broadcasts from background service worker
 chromeApi?.runtime?.onMessage?.addListener((rawMsg) => {
-  const msg = rawMsg as { type?: string } | null;
-  if (msg?.type === 'FOLIO_TOGGLE_OVERLAY') {
+  const msg = rawMsg as ({ type?: string } | BackgroundDriveSyncBroadcast) | null;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'FOLIO_TOGGLE_OVERLAY') {
     setOverlayOpen(!overlayOpen, true);
+    return;
+  }
+  if (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && 'state' in msg && msg.state) {
+    sendToFolioUI({
+      source: 'folio-content',
+      type: 'DRIVE_SYNC_STATE_UPDATED',
+      state: msg.state,
+      result: msg.result,
+      conversations: msg.conversations,
+      tombstones: msg.tombstones,
+    });
   }
 });
 

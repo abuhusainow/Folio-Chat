@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowDown,
   Ban,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -21,10 +22,12 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Sparkles,
   Square,
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  User,
   Volume2,
   VolumeX,
   X,
@@ -66,6 +69,7 @@ import {
   type BranchHighlightVisibility,
   type TextBranchHighlight,
 } from '../utils/branchHighlights';
+import type { BranchColorPrefs } from '../utils/branchColors';
 import {
   BranchHighlightPopover,
   type ActiveHighlightPopoverState,
@@ -78,11 +82,12 @@ interface ChatPanelProps {
   viewMode: WorkspaceViewMode;
   queuedBranches?: QueuedBranchItem[];
   highlightVisibility?: BranchHighlightVisibility;
+  colorPrefs?: BranchColorPrefs;
   branchParentId: string | null;
   branchQuote?: string;
   inlineQuote?: string;
   searchHighlight?: { nodeId: string; query: string; triggeredAt: number } | null;
-  jumpTarget?: { nodeId: string; triggeredAt: number } | null;
+  jumpTarget?: { nodeId: string; triggeredAt: number; highlightId?: string } | null;
   isStreaming: boolean;
   streamingNodeId: string | null;
   streamingText: string;
@@ -129,6 +134,11 @@ interface ChatPanelProps {
     targetMode?: 'chat' | 'split' | 'columns'
   ) => void;
   onFocusQueuedBranch?: (queuedItemId: string) => void;
+  onUpdateNoteHighlight?: (highlightId: string, patch: { color?: string; note?: string }) => void;
+  onDeleteNoteHighlight?: (highlightId: string) => void;
+  onOpenNoteInNotes?: (highlightId: string) => void;
+  onQueueBranchNode?: (nodeId: string) => void;
+  onVisibleNodeChange?: (nodeId: string | null) => void;
   onStartBranchFrom: (nodeId: string) => void;
   onOpenSideBranchPane: (draft: DraftBranchState) => void;
   onCancelBranchTarget: () => void;
@@ -143,6 +153,7 @@ export function ChatPanel({
   viewMode,
   queuedBranches,
   highlightVisibility,
+  colorPrefs,
   branchParentId,
   branchQuote,
   inlineQuote,
@@ -179,6 +190,11 @@ export function ChatPanel({
   onSelectBranchNode,
   onOpenBranchFromHighlight,
   onFocusQueuedBranch,
+  onUpdateNoteHighlight,
+  onDeleteNoteHighlight,
+  onOpenNoteInNotes,
+  onQueueBranchNode,
+  onVisibleNodeChange,
   onStartBranchFrom,
   onOpenSideBranchPane,
   onCancelBranchTarget,
@@ -252,6 +268,14 @@ export function ChatPanel({
       }
       if (single.kind === 'draft') {
         textareaRef.current?.focus();
+        return;
+      }
+      if (single.kind === 'note') {
+        setHighlightPopover({
+          highlights,
+          top: anchorRect.top,
+          left: anchorRect.left + anchorRect.width / 2,
+        });
         return;
       }
     }
@@ -343,6 +367,52 @@ export function ChatPanel({
     const rawTargetId = (hasFreshJump && jumpTarget?.nodeId) || conversation.activeNodeId;
     if (!rawTargetId) return;
 
+    const targetHighlightId = hasFreshJump ? jumpTarget?.highlightId : undefined;
+    if (targetHighlightId) {
+      let pulseTimeout: number | undefined;
+      let pulsedEls: HTMLElement[] = [];
+
+      const frame = window.requestAnimationFrame(() => {
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        const markEls = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            `[data-note-highlight-id="${CSS.escape(targetHighlightId)}"]`
+          )
+        );
+        const fallbackEl = container.querySelector<HTMLElement>(
+          `[data-chat-node-id="${CSS.escape(rawTargetId)}"]`
+        );
+        const scrollTarget = markEls[0] ?? fallbackEl;
+        const pulseTargets = markEls.length > 0 ? markEls : fallbackEl ? [fallbackEl] : [];
+
+        if (scrollTarget) {
+          scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          for (const el of pulseTargets) {
+            el.classList.remove('folio-highlight-pulse');
+            void el.offsetWidth;
+            el.classList.add('folio-highlight-pulse');
+          }
+          pulsedEls = pulseTargets;
+          pulseTimeout = window.setTimeout(() => {
+            for (const el of pulseTargets) {
+              el.classList.remove('folio-highlight-pulse');
+            }
+            pulsedEls = [];
+          }, 1600);
+          onVisibleNodeChange?.(rawTargetId);
+        }
+      });
+
+      return () => {
+        window.cancelAnimationFrame(frame);
+        if (pulseTimeout !== undefined) window.clearTimeout(pulseTimeout);
+        for (const el of pulsedEls) {
+          el.classList.remove('folio-highlight-pulse');
+        }
+      };
+    }
+
     // If targeting a Gemini reply, align the top of its paired User prompt so you read from the start
     const targetNode = conversation.nodes[rawTargetId];
     const scrollTargetId =
@@ -364,10 +434,71 @@ export function ChatPanel({
         const targetTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
         container.scrollTop = targetTop;
         saveScrollPosition(scrollMemoryKey, targetTop);
+        onVisibleNodeChange?.(rawTargetId);
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [conversation.activeNodeId, conversation.nodes, jumpTarget, scrollMemoryKey, searchHighlight, isStreaming]);
+  }, [conversation.activeNodeId, conversation.nodes, jumpTarget, scrollMemoryKey, searchHighlight, isStreaming, onVisibleNodeChange]);
+
+  // Live scroll-position tracker: report which message tile is currently in the reading band for 2D-Baum sync
+  const lastReportedVisibleNodeRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!onVisibleNodeChange) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    let rafId = 0;
+    const detectVisibleNode = () => {
+      rafId = 0;
+      const els = container.querySelectorAll<HTMLElement>('[data-chat-node-id]');
+      if (els.length === 0) {
+        if (lastReportedVisibleNodeRef.current !== null) {
+          lastReportedVisibleNodeRef.current = null;
+          onVisibleNodeChange(null);
+        }
+        return;
+      }
+
+      const cRect = container.getBoundingClientRect();
+      const anchorY = cRect.top + cRect.height * 0.35;
+      let bestId: string | null = null;
+      let bestDist = Infinity;
+
+      for (const el of els) {
+        const id = el.dataset.chatNodeId;
+        if (!id) continue;
+        const r = el.getBoundingClientRect();
+        if (r.height === 0) continue;
+        if (r.top <= anchorY && r.bottom >= anchorY) {
+          bestId = id;
+          bestDist = 0;
+          break;
+        }
+        const dist = Math.min(Math.abs(r.top - anchorY), Math.abs(r.bottom - anchorY));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestId = id;
+        }
+      }
+
+      if (bestId && bestId !== lastReportedVisibleNodeRef.current) {
+        lastReportedVisibleNodeRef.current = bestId;
+        onVisibleNodeChange(bestId);
+      }
+    };
+
+    const scheduleDetect = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(detectVisibleNode);
+    };
+
+    scheduleDetect();
+    container.addEventListener('scroll', scheduleDetect, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', scheduleDetect);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [conversation.id, activePath.length, onVisibleNodeChange]);
 
   // When a brand-new stream starts, re-engage auto-follow once so the user sees the reply begin
   useEffect(() => {
@@ -737,19 +868,38 @@ export function ChatPanel({
                           isEditingThis
                             ? 'bg-white dark:bg-[#141821] border-blue-500'
                             : isSearchHit
-                              ? 'bg-amber-50/60 dark:bg-amber-950/25 border-amber-400 ring-2 ring-amber-400/50 shadow-sm'
-                              : 'bg-white dark:bg-[#161C29] border-slate-200/90 dark:border-slate-800'
+                              ? 'user-prompt-bubble rounded-tr-sm bg-blue-600 dark:bg-blue-600/95 border-amber-300 ring-2 ring-amber-400/80 shadow-md text-white'
+                              : 'user-prompt-bubble rounded-tr-sm bg-blue-600 dark:bg-blue-600/95 border-blue-600 dark:border-blue-500 shadow-sm text-white'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        <div
+                          className={`flex items-center justify-between gap-2 mb-1.5 text-[11px] ${
+                            isEditingThis
+                              ? 'text-slate-500 dark:text-slate-400'
+                              : 'text-blue-100/90'
+                          }`}
+                        >
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-medium text-slate-700 dark:text-slate-300">
-                              Du
+                            <span
+                              className={`inline-flex items-center gap-1 font-semibold ${
+                                isEditingThis
+                                  ? 'text-slate-700 dark:text-slate-300'
+                                  : 'text-white'
+                              }`}
+                            >
+                              <User className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>Du</span>
                             </span>
                             {node.branchLabel && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="truncate text-blue-600 dark:text-blue-400 font-medium">
+                                <span
+                                  className={`truncate font-medium ${
+                                    isEditingThis
+                                      ? 'text-blue-600 dark:text-blue-400'
+                                      : 'rounded-full bg-white/15 px-1.5 py-0.5 text-[10.5px] text-white'
+                                  }`}
+                                >
                                   {node.branchLabel}
                                 </span>
                               </>
@@ -798,14 +948,14 @@ export function ChatPanel({
                                       key={att.id}
                                       src={att.dataUrl}
                                       alt={att.name}
-                                      className="h-24 w-24 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
+                                      className="h-24 w-24 rounded-xl object-cover border border-white/25"
                                     />
                                   ) : (
                                     <span
                                       key={att.id}
-                                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-2.5 py-1 text-xs text-slate-700 dark:text-slate-300"
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/15 px-2.5 py-1 text-xs text-white"
                                     >
-                                      <FileText className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+                                      <FileText className="h-3.5 w-3.5 text-blue-100 shrink-0" aria-hidden="true" />
                                       <span className="truncate max-w-[180px]">{att.name}</span>
                                     </span>
                                   )
@@ -813,9 +963,9 @@ export function ChatPanel({
                               </div>
                             )}
                             {node.sourceQuote && (
-                              <div className="mb-2 flex items-start gap-2 rounded-lg border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/25 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300">
+                              <div className="mb-2 flex items-start gap-2 rounded-lg border border-white/25 bg-white/12 px-2.5 py-1.5 text-xs text-blue-50">
                                 <Quote
-                                  className="h-3.5 w-3.5 mt-0.5 text-blue-600 dark:text-blue-400 shrink-0"
+                                  className="h-3.5 w-3.5 mt-0.5 text-blue-100 shrink-0"
                                   aria-hidden="true"
                                 />
                                 <span className="italic line-clamp-2">„{node.sourceQuote}“</span>
@@ -825,14 +975,14 @@ export function ChatPanel({
                               text={node.content}
                               isStreaming={false}
                               geminiChatId={node.geminiChatId ?? findBranchGeminiChatId(conversation, node.id)}
-                              className="text-[15px] leading-relaxed text-slate-900 dark:text-slate-100 break-words"
+                              className="text-[15px] leading-relaxed text-white break-words"
                             />
-                            <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-1 text-xs">
+                            <div className="mt-2.5 pt-2 border-t border-white/15 flex flex-wrap items-center gap-1 text-xs">
                               <button
                                 type="button"
                                 onClick={() => openInlineEdit(node)}
                                 disabled={isStreaming}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100 transition-colors whitespace-nowrap"
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-blue-100/90 hover:bg-white/15 hover:text-white transition-colors whitespace-nowrap"
                               >
                                 <Pencil className="h-3 w-3" aria-hidden="true" />
                                 <span>Bearbeiten</span>
@@ -840,10 +990,10 @@ export function ChatPanel({
                               <button
                                 type="button"
                                 onClick={() => handleCopy(node)}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100 transition-colors whitespace-nowrap"
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-blue-100/90 hover:bg-white/15 hover:text-white transition-colors whitespace-nowrap"
                               >
                                 {copiedId === node.id ? (
-                                  <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" />
+                                  <Check className="h-3 w-3 text-emerald-200" aria-hidden="true" />
                                 ) : (
                                   <Copy className="h-3 w-3" aria-hidden="true" />
                                 )}
@@ -863,7 +1013,7 @@ export function ChatPanel({
                                       ? 'Gesamten Hauptchat inkl. aller Sub-Branches in Folio & Gemini löschen'
                                       : 'Diesen Branch (und zugehörigen Gemini-Chat) löschen'
                                   }
-                                  className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400 transition-colors whitespace-nowrap"
+                                  className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-blue-100/80 hover:bg-red-500/35 hover:text-white transition-colors whitespace-nowrap"
                                 >
                                   <Trash2 className="h-3 w-3" aria-hidden="true" />
                                   <span>
@@ -891,6 +1041,10 @@ export function ChatPanel({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs text-slate-500 dark:text-slate-400">
                         <div className="flex items-center gap-1.5">
+                          <Sparkles
+                            className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0"
+                            aria-hidden="true"
+                          />
                           <span className="font-display font-semibold text-slate-900 dark:text-slate-100">
                             Gemini
                           </span>
@@ -958,6 +1112,7 @@ export function ChatPanel({
                                       branchParentId === node.id ? branchQuote : null,
                                     openBranchIds: activePathNodeIds,
                                     visibility: highlightVisibility,
+                                    noteHighlights: conversation.notes?.highlights,
                                   })
                             }
                             viewMode={viewMode}
@@ -1031,6 +1186,19 @@ export function ChatPanel({
                             <GitBranchPlus className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Abzweigen</span>
                           </button>
+
+                          {onQueueBranchNode && (
+                            <button
+                              type="button"
+                              onClick={() => onQueueBranchNode(node.id)}
+                              aria-label={`Abzweigung ab Antwort #${index + 1} in Branch-Merkliste vormerken`}
+                              title="Ohne Markierung in der Branch-Merkliste vormerken"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-violet-700 dark:text-violet-400 hover:bg-violet-50 dark:hover:bg-violet-950/50 transition-colors whitespace-nowrap cursor-pointer"
+                            >
+                              <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Vormerken</span>
+                            </button>
+                          )}
 
                           <div className="relative inline-flex items-center">
                             <button
@@ -1463,6 +1631,10 @@ export function ChatPanel({
           }
         }}
         onFocusQueuedItem={(queuedItemId) => onFocusQueuedBranch?.(queuedItemId)}
+        colorPrefs={colorPrefs}
+        onUpdateNoteHighlight={onUpdateNoteHighlight}
+        onDeleteNoteHighlight={onDeleteNoteHighlight}
+        onOpenNoteInNotes={onOpenNoteInNotes}
       />
     </section>
   );

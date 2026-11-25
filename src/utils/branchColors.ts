@@ -6,6 +6,8 @@ import { getPathToNode } from './treeOps';
 /** Sentinel value meaning this tile explicitly cleared an inherited color back to default */
 export const CLEAR_COLOR_SENTINEL = 'none';
 
+export const DEFAULT_HIGHLIGHT_COLOR = '#FEF3C7';
+
 export const DEFAULT_PASTEL_COLORS: string[] = [
   '#DBEAFE', // Pastell-Blau
   '#DCFCE7', // Pastell-Grün
@@ -18,6 +20,7 @@ export interface BranchColorPrefs {
   savedColors: string[];
   recentColors: string[];
   defaultScope: BranchColorScope;
+  lastUsedHighlightColor?: string;
 }
 
 const LOCAL_STORAGE_KEY = CHROME_STORAGE_KEYS.COLOR_PREFS;
@@ -62,10 +65,17 @@ export function sanitizeColorPrefs(raw: unknown): BranchColorPrefs {
 
   const defaultScope: BranchColorScope = obj.defaultScope === 'branch' ? 'branch' : 'subtree';
 
+  const lastUsedHighlightColor =
+    typeof obj.lastUsedHighlightColor === 'string' &&
+    /^#[0-9a-fA-F]{6}$/.test(obj.lastUsedHighlightColor.trim())
+      ? normalizeHexColor(obj.lastUsedHighlightColor)
+      : undefined;
+
   return {
     savedColors,
     recentColors,
     defaultScope,
+    ...(lastUsedHighlightColor ? { lastUsedHighlightColor } : {}),
   };
 }
 
@@ -163,6 +173,39 @@ export function removeSavedColor(prefs: BranchColorPrefs, rawHex: string): Branc
   };
 }
 
+export function getLastUsedHighlightColor(prefs: BranchColorPrefs): string {
+  if (
+    typeof prefs.lastUsedHighlightColor === 'string' &&
+    /^#[0-9a-fA-F]{6}$/.test(prefs.lastUsedHighlightColor.trim())
+  ) {
+    return normalizeHexColor(prefs.lastUsedHighlightColor);
+  }
+  return DEFAULT_HIGHLIGHT_COLOR;
+}
+
+export function recordUsedHighlightColor(
+  prefs: BranchColorPrefs,
+  rawHex: string
+): BranchColorPrefs {
+  return {
+    ...prefs,
+    lastUsedHighlightColor: normalizeHexColor(rawHex),
+  };
+}
+
+const DEFAULT_HIGHLIGHT_EMOJI_BY_COLOR: Record<string, string> = {
+  '#FEF3C7': '💡',
+  '#DBEAFE': '🔖',
+  '#DCFCE7': '✅',
+  '#FCE7F3': '⚡',
+  '#EDE9FE': '🎯',
+};
+
+export function getDefaultEmojiForColor(hex: string): string {
+  const cleaned = hex.trim().toUpperCase();
+  return DEFAULT_HIGHLIGHT_EMOJI_BY_COLOR[cleaned] ?? '💡';
+}
+
 export interface ResolvedBranchColor {
   color: string;
   scope: BranchColorScope;
@@ -248,4 +291,24 @@ export function darkenHex(hex: string, factor = 0.62): string {
   const dg = Math.max(0, Math.min(255, Math.round(g * factor)));
   const db = Math.max(0, Math.min(255, Math.round(b * factor)));
   return `#${dr.toString(16).padStart(2, '0')}${dg.toString(16).padStart(2, '0')}${db.toString(16).padStart(2, '0')}`;
+}
+
+export function getNoteHighlightCssVars(hex: string, isDark: boolean): Record<string, string> {
+  const base = normalizeHexColor(hex);
+  if (isDark) {
+    return {
+      '--note-hl-bg': hexToRgba(base, 0.22),
+      '--note-hl-bg-hover': hexToRgba(base, 0.34),
+      '--note-hl-border': hexToRgba(base, 0.55),
+      '--note-hl-accent': base,
+      '--note-hl-solid': base,
+    };
+  }
+  return {
+    '--note-hl-bg': hexToRgba(base, 0.55),
+    '--note-hl-bg-hover': hexToRgba(base, 0.82),
+    '--note-hl-border': darkenHex(base, 0.72),
+    '--note-hl-accent': darkenHex(base, 0.48),
+    '--note-hl-solid': base,
+  };
 }

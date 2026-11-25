@@ -5,9 +5,11 @@ import {
   buildApiHistory,
   createEmptyConversation,
   deleteSubtree,
+  findBranchRootForNode,
   getActiveBranchBreadcrumb,
   getBranchStats,
   getDeepestLeaf,
+  getLinearBranchLeaf,
   getPathToNode,
   getSiblingInfo,
   isBranchEntryNode,
@@ -213,5 +215,27 @@ test('isBranchEntryNode matches the exact 1:1 set of 2D-tree Einstiegspunkte (ne
   const afterDel = deleteSubtree(conv, 'b1u1');
   assert.deepEqual(afterDel.nodes['mergeU']?.mergeParentIds, ['m2']);
   assert.deepEqual(afterDel.nodes['mergeU']?.mergeSourceNodeIds, ['m2']);
+});
+
+test('findBranchRootForNode and getLinearBranchLeaf keep continuations inside their parent branch even when branches fork off', () => {
+  let conv = createEmptyConversation('Continuation Root Test');
+  conv = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'Root prompt' }).conversation;
+  conv = addNode(conv, { id: 'm1', parentId: 'u1', role: 'model', content: 'Reply 1' }).conversation;
+  // Continuation turn directly in Hauptchat
+  conv = addNode(conv, { id: 'u2', parentId: 'm1', role: 'user', content: 'Follow-up in main', isBranchStart: false }).conversation;
+  conv = addNode(conv, { id: 'm2', parentId: 'u2', role: 'model', content: 'Reply 2' }).conversation;
+  // Separate branch forked from m1
+  conv = addNode(conv, { id: 'b1', parentId: 'm1', role: 'user', content: 'Side branch', isBranchStart: true, branchLabel: 'Side' }).conversation;
+  conv = addNode(conv, { id: 'b1m', parentId: 'b1', role: 'model', content: 'Side reply' }).conversation;
+
+  // u2 & m2 belong to Hauptchat ('u1'), NOT a fake separate branch!
+  assert.equal(findBranchRootForNode(conv, 'u2'), 'u1');
+  assert.equal(findBranchRootForNode(conv, 'm2'), 'u1');
+  assert.equal(findBranchRootForNode(conv, 'b1'), 'b1');
+  assert.equal(findBranchRootForNode(conv, 'b1m'), 'b1');
+
+  // getLinearBranchLeaf from m1 walks to m2 (not into b1m!)
+  assert.equal(getLinearBranchLeaf(conv, 'm1'), 'm2');
+  assert.equal(getLinearBranchLeaf(conv, 'b1'), 'b1m');
 });
 

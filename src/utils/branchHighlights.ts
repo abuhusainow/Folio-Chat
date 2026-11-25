@@ -1,8 +1,14 @@
-import type { ChatNode, Conversation, QueuedBranchItem } from '../types/chat';
+import type {
+  ChatNode,
+  ChatNoteHighlight,
+  Conversation,
+  HighlightAnchor,
+  QueuedBranchItem,
+} from '../types/chat';
 import { resolveNodeBranchColor } from './branchColors';
 import { deriveBranchLabel, getOutgoingBranchChildren } from './treeOps';
 
-export type TextBranchHighlightKind = 'branch' | 'queued' | 'draft';
+export type TextBranchHighlightKind = 'branch' | 'queued' | 'draft' | 'note';
 
 export interface BranchHighlightVisibility {
   /** Master toggle: show/hide all inline branch text highlights */
@@ -11,13 +17,33 @@ export interface BranchHighlightVisibility {
   showBranches: boolean;
   /** Show highlights for queued items ("Vormerken" / Branch-Merkliste) */
   showQueued: boolean;
+  /** Show highlights for Notes highlights & annotations */
+  showNotes: boolean;
 }
 
 export const DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY: BranchHighlightVisibility = {
   enabled: true,
   showBranches: true,
   showQueued: true,
+  showNotes: true,
 };
+
+export function isHighlightVisible(
+  kind: TextBranchHighlightKind,
+  visibility: Partial<BranchHighlightVisibility> = DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY
+): boolean {
+  const enabled = typeof visibility.enabled === 'boolean' ? visibility.enabled : true;
+  if (!enabled) return false;
+  switch (kind) {
+    case 'branch':
+    case 'draft':
+      return typeof visibility.showBranches === 'boolean' ? visibility.showBranches : true;
+    case 'queued':
+      return typeof visibility.showQueued === 'boolean' ? visibility.showQueued : true;
+    case 'note':
+      return typeof visibility.showNotes === 'boolean' ? visibility.showNotes : true;
+  }
+}
 
 const HIGHLIGHT_VISIBILITY_STORAGE_KEY = 'folio_branch_highlights_visibility_v1';
 
@@ -30,6 +56,7 @@ export function loadBranchHighlightVisibility(): BranchHighlightVisibility {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
       showBranches: typeof parsed.showBranches === 'boolean' ? parsed.showBranches : true,
       showQueued: typeof parsed.showQueued === 'boolean' ? parsed.showQueued : true,
+      showNotes: typeof parsed.showNotes === 'boolean' ? parsed.showNotes : true,
     };
   } catch {
     return DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY;
@@ -45,10 +72,10 @@ export function saveBranchHighlightVisibility(visibility: BranchHighlightVisibil
 }
 
 export interface TextBranchHighlight {
-  /** Unique identifier: branchNodeId for 'branch', queuedItemId for 'queued', 'draft' for 'draft' */
+  /** Unique identifier: branchNodeId for 'branch', queuedItemId for 'queued', 'draft' for 'draft', noteHighlightId for 'note' */
   id: string;
   kind: TextBranchHighlightKind;
-  /** Exact quoted text passage that was used for branching / queuing */
+  /** Exact quoted text passage that was used for branching / queuing / note highlighting */
   quote: string;
   /** Human-readable label shown in tooltips and multi-branch picker */
   label: string;
@@ -56,7 +83,15 @@ export interface TextBranchHighlight {
   branchNodeId?: string;
   /** Queued branch item ID (for kind === 'queued') */
   queuedItemId?: string;
-  /** Optional custom branch color hex */
+  /** Note highlight ID (for kind === 'note') */
+  noteHighlightId?: string;
+  /** Optional user comment attached to a note highlight (for kind === 'note') */
+  noteComment?: string;
+  /** Optional emoji tag attached to a note highlight (for kind === 'note') */
+  noteEmoji?: string;
+  /** Optional disambiguation anchor for locating repeated quotes accurately */
+  anchor?: HighlightAnchor;
+  /** Optional custom branch or note highlight color hex */
   color?: string | null;
   /** Whether this branch is currently open/active in the current view */
   isOpen?: boolean;
@@ -65,10 +100,11 @@ export interface TextBranchHighlight {
 }
 
 /**
- * Collects all text-passage branch highlights attached to a given message node:
+ * Collects all text-passage branch & note highlights attached to a given message node:
  * - Outgoing branches created via "Rechts verzweigen" or launched from "Vormerken" (nodes with `sourceQuote`)
  * - Pending items in the "Branch-Merkliste" ("Vormerken") targeting this message
  * - Active draft branch quote currently being composed from this message
+ * - Saved note highlights (`ChatNoteHighlight`) attached to this message
  */
 export function buildNodeTextBranchHighlights(
   conversation: Conversation,
@@ -78,6 +114,7 @@ export function buildNodeTextBranchHighlights(
     draftQuote?: string | null;
     openBranchIds?: ReadonlySet<string>;
     visibility?: BranchHighlightVisibility;
+    noteHighlights?: ChatNoteHighlight[];
   }
 ): TextBranchHighlight[] {
   const visibility = options?.visibility ?? DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY;
@@ -86,7 +123,7 @@ export function buildNodeTextBranchHighlights(
   }
 
   const highlights: TextBranchHighlight[] = [];
-  const outgoing = visibility.showBranches
+  const outgoing = isHighlightVisible('branch', visibility)
     ? getOutgoingBranchChildren(conversation, nodeId)
     : [];
 
@@ -117,10 +154,10 @@ export function buildNodeTextBranchHighlights(
     });
   }
 
-  if (visibility.showQueued && options?.queuedBranches && options.queuedBranches.length > 0) {
+  if (isHighlightVisible('queued', visibility) && options?.queuedBranches && options.queuedBranches.length > 0) {
     for (const item of options.queuedBranches) {
       if (item.parentNodeId !== nodeId) continue;
-      const quote = item.sourceQuote.trim();
+      const quote = item.sourceQuote?.trim();
       if (!quote) continue;
       highlights.push({
         id: item.id,
@@ -132,7 +169,7 @@ export function buildNodeTextBranchHighlights(
     }
   }
 
-  const trimmedDraft = visibility.showBranches ? options?.draftQuote?.trim() : undefined;
+  const trimmedDraft = isHighlightVisible('draft', visibility) ? options?.draftQuote?.trim() : undefined;
   if (trimmedDraft) {
     highlights.push({
       id: `draft_${nodeId}`,
@@ -142,12 +179,32 @@ export function buildNodeTextBranchHighlights(
     });
   }
 
+  const noteHighlights = options?.noteHighlights ?? conversation.notes?.highlights;
+  if (isHighlightVisible('note', visibility) && noteHighlights && noteHighlights.length > 0) {
+    for (const hl of noteHighlights) {
+      if (hl.nodeId !== nodeId) continue;
+      const quote = hl.quote?.trim();
+      if (!quote) continue;
+      highlights.push({
+        id: hl.id,
+        kind: 'note',
+        quote,
+        label: hl.note?.trim() || deriveBranchLabel(quote, 34),
+        noteHighlightId: hl.id,
+        noteComment: hl.note,
+        noteEmoji: hl.emoji,
+        color: hl.color,
+        anchor: hl.anchor,
+      });
+    }
+  }
+
   return highlights;
 }
 
 /**
  * Helper to determine the visual priority of overlapping highlights on the same text segment:
- * established branch > active draft > queued ("Vorgemerkt").
+ * established branch > active draft > queued ("Vorgemerkt") > note highlight.
  */
 export function getPrimaryHighlight(
   items: TextBranchHighlight[]
@@ -157,6 +214,8 @@ export function getPrimaryHighlight(
     items.find((h) => h.kind === 'branch' && h.isOpen) ??
     items.find((h) => h.kind === 'branch') ??
     items.find((h) => h.kind === 'draft') ??
+    items.find((h) => h.kind === 'queued') ??
+    items.find((h) => h.kind === 'note') ??
     items[0]
   );
 }
@@ -276,20 +335,106 @@ export function normalizeQuoteForMatch(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-function findQuoteRange(normalizedText: string, quote: string): { start: number; end: number } | null {
-  const normQuote = normalizeQuoteForMatch(quote);
+function findAllOccurrences(haystack: string, needle: string): number[] {
+  const positions: number[] = [];
+  let from = 0;
+  while (from <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx === -1) break;
+    positions.push(idx);
+    from = idx + 1;
+  }
+  return positions;
+}
+
+function pickAnchoredOccurrence(
+  normalizedText: string,
+  occurrences: number[],
+  matchLength: number,
+  anchor?: HighlightAnchor
+): number {
+  if (occurrences.length === 1 || !anchor) {
+    return occurrences[0];
+  }
+
+  const normPrefix = anchor.prefix ? normalizeQuoteForMatch(anchor.prefix) : '';
+  const normSuffix = anchor.suffix ? normalizeQuoteForMatch(anchor.suffix) : '';
+  const targetOccIdx =
+    typeof anchor.occurrenceIndex === 'number' &&
+    Number.isInteger(anchor.occurrenceIndex) &&
+    anchor.occurrenceIndex >= 0
+      ? anchor.occurrenceIndex
+      : undefined;
+
+  if (normPrefix || normSuffix) {
+    let bestPos = -1;
+    let bestScore = 0;
+    let bestOccDist = Number.POSITIVE_INFINITY;
+
+    for (let i = 0; i < occurrences.length; i += 1) {
+      const pos = occurrences[i];
+      const beforeSlice = normPrefix
+        ? normalizedText.slice(Math.max(0, pos - normPrefix.length - 4), pos).trimEnd()
+        : '';
+      const afterSlice = normSuffix
+        ? normalizedText
+            .slice(pos + matchLength, pos + matchLength + normSuffix.length + 4)
+            .trimStart()
+        : '';
+
+      const prefixMatches = normPrefix.length > 0 && beforeSlice.endsWith(normPrefix);
+      const suffixMatches = normSuffix.length > 0 && afterSlice.startsWith(normSuffix);
+
+      let score = 0;
+      if (normPrefix && normSuffix) {
+        if (prefixMatches && suffixMatches) score = 3;
+        else if (prefixMatches || suffixMatches) score = 1;
+      } else if (prefixMatches || suffixMatches) {
+        score = 2;
+      }
+
+      if (score > 0) {
+        const occDist = targetOccIdx !== undefined ? Math.abs(i - targetOccIdx) : i;
+        if (score > bestScore || (score === bestScore && occDist < bestOccDist)) {
+          bestScore = score;
+          bestPos = pos;
+          bestOccDist = occDist;
+        }
+      }
+    }
+
+    if (bestPos !== -1) {
+      return bestPos;
+    }
+  }
+
+  if (targetOccIdx !== undefined && targetOccIdx < occurrences.length) {
+    return occurrences[targetOccIdx];
+  }
+
+  return occurrences[0];
+}
+
+export function findQuoteRange(
+  normalizedText: string,
+  quote: string,
+  anchor?: HighlightAnchor
+): { start: number; end: number } | null {
+  const normQuote = normalizeQuoteForMatch(quote || anchor?.exact || '');
   if (normQuote.length < 2) return null;
 
-  const exactIdx = normalizedText.indexOf(normQuote);
-  if (exactIdx !== -1) {
-    return { start: exactIdx, end: exactIdx + normQuote.length };
+  const exactOccurrences = findAllOccurrences(normalizedText, normQuote);
+  if (exactOccurrences.length > 0) {
+    const idx = pickAnchoredOccurrence(normalizedText, exactOccurrences, normQuote.length, anchor);
+    return { start: idx, end: idx + normQuote.length };
   }
 
   // Fallback 1: strip outer quotes/punctuation that browsers sometimes include at selection edges
   const stripped = normQuote.replace(/^[„"“'‘(\[]+|[“"”'’)\]]+$/g, '').trim();
   if (stripped.length >= 4 && stripped !== normQuote) {
-    const idx = normalizedText.indexOf(stripped);
-    if (idx !== -1) {
+    const strippedOccurrences = findAllOccurrences(normalizedText, stripped);
+    if (strippedOccurrences.length > 0) {
+      const idx = pickAnchoredOccurrence(normalizedText, strippedOccurrences, stripped.length, anchor);
       return { start: idx, end: idx + stripped.length };
     }
   }
@@ -298,8 +443,9 @@ function findQuoteRange(normalizedText: string, quote: string): { start: number;
   // match the longest clean leading prefix (at least 24 chars)
   if (normQuote.length > 60) {
     const prefix = normQuote.slice(0, 60).trim();
-    const idx = normalizedText.indexOf(prefix);
-    if (idx !== -1) {
+    const prefixOccurrences = findAllOccurrences(normalizedText, prefix);
+    if (prefixOccurrences.length > 0) {
+      const idx = pickAnchoredOccurrence(normalizedText, prefixOccurrences, prefix.length, anchor);
       return { start: idx, end: idx + prefix.length };
     }
   }
@@ -388,7 +534,7 @@ export function applyBranchHighlightsToHast(
   // Find match ranges for every highlight
   const matches: Array<{ start: number; end: number; highlight: TextBranchHighlight }> = [];
   for (const h of highlights) {
-    const range = findQuoteRange(normalizedText, h.quote);
+    const range = findQuoteRange(normalizedText, h.quote, h.anchor);
     if (range) {
       matches.push({ start: range.start, end: range.end, highlight: h });
     }
@@ -485,16 +631,34 @@ export function applyBranchHighlightsToHast(
 
       const primary = getPrimaryHighlight(slice.highlights);
       const primaryKind: TextBranchHighlightKind = primary?.kind ?? 'branch';
+      const noteHighlights = slice.highlights.filter((h) => h.kind === 'note');
+      const primaryNote = noteHighlights[0];
+      const hasNoteComment = noteHighlights.some((h) => Boolean(h.noteComment?.trim()));
+
+      const classNames = ['folio-branch-mark', `folio-branch-mark--${primaryKind}`];
+      if (noteHighlights.length > 0 && primaryKind !== 'note') {
+        classNames.push('folio-branch-mark--note');
+      }
+
+      const markProperties: Record<string, unknown> = {
+        className: classNames,
+        'data-folio-branch-mark': 'true',
+        'data-branch-highlight-ids': slice.highlights.map((h) => h.id).join(','),
+        'data-branch-highlight-kind': primaryKind,
+        'data-branch-highlight-count': String(slice.highlights.length),
+      };
+
+      if (primaryNote) {
+        markProperties['data-note-highlight-id'] = primaryNote.noteHighlightId ?? primaryNote.id;
+        if (hasNoteComment) {
+          markProperties['data-has-note-comment'] = 'true';
+        }
+      }
 
       replacementNodes.push({
         type: 'element',
         tagName: 'mark',
-        properties: {
-          'data-folio-branch-mark': 'true',
-          'data-branch-highlight-ids': slice.highlights.map((h) => h.id).join(','),
-          'data-branch-highlight-kind': primaryKind,
-          'data-branch-highlight-count': String(slice.highlights.length),
-        },
+        properties: markProperties,
         children: [{ type: 'text', value: value.slice(start, end) }],
       });
 

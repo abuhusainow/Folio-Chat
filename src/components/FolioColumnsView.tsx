@@ -11,6 +11,7 @@ import {
   AlertCircle,
   ArrowDown,
   Ban,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -29,16 +30,19 @@ import {
   RotateCcw,
   Send,
   ShieldCheck,
+  Sparkles,
   Square,
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  User,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {
   getNodeModelBadgeLabel,
+  type ActiveViewportMarker,
   type ChatAttachment,
   type ChatNode,
   type ContextMode,
@@ -62,7 +66,12 @@ import {
   splitPathIntoBranchColumns,
 } from '../utils/treeOps';
 import { findBranchGeminiChatId } from '../utils/geminiSync';
-import { darkenHex, hexToRgba, resolveNodeBranchColor } from '../utils/branchColors';
+import {
+  darkenHex,
+  hexToRgba,
+  resolveNodeBranchColor,
+  type BranchColorPrefs,
+} from '../utils/branchColors';
 import { buildSmartBranchContext, estimateTokens } from '../utils/contextBuilder';
 import {
   consumeFreshJump,
@@ -87,9 +96,16 @@ interface FolioColumnsViewProps {
   conversation: Conversation;
   queuedBranches?: QueuedBranchItem[];
   highlightVisibility?: BranchHighlightVisibility;
+  colorPrefs?: BranchColorPrefs;
   draftBranch: DraftBranchState | null;
   inlineQuote?: { nodeId: string; text: string } | null;
-  jumpTarget?: { nodeId: string; triggeredAt: number } | null;
+  jumpTarget?: {
+    nodeId: string;
+    triggeredAt: number;
+    forceNewWindow?: boolean;
+    highlightId?: string;
+  } | null;
+  onViewportMarkersChange?: (markers: ActiveViewportMarker[]) => void;
   isStreaming: boolean;
   streamingNodeId: string | null;
   streamingText: string;
@@ -136,6 +152,10 @@ interface FolioColumnsViewProps {
     targetMode?: 'chat' | 'split' | 'columns'
   ) => void;
   onFocusQueuedBranch?: (queuedItemId: string) => void;
+  onUpdateNoteHighlight?: (highlightId: string, patch: { color?: string; note?: string }) => void;
+  onDeleteNoteHighlight?: (highlightId: string) => void;
+  onOpenNoteInNotes?: (highlightId: string) => void;
+  onQueueBranchNode?: (nodeId: string) => void;
   onOpenDraftBranch: (draft: DraftBranchState) => void;
   onCloseDraftBranch: () => void;
   onClearInlineQuote?: () => void;
@@ -162,9 +182,11 @@ export function FolioColumnsView({
   conversation,
   queuedBranches,
   highlightVisibility,
+  colorPrefs,
   draftBranch,
   inlineQuote,
   jumpTarget,
+  onViewportMarkersChange,
   isStreaming,
   streamingNodeId,
   streamingText,
@@ -196,6 +218,10 @@ export function FolioColumnsView({
   onSelectBranchNode,
   onOpenBranchFromHighlight,
   onFocusQueuedBranch,
+  onUpdateNoteHighlight,
+  onDeleteNoteHighlight,
+  onOpenNoteInNotes,
+  onQueueBranchNode,
   onOpenDraftBranch,
   onCloseDraftBranch,
   onClearInlineQuote,
@@ -356,29 +382,54 @@ export function FolioColumnsView({
   );
 
   // When user clicks a tile in the floating 2D-Fenster (FRESH event only — never replayed on remount!),
-  // focus that branch window and jump cleanly to that message without shaking other columns.
+  // scroll directly to that message inside its already-open column window (never opening a duplicate
+  // window for an in-branch continuation), unless `forceNewWindow` was explicitly chosen via double-click menu.
   useEffect(() => {
     if (!consumeFreshJump('spalten', jumpTarget?.triggeredAt) || !jumpTarget) return;
-    const targetBranchRoot = findBranchRootForNode(conversation, jumpTarget.nodeId);
+    const targetNode = conversation.nodes[jumpTarget.nodeId];
+    if (!targetNode) return;
+
+    let targetBranchRoot: string | null = null;
+
+    if (jumpTarget.forceNewWindow) {
+      // Explicitly open as its own column window (starting at the paired user prompt if a model tile was chosen)
+      targetBranchRoot =
+        targetNode.role === 'model' &&
+        targetNode.parentId &&
+        conversation.nodes[targetNode.parentId]?.role === 'user'
+          ? targetNode.parentId
+          : targetNode.id;
+    } else {
+      // Prefer any ALREADY-OPEN column window that contains this node!
+      const containingOpenRoot = openWindowRootIds.find((rootId) =>
+        getLinearBranchThread(conversation, rootId).some((n) => n.id === jumpTarget.nodeId)
+      );
+      targetBranchRoot =
+        containingOpenRoot ?? findBranchRootForNode(conversation, jumpTarget.nodeId);
+    }
+
     if (!targetBranchRoot || !conversation.nodes[targetBranchRoot]) return;
 
     setOpenWindowRootIds((prev) => {
-      if (prev.includes(targetBranchRoot)) return prev;
-      const rootNode = conversation.nodes[targetBranchRoot];
+      if (prev.includes(targetBranchRoot!)) return prev;
+      const rootNode = conversation.nodes[targetBranchRoot!];
       const parentRoot = rootNode?.parentId
         ? findBranchRootForNode(conversation, rootNode.parentId)
         : null;
       const pIdx = parentRoot ? prev.indexOf(parentRoot) : -1;
       if (pIdx !== -1) {
-        return [...prev.slice(0, pIdx + 1), targetBranchRoot, ...prev.slice(pIdx + 1)];
+        return [...prev.slice(0, pIdx + 1), targetBranchRoot!, ...prev.slice(pIdx + 1)];
       }
-      return [...prev, targetBranchRoot];
+      return [...prev, targetBranchRoot!];
     });
     setFocusedWindowRootId(targetBranchRoot);
 
+    let pulseTimeout: number | undefined;
+    let pulsedEls: HTMLElement[] = [];
+
     const frame = window.requestAnimationFrame(() => {
       const track = scrollContainerRef.current;
-      const winEl = windowRefs.current[targetBranchRoot];
+      const winEl = windowRefs.current[targetBranchRoot!];
       if (track && winEl) {
         const trackRect = track.getBoundingClientRect();
         const winRect = winEl.getBoundingClientRect();
@@ -390,21 +441,56 @@ export function FolioColumnsView({
         saveScrollPosition(`columns-x:${conversation.id}`, nextLeft);
       }
 
-      const colScroller = columnScrollRefs.current[targetBranchRoot];
-      const msgEl = colScroller?.querySelector<HTMLElement>(
-        `[data-column-node-id="${CSS.escape(jumpTarget.nodeId)}"]`
-      );
-      if (colScroller && msgEl) {
-        const colRect = colScroller.getBoundingClientRect();
-        const msgRect = msgEl.getBoundingClientRect();
-        const nextTop = Math.max(0, colScroller.scrollTop + (msgRect.top - colRect.top) - 16);
-        colScroller.scrollTop = nextTop;
-        saveScrollPosition(`column-y:${conversation.id}:${targetBranchRoot}`, nextTop);
+      const colScroller = columnScrollRefs.current[targetBranchRoot!];
+      if (jumpTarget.highlightId && colScroller) {
+        const markEls = Array.from(
+          colScroller.querySelectorAll<HTMLElement>(
+            `[data-note-highlight-id="${CSS.escape(jumpTarget.highlightId)}"]`
+          )
+        );
+        const fallbackEl = colScroller.querySelector<HTMLElement>(
+          `[data-column-node-id="${CSS.escape(jumpTarget.nodeId)}"]`
+        );
+        const scrollTarget = markEls[0] ?? fallbackEl;
+        const pulseTargets = markEls.length > 0 ? markEls : fallbackEl ? [fallbackEl] : [];
+
+        if (scrollTarget) {
+          scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          for (const el of pulseTargets) {
+            el.classList.remove('folio-highlight-pulse');
+            void el.offsetWidth;
+            el.classList.add('folio-highlight-pulse');
+          }
+          pulsedEls = pulseTargets;
+          pulseTimeout = window.setTimeout(() => {
+            for (const el of pulseTargets) {
+              el.classList.remove('folio-highlight-pulse');
+            }
+            pulsedEls = [];
+          }, 1600);
+        }
+      } else {
+        const msgEl = colScroller?.querySelector<HTMLElement>(
+          `[data-column-node-id="${CSS.escape(jumpTarget.nodeId)}"]`
+        );
+        if (colScroller && msgEl) {
+          const colRect = colScroller.getBoundingClientRect();
+          const msgRect = msgEl.getBoundingClientRect();
+          const nextTop = Math.max(0, colScroller.scrollTop + (msgRect.top - colRect.top) - 16);
+          colScroller.scrollTop = nextTop;
+          saveScrollPosition(`column-y:${conversation.id}:${targetBranchRoot!}`, nextTop);
+        }
       }
     });
 
-    return () => window.cancelAnimationFrame(frame);
-  }, [jumpTarget, conversation]);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (pulseTimeout !== undefined) window.clearTimeout(pulseTimeout);
+      for (const el of pulsedEls) {
+        el.classList.remove('folio-highlight-pulse');
+      }
+    };
+  }, [jumpTarget, conversation, openWindowRootIds]);
 
   // When user clicks "Zitieren" in Spalten, focus that exact window and its composer
   useEffect(() => {
@@ -555,6 +641,88 @@ export function FolioColumnsView({
     return idx >= 0 ? idx : Math.max(0, openWindows.length - 1);
   }, [openWindows, focusedWindowRootId]);
 
+  // Live multi-window position tracker: reports the currently visible message in EVERY open column
+  // so the floating 2D-Baum can display simultaneous markers (01, 02, 03…) for all open branches.
+  const markersRafRef = useRef<number>(0);
+  const lastMarkersSigRef = useRef<string>('');
+  const emitViewportMarkers = useCallback(() => {
+    markersRafRef.current = 0;
+    if (!onViewportMarkersChange) return;
+
+    const SECONDARY_COLORS = ['#10B981', '#8B5CF6', '#F59E0B', '#EC4899', '#06B6D4'];
+    let secondaryIdx = 0;
+    const markers: ActiveViewportMarker[] = [];
+
+    openWindows.forEach((win, idx) => {
+      const isFocused = idx === focusedIdx;
+      const scroller = columnScrollRefs.current[win.rootId];
+      let visibleNodeId: string | null = null;
+
+      if (scroller) {
+        const els = scroller.querySelectorAll<HTMLElement>('[data-column-node-id]');
+        const cRect = scroller.getBoundingClientRect();
+        const anchorY = cRect.top + cRect.height * 0.35;
+        let bestDist = Infinity;
+        for (const el of els) {
+          const id = el.dataset.columnNodeId;
+          if (!id) continue;
+          const r = el.getBoundingClientRect();
+          if (r.height === 0) continue;
+          if (r.top <= anchorY && r.bottom >= anchorY) {
+            visibleNodeId = id;
+            break;
+          }
+          const dist = Math.min(Math.abs(r.top - anchorY), Math.abs(r.bottom - anchorY));
+          if (dist < bestDist) {
+            bestDist = dist;
+            visibleNodeId = id;
+          }
+        }
+      }
+
+      if (!visibleNodeId && win.nodes.length > 0) {
+        visibleNodeId = win.nodes[win.nodes.length - 1].id;
+      }
+      if (!visibleNodeId) return;
+
+      const color = isFocused
+        ? '#2563EB'
+        : SECONDARY_COLORS[secondaryIdx++ % SECONDARY_COLORS.length];
+
+      markers.push({
+        nodeId: visibleNodeId,
+        windowId: win.rootId,
+        windowNumber: String(idx + 1).padStart(2, '0'),
+        windowLabel: win.title,
+        isFocused,
+        color,
+      });
+    });
+
+    const sig = markers
+      .map((m) => `${m.windowId}:${m.nodeId}:${m.windowNumber}:${m.isFocused ? 1 : 0}:${m.color}`)
+      .join('|');
+    if (sig !== lastMarkersSigRef.current) {
+      lastMarkersSigRef.current = sig;
+      onViewportMarkersChange(markers);
+    }
+  }, [focusedIdx, onViewportMarkersChange, openWindows]);
+
+  const scheduleEmitViewportMarkers = useCallback(() => {
+    if (!onViewportMarkersChange || markersRafRef.current) return;
+    markersRafRef.current = window.requestAnimationFrame(emitViewportMarkers);
+  }, [emitViewportMarkers, onViewportMarkersChange]);
+
+  useEffect(() => {
+    scheduleEmitViewportMarkers();
+    return () => {
+      if (markersRafRef.current) {
+        window.cancelAnimationFrame(markersRafRef.current);
+        markersRafRef.current = 0;
+      }
+    };
+  }, [scheduleEmitViewportMarkers, jumpTarget]);
+
   const handleFocusWindow = useCallback(
     (rootId: string) => {
       setFocusedWindowRootId(rootId);
@@ -618,6 +786,15 @@ export function FolioColumnsView({
             block: 'nearest',
           });
           draftTextareaRef.current?.focus();
+          return;
+        }
+        if (single.kind === 'note') {
+          setHighlightPopover({
+            highlights,
+            top: anchorRect.top,
+            left: anchorRect.left + anchorRect.width / 2,
+            parentWindowRootId,
+          });
           return;
         }
       }
@@ -1359,6 +1536,7 @@ export function FolioColumnsView({
                         prev[win.rootId] ? prev : { ...prev, [win.rootId]: true }
                       );
                     }
+                    scheduleEmitViewportMarkers();
                   }}
                   onWheel={(e) => {
                     if (e.deltaY < 0 && pinnedColumnsRef.current[win.rootId] !== false) {
@@ -1382,115 +1560,139 @@ export function FolioColumnsView({
                         <div
                           key={node.id}
                           data-column-node-id={node.id}
-                          className={`rounded-xl border px-3.5 py-3 ${
-                            isEditingThis
-                              ? 'border-blue-500 bg-white dark:bg-[#141821]'
-                              : 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#161C29]'
-                          }`}
+                          className="flex justify-end"
                         >
-                          <div className="flex items-center justify-between gap-2 mb-1 text-[11px] text-slate-500 dark:text-slate-400">
-                            <span className="font-medium text-slate-700 dark:text-slate-300">
-                              Du
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              {onEditAndResendNode && !isEditingThis && (
-                                <button
-                                  type="button"
-                                  disabled={isStreaming}
-                                  onClick={() => {
-                                    setEditingUserNodeId(node.id);
-                                    setEditDraft(node.content);
-                                  }}
-                                  aria-label="Prompt bearbeiten"
-                                  title="Prompt in Gemini bearbeiten"
-                                  className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-40 cursor-pointer"
-                                >
-                                  <Pencil className="h-3 w-3" aria-hidden="true" />
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleCopy(node)}
-                                aria-label="Nachricht kopieren"
-                                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                              >
-                                {copiedId === node.id ? (
-                                  <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" />
-                                ) : (
-                                  <Copy className="h-3 w-3" aria-hidden="true" />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                          {isEditingThis ? (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                const trimmed = editDraft.trim();
-                                if (!trimmed || isStreaming || !onEditAndResendNode) return;
-                                onEditAndResendNode(node.id, trimmed);
-                                setEditingUserNodeId(null);
-                                setEditDraft('');
-                              }}
-                              className="space-y-2 mt-1.5"
+                          <div
+                            className={`rounded-xl border transition-all ${
+                              isEditingThis
+                                ? 'w-full border-blue-500 bg-white dark:bg-[#141821] px-3.5 py-3'
+                                : 'user-prompt-bubble w-[92%] rounded-tr-sm border-blue-600 dark:border-blue-500 bg-blue-600 dark:bg-blue-600/95 text-white px-3.5 py-2.5 shadow-sm'
+                            }`}
+                          >
+                            <div
+                              className={`flex items-center justify-between gap-2 mb-1 text-[11px] ${
+                                isEditingThis
+                                  ? 'text-slate-500 dark:text-slate-400'
+                                  : 'text-blue-100/90'
+                              }`}
                             >
-                              <textarea
-                                rows={3}
-                                value={editDraft}
-                                onChange={(e) => setEditDraft(e.target.value)}
-                                aria-label="Prompt bearbeiten"
-                                className="w-full resize-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
-                              />
-                              <div className="flex items-center justify-end gap-1.5">
+                              <span
+                                className={`inline-flex items-center gap-1 font-semibold ${
+                                  isEditingThis
+                                    ? 'text-slate-700 dark:text-slate-300'
+                                    : 'text-white'
+                                }`}
+                              >
+                                <User className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>Du</span>
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {onEditAndResendNode && !isEditingThis && (
+                                  <button
+                                    type="button"
+                                    disabled={isStreaming}
+                                    onClick={() => {
+                                      setEditingUserNodeId(node.id);
+                                      setEditDraft(node.content);
+                                    }}
+                                    aria-label="Prompt bearbeiten"
+                                    title="Prompt in Gemini bearbeiten"
+                                    className="inline-flex items-center gap-1 text-[11px] text-blue-100/85 hover:text-white disabled:opacity-40 cursor-pointer"
+                                  >
+                                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  onClick={() => setEditingUserNodeId(null)}
-                                  className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                  onClick={() => handleCopy(node)}
+                                  aria-label="Nachricht kopieren"
+                                  className={`inline-flex items-center gap-1 text-[11px] cursor-pointer ${
+                                    isEditingThis
+                                      ? 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                                      : 'text-blue-100/85 hover:text-white'
+                                  }`}
                                 >
-                                  Abbrechen
-                                </button>
-                                <button
-                                  type="submit"
-                                  disabled={!editDraft.trim() || isStreaming}
-                                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
-                                >
-                                  <Send className="h-3 w-3" aria-hidden="true" />
-                                  <span>Speichern</span>
+                                  {copiedId === node.id ? (
+                                    <Check
+                                      className={`h-3 w-3 ${isEditingThis ? 'text-emerald-600' : 'text-emerald-200'}`}
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Copy className="h-3 w-3" aria-hidden="true" />
+                                  )}
                                 </button>
                               </div>
-                            </form>
-                          ) : (
-                            <>
-                              {node.attachments && node.attachments.length > 0 && (
-                                <div className="mb-2 flex flex-wrap gap-1.5">
-                                  {node.attachments.map((att) =>
-                                    att.mimeType.startsWith('image/') && att.dataUrl ? (
-                                      <img
-                                        key={att.id}
-                                        src={att.dataUrl}
-                                        alt={att.name}
-                                        className="h-18 w-18 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
-                                      />
-                                    ) : (
-                                      <span
-                                        key={att.id}
-                                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-2 py-0.5 text-[11px] text-slate-700 dark:text-slate-300"
-                                      >
-                                        <FileText className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
-                                        <span className="truncate max-w-[140px]">{att.name}</span>
-                                      </span>
-                                    )
-                                  )}
+                            </div>
+                            {isEditingThis ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const trimmed = editDraft.trim();
+                                  if (!trimmed || isStreaming || !onEditAndResendNode) return;
+                                  onEditAndResendNode(node.id, trimmed);
+                                  setEditingUserNodeId(null);
+                                  setEditDraft('');
+                                }}
+                                className="space-y-2 mt-1.5"
+                              >
+                                <textarea
+                                  rows={3}
+                                  value={editDraft}
+                                  onChange={(e) => setEditDraft(e.target.value)}
+                                  aria-label="Prompt bearbeiten"
+                                  className="w-full resize-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingUserNodeId(null)}
+                                    className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                  >
+                                    Abbrechen
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={!editDraft.trim() || isStreaming}
+                                    className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-40 cursor-pointer"
+                                  >
+                                    <Send className="h-3 w-3" aria-hidden="true" />
+                                    <span>Speichern</span>
+                                  </button>
                                 </div>
-                              )}
-                              <StreamingText
-                                text={node.content}
-                                isStreaming={false}
-                                geminiChatId={node.geminiChatId ?? win.geminiChatId}
-                                className="text-sm leading-relaxed text-slate-900 dark:text-slate-100 break-words"
-                              />
-                            </>
-                          )}
+                              </form>
+                            ) : (
+                              <>
+                                {node.attachments && node.attachments.length > 0 && (
+                                  <div className="mb-2 flex flex-wrap gap-1.5">
+                                    {node.attachments.map((att) =>
+                                      att.mimeType.startsWith('image/') && att.dataUrl ? (
+                                        <img
+                                          key={att.id}
+                                          src={att.dataUrl}
+                                          alt={att.name}
+                                          className="h-18 w-18 rounded-lg object-cover border border-white/25"
+                                        />
+                                      ) : (
+                                        <span
+                                          key={att.id}
+                                          className="inline-flex items-center gap-1 rounded-md border border-white/20 bg-white/15 px-2 py-0.5 text-[11px] text-white"
+                                        >
+                                          <FileText className="h-3 w-3 text-blue-100 shrink-0" aria-hidden="true" />
+                                          <span className="truncate max-w-[140px]">{att.name}</span>
+                                        </span>
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                                <StreamingText
+                                  text={node.content}
+                                  isStreaming={false}
+                                  geminiChatId={node.geminiChatId ?? win.geminiChatId}
+                                  className="text-sm leading-relaxed text-white break-words"
+                                />
+                              </>
+                            )}
+                          </div>
                         </div>
                       );
                     }
@@ -1512,6 +1714,10 @@ export function FolioColumnsView({
                       >
                         <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                           <div className="flex items-center gap-1.5 min-w-0">
+                            <Sparkles
+                              className="h-3 w-3 text-blue-600 dark:text-blue-400 shrink-0"
+                              aria-hidden="true"
+                            />
                             <span className="font-medium text-slate-800 dark:text-slate-200 shrink-0">
                               Gemini
                             </span>
@@ -1588,6 +1794,7 @@ export function FolioColumnsView({
                                         : null,
                                     openBranchIds: openWindowIdsSet,
                                     visibility: highlightVisibility,
+                                    noteHighlights: conversation.notes?.highlights,
                                   })
                             }
                             viewMode="columns"
@@ -1668,6 +1875,18 @@ export function FolioColumnsView({
                               <GitBranchPlus className="h-3 w-3" aria-hidden="true" />
                               <span>Abzweigen</span>
                             </button>
+
+                            {onQueueBranchNode && (
+                              <button
+                                type="button"
+                                onClick={() => onQueueBranchNode(node.id)}
+                                title="Ohne Markierung in der Branch-Merkliste vormerken"
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-violet-700 dark:text-violet-400 hover:bg-violet-50 dark:hover:bg-violet-950/40 transition-colors whitespace-nowrap cursor-pointer"
+                              >
+                                <BookmarkPlus className="h-3 w-3" aria-hidden="true" />
+                                <span>Vormerken</span>
+                              </button>
+                            )}
 
                             <div className="relative inline-flex items-center">
                               <button
@@ -2019,6 +2238,10 @@ export function FolioColumnsView({
           );
         }}
         onFocusQueuedItem={(queuedItemId) => onFocusQueuedBranch?.(queuedItemId)}
+        colorPrefs={colorPrefs}
+        onUpdateNoteHighlight={onUpdateNoteHighlight}
+        onDeleteNoteHighlight={onDeleteNoteHighlight}
+        onOpenNoteInNotes={onOpenNoteInNotes}
       />
     </div>
   );

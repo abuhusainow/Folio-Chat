@@ -1,5 +1,5 @@
-import type { ChatNode, Conversation, TreeOrientation } from '../types/chat';
-import { getChildren, getPathToNode } from './treeOps';
+import type { ChatNode, Conversation, TreeLayoutStyle, TreeOrientation } from '../types/chat';
+import { deriveBranchLabel, getChildren, getPathToNode, isBranchEntryNode } from './treeOps';
 
 export interface PositionedNode {
   node: ChatNode;
@@ -25,14 +25,28 @@ export interface LayoutEdge {
   isOnActivePath: boolean;
   isAbandoned: boolean;
   isMergeEdge?: boolean;
+  isBranchEdge?: boolean;
   label?: string;
   labelX: number;
   labelY: number;
 }
 
+export interface LayoutThreadGroup {
+  id: string;
+  rootNodeId: string;
+  label: string;
+  isRoot: boolean;
+  isOnActivePath: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface TreeLayoutResult {
   nodes: PositionedNode[];
   edges: LayoutEdge[];
+  threadGroups: LayoutThreadGroup[];
   bounds: {
     minX: number;
     minY: number;
@@ -49,18 +63,31 @@ const SIBLING_GAP_VERTICAL = 26;
 const LEVEL_GAP_VERTICAL = 48;
 const SIBLING_GAP_HORIZONTAL = 22;
 const LEVEL_GAP_HORIZONTAL = 64;
+const SIBLING_GAP_VERTICAL_COLUMN = 46;
+const LEVEL_GAP_VERTICAL_COMPACT = 20;
+const SIBLING_GAP_HORIZONTAL_COLUMN = 38;
+const LEVEL_GAP_HORIZONTAL_COMPACT = 28;
+const THREAD_GROUP_PAD_X = 12;
+const THREAD_GROUP_PAD_TOP = 26;
+const THREAD_GROUP_PAD_BOTTOM = 12;
 const CANVAS_PADDING = 32;
 
 /**
  * Computes a collision-free tidy 2D hierarchical tree layout in either
- * vertical (top-to-bottom) or horizontal (left-to-right) orientation.
+ * vertical (top-to-bottom) or horizontal (left-to-right) orientation,
+ * supporting 3 layout styles for direct in-branch continuations:
+ * - `'spine'` (Stamm-Achse): continuations centered straight below; new branches fan right
+ * - `'symmetric'` (Symmetrisch): continuations centered straight below; new branches fan left & right
+ * - `'column'` (Zweig-Säule): continuations tightly stacked inside grouped thread columns; new branches start separate columns
  */
 export function computeTreeLayout(
   conv: Conversation,
   orientation: TreeOrientation = 'vertical',
-  options?: { hideUserNodes?: boolean }
+  options?: { hideUserNodes?: boolean; layoutStyle?: TreeLayoutStyle }
 ): TreeLayoutResult {
   const hideUserNodes = Boolean(options?.hideUserNodes);
+  const layoutStyle: TreeLayoutStyle = options?.layoutStyle ?? 'spine';
+  const isColumnStyle = layoutStyle === 'column';
 
   // When hideUserNodes is true, skip 'user' tiles that have children and connect
   // their 'model' replies directly to the nearest visible ancestor tile.
@@ -89,6 +116,7 @@ export function computeTreeLayout(
     return {
       nodes: [],
       edges: [],
+      threadGroups: [],
       bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 },
     };
   }
@@ -121,41 +149,132 @@ export function computeTreeLayout(
     traverseMeta(root, 0, false, new Set());
   }
 
-  // Step 1: Post-order subtree span calculation (breadth axis = X for vertical, Y for horizontal)
-  const unitBreadth =
+  // Helper: determine whether a visible child starts a NEW branch vs. continues the parent's branch
+  const isVisibleChildBranchStart = (parentId: string, child: ChatNode): boolean => {
+    // When hideUserNodes skips a user prompt between parent and model reply, inspect that skipped user node
+    if (hideUserNodes && child.role === 'model' && child.parentId && child.parentId !== parentId) {
+      const skippedUser = conv.nodes[child.parentId];
+      if (skippedUser) {
+        return isBranchEntryNode(conv, skippedUser.id);
+      }
+    }
+    if (child.role === 'model') return false;
+    return isBranchEntryNode(conv, child.id);
+  };
+
+  // Partition each node's visible children into at most one direct continuation + outgoing branches
+  const continuationChildMap = new Map<string, ChatNode | null>();
+  const branchChildrenMap = new Map<string, ChatNode[]>();
+
+  for (const [nodeId, kids] of childrenMap.entries()) {
+    let continuation: ChatNode | null = null;
+    const branches: ChatNode[] = [];
+    for (const child of kids) {
+      if (!continuation && !isVisibleChildBranchStart(nodeId, child)) {
+        continuation = child;
+      } else {
+        branches.push(child);
+      }
+    }
+    continuationChildMap.set(nodeId, continuation);
+    branchChildrenMap.set(nodeId, branches);
+  }
+
+  // Step 1: Post-order anchor-relative extent calculation
+  // Guarantees every direct continuation sits EXACTLY centered under its parent (offset = 0)
+  // while branch subtrees never overlap the continuation spine or each other.
+  const breadthSize = orientation === 'vertical' ? NODE_WIDTH : NODE_HEIGHT;
+  const halfBreadth = breadthSize / 2;
+  const siblingGap =
     orientation === 'vertical'
-      ? NODE_WIDTH + SIBLING_GAP_VERTICAL
-      : NODE_HEIGHT + SIBLING_GAP_HORIZONTAL;
+      ? isColumnStyle
+        ? SIBLING_GAP_VERTICAL_COLUMN
+        : SIBLING_GAP_VERTICAL
+      : isColumnStyle
+        ? SIBLING_GAP_HORIZONTAL_COLUMN
+        : SIBLING_GAP_HORIZONTAL;
+  const normalLevelGap =
+    orientation === 'vertical' ? LEVEL_GAP_VERTICAL : LEVEL_GAP_HORIZONTAL;
+  const continuationLevelGap =
+    orientation === 'vertical'
+      ? isColumnStyle
+        ? LEVEL_GAP_VERTICAL_COMPACT
+        : LEVEL_GAP_VERTICAL
+      : isColumnStyle
+        ? LEVEL_GAP_HORIZONTAL_COMPACT
+        : LEVEL_GAP_HORIZONTAL;
 
-  const subtreeSpan = new Map<string, number>();
+  const leftExtent = new Map<string, number>();
+  const rightExtent = new Map<string, number>();
+  const childBreadthOffset = new Map<string, number>();
 
-  const measureSpan = (nodeId: string, visited: Set<string>): number => {
-    if (visited.has(nodeId)) return unitBreadth;
+  const measureExtents = (nodeId: string, visited: Set<string>): { left: number; right: number } => {
+    if (visited.has(nodeId)) return { left: halfBreadth, right: halfBreadth };
     visited.add(nodeId);
-    const children = childrenMap.get(nodeId) ?? [];
-    if (children.length === 0) {
-      subtreeSpan.set(nodeId, unitBreadth);
-      return unitBreadth;
+
+    let L = halfBreadth;
+    let R = halfBreadth;
+
+    const continuation = continuationChildMap.get(nodeId) ?? null;
+    if (continuation) {
+      const cExt = measureExtents(continuation.id, visited);
+      childBreadthOffset.set(continuation.id, 0);
+      L = Math.max(L, cExt.left);
+      R = Math.max(R, cExt.right);
     }
-    let total = 0;
-    for (const child of children) {
-      total += measureSpan(child.id, visited);
+
+    const branches = branchChildrenMap.get(nodeId) ?? [];
+    if (layoutStyle === 'symmetric') {
+      let leftCursor = L;
+      let rightCursor = R;
+      branches.forEach((branch, idx) => {
+        const bExt = measureExtents(branch.id, visited);
+        if (idx % 2 === 0) {
+          // 1st, 3rd, ... branch goes right (or below in horizontal)
+          const offset = rightCursor + siblingGap + bExt.left;
+          childBreadthOffset.set(branch.id, offset);
+          rightCursor = offset + bExt.right;
+        } else {
+          // 2nd, 4th, ... branch goes left (or above in horizontal)
+          const offset = -(leftCursor + siblingGap + bExt.right);
+          childBreadthOffset.set(branch.id, offset);
+          leftCursor = -offset + bExt.left;
+        }
+      });
+      L = leftCursor;
+      R = rightCursor;
+    } else {
+      // 'spine' & 'column': all outgoing branches fan cleanly to the right (or below in horizontal)
+      let rightCursor = R;
+      for (const branch of branches) {
+        const bExt = measureExtents(branch.id, visited);
+        const offset = rightCursor + siblingGap + bExt.left;
+        childBreadthOffset.set(branch.id, offset);
+        rightCursor = offset + bExt.right;
+      }
+      R = rightCursor;
     }
-    const span = Math.max(unitBreadth, total);
-    subtreeSpan.set(nodeId, span);
-    return span;
+
+    leftExtent.set(nodeId, L);
+    rightExtent.set(nodeId, R);
+    return { left: L, right: R };
   };
 
   for (const root of roots) {
-    measureSpan(root.id, new Set());
+    measureExtents(root.id, new Set());
   }
 
-  // Step 2: Pre-order coordinate placement centered over children
+  // Step 2: Pre-order coordinate placement with continuation locked to parent's center axis
   const positionedMap = new Map<string, PositionedNode>();
+  const depthStepNormal =
+    (orientation === 'vertical' ? NODE_HEIGHT : NODE_WIDTH) + normalLevelGap;
+  const depthStepContinuation =
+    (orientation === 'vertical' ? NODE_HEIGHT : NODE_WIDTH) + continuationLevelGap;
 
   const placeSubtree = (
     node: ChatNode,
-    breadthStart: number,
+    centerCoord: number,
+    depthCoord: number,
     branchIndex: number,
     siblingCount: number,
     visited: Set<string>
@@ -163,20 +282,11 @@ export function computeTreeLayout(
     if (visited.has(node.id)) return;
     visited.add(node.id);
 
-    const span = subtreeSpan.get(node.id) ?? unitBreadth;
     const depth = depthMap.get(node.id) ?? 0;
     const children = childrenMap.get(node.id) ?? [];
 
-    let x: number;
-    let y: number;
-
-    if (orientation === 'vertical') {
-      x = breadthStart + (span - NODE_WIDTH) / 2;
-      y = CANVAS_PADDING + depth * (NODE_HEIGHT + LEVEL_GAP_VERTICAL);
-    } else {
-      x = CANVAS_PADDING + depth * (NODE_WIDTH + LEVEL_GAP_HORIZONTAL);
-      y = breadthStart + (span - NODE_HEIGHT) / 2;
-    }
+    const x = orientation === 'vertical' ? centerCoord - NODE_WIDTH / 2 : depthCoord;
+    const y = orientation === 'vertical' ? depthCoord : centerCoord - NODE_HEIGHT / 2;
 
     positionedMap.set(node.id, {
       node,
@@ -194,25 +304,42 @@ export function computeTreeLayout(
       siblingCount,
     });
 
-    if (children.length > 0) {
-      const childrenTotalSpan = children.reduce(
-        (sum, c) => sum + (subtreeSpan.get(c.id) ?? unitBreadth),
-        0
+    const continuation = continuationChildMap.get(node.id) ?? null;
+    const branches = branchChildrenMap.get(node.id) ?? [];
+
+    if (continuation) {
+      placeSubtree(
+        continuation,
+        centerCoord,
+        depthCoord + depthStepContinuation,
+        0,
+        children.length,
+        visited
       );
-      let cursor = breadthStart + (span - childrenTotalSpan) / 2;
-      children.forEach((child, idx) => {
-        const childSpan = subtreeSpan.get(child.id) ?? unitBreadth;
-        placeSubtree(child, cursor, idx, children.length, visited);
-        cursor += childSpan;
-      });
     }
+
+    branches.forEach((branch, idx) => {
+      const offset = childBreadthOffset.get(branch.id) ?? 0;
+      placeSubtree(
+        branch,
+        centerCoord + offset,
+        depthCoord + depthStepNormal,
+        continuation ? idx + 1 : idx,
+        children.length,
+        visited
+      );
+    });
   };
 
-  let rootCursor = CANVAS_PADDING;
+  const startDepthCoord =
+    CANVAS_PADDING + (isColumnStyle && orientation === 'vertical' ? THREAD_GROUP_PAD_TOP : 0);
+  let rootCursor = CANVAS_PADDING + (isColumnStyle ? THREAD_GROUP_PAD_X : 0);
   roots.forEach((root, idx) => {
-    const span = subtreeSpan.get(root.id) ?? unitBreadth;
-    placeSubtree(root, rootCursor, idx, roots.length, new Set());
-    rootCursor += span;
+    const lExt = leftExtent.get(root.id) ?? halfBreadth;
+    const rExt = rightExtent.get(root.id) ?? halfBreadth;
+    const rootCenter = rootCursor + lExt;
+    placeSubtree(root, rootCenter, startDepthCoord, idx, roots.length, new Set());
+    rootCursor = rootCenter + rExt + siblingGap;
   });
 
   const nodes = Array.from(positionedMap.values());
@@ -298,8 +425,8 @@ export function computeTreeLayout(
   }
 
   // Collision-free guarantee pass: ensure no two tiles overlap anywhere on the 2D canvas
-  const minGapX = orientation === 'vertical' ? SIBLING_GAP_VERTICAL : LEVEL_GAP_HORIZONTAL;
-  const minGapY = orientation === 'vertical' ? LEVEL_GAP_VERTICAL : SIBLING_GAP_HORIZONTAL;
+  const minGapX = orientation === 'vertical' ? siblingGap : continuationLevelGap;
+  const minGapY = orientation === 'vertical' ? continuationLevelGap : siblingGap;
   for (let pass = 0; pass < 6; pass++) {
     let movedAny = false;
     const sorted = [...nodes].sort((a, b) =>
@@ -317,13 +444,13 @@ export function computeTreeLayout(
 
         if (overlapX > 0 && overlapY > 0) {
           if (orientation === 'vertical') {
-            const pushX = a.x + a.width + SIBLING_GAP_VERTICAL - b.x;
+            const pushX = a.x + a.width + siblingGap - b.x;
             if (pushX > 0) {
               shiftSubtree(b.node.id, pushX, 0);
               movedAny = true;
             }
           } else {
-            const pushY = a.y + a.height + SIBLING_GAP_HORIZONTAL - b.y;
+            const pushY = a.y + a.height + siblingGap - b.y;
             if (pushY > 0) {
               shiftSubtree(b.node.id, 0, pushY);
               movedAny = true;
@@ -356,6 +483,10 @@ export function computeTreeLayout(
       if (emittedEdgeKeys.has(edgeKey)) continue;
       emittedEdgeKeys.add(edgeKey);
 
+      const isBranchEdge =
+        !isConvergence &&
+        continuationChildMap.get(parent.node.id)?.id !== pNode.node.id;
+
       let sx: number;
       let sy: number;
       let tx: number;
@@ -363,19 +494,38 @@ export function computeTreeLayout(
       let path: string;
 
       if (orientation === 'vertical') {
-        sx = parent.x + parent.width / 2;
-        sy = parent.y + parent.height;
-        tx = pNode.x + pNode.width / 2;
-        ty = pNode.y;
-        const midY = sy + (ty - sy) * 0.52;
-        path = `M ${sx} ${sy} C ${sx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`;
+        if (isColumnStyle && isBranchEdge && pNode.x > parent.x + parent.width * 0.5) {
+          // In 'column' style, exit cleanly from the right side of the parent tile into the new branch column
+          sx = parent.x + parent.width;
+          sy = parent.y + parent.height / 2;
+          tx = pNode.x + pNode.width / 2;
+          ty = pNode.y;
+          const ctrlX = Math.max(sx + 24, tx);
+          path = `M ${sx} ${sy} C ${ctrlX} ${sy}, ${tx} ${sy}, ${tx} ${ty}`;
+        } else {
+          sx = parent.x + parent.width / 2;
+          sy = parent.y + parent.height;
+          tx = pNode.x + pNode.width / 2;
+          ty = pNode.y;
+          const midY = sy + (ty - sy) * 0.52;
+          path = `M ${sx} ${sy} C ${sx} ${midY}, ${tx} ${midY}, ${tx} ${ty}`;
+        }
       } else {
-        sx = parent.x + parent.width;
-        sy = parent.y + parent.height / 2;
-        tx = pNode.x;
-        ty = pNode.y + pNode.height / 2;
-        const midX = sx + (tx - sx) * 0.52;
-        path = `M ${sx} ${sy} C ${midX} ${sy}, ${midX} ${ty}, ${tx} ${ty}`;
+        if (isColumnStyle && isBranchEdge && pNode.y > parent.y + parent.height * 0.5) {
+          sx = parent.x + parent.width / 2;
+          sy = parent.y + parent.height;
+          tx = pNode.x;
+          ty = pNode.y + pNode.height / 2;
+          const ctrlY = Math.max(sy + 20, ty);
+          path = `M ${sx} ${sy} C ${sx} ${ctrlY}, ${sx} ${ty}, ${tx} ${ty}`;
+        } else {
+          sx = parent.x + parent.width;
+          sy = parent.y + parent.height / 2;
+          tx = pNode.x;
+          ty = pNode.y + pNode.height / 2;
+          const midX = sx + (tx - sx) * 0.52;
+          path = `M ${sx} ${sy} C ${midX} ${sy}, ${midX} ${ty}, ${tx} ${ty}`;
+        }
       }
 
       const isOnActivePath = parent.isOnActivePath && pNode.isOnActivePath;
@@ -392,9 +542,75 @@ export function computeTreeLayout(
         isOnActivePath,
         isAbandoned: pNode.isAbandoned,
         isMergeEdge: isConvergence,
+        isBranchEdge,
         label,
         labelX: (sx + tx) / 2,
         labelY: (sy + ty) / 2,
+      });
+    }
+  }
+
+  // Compute grouped thread containers for 'column' (Zweig-Säule) layout style
+  const threadGroups: LayoutThreadGroup[] = [];
+  if (isColumnStyle) {
+    const visitedInGroup = new Set<string>();
+    for (const pNode of nodes) {
+      if (visitedInGroup.has(pNode.node.id)) continue;
+      const parentId = visibleParentMap.get(pNode.node.id);
+      const isContinuationOfParent =
+        Boolean(parentId) && continuationChildMap.get(parentId!)?.id === pNode.node.id;
+      if (isContinuationOfParent) continue;
+
+      const chain: PositionedNode[] = [];
+      let curr: PositionedNode | undefined = pNode;
+      while (curr && !visitedInGroup.has(curr.node.id)) {
+        visitedInGroup.add(curr.node.id);
+        chain.push(curr);
+        const nextCont = continuationChildMap.get(curr.node.id);
+        curr = nextCont ? positionedMap.get(nextCont.id) : undefined;
+      }
+
+      if (chain.length === 0) continue;
+
+      let gMinX = Infinity;
+      let gMinY = Infinity;
+      let gMaxX = -Infinity;
+      let gMaxY = -Infinity;
+      let isGroupActive = false;
+
+      for (const item of chain) {
+        gMinX = Math.min(gMinX, item.x);
+        gMinY = Math.min(gMinY, item.y);
+        gMaxX = Math.max(gMaxX, item.x + item.width);
+        gMaxY = Math.max(gMaxY, item.y + item.height);
+        if (item.isOnActivePath) isGroupActive = true;
+      }
+
+      const isRoot = !parentId;
+      const firstNode = chain[0].node;
+      const labelSourceNode =
+        hideUserNodes && firstNode.role === 'model' && firstNode.parentId
+          ? conv.nodes[firstNode.parentId] ?? firstNode
+          : firstNode;
+      const rawLabel =
+        isRoot
+          ? 'Hauptzweig'
+          : labelSourceNode.branchLabel?.trim() ||
+            (labelSourceNode.sourceQuote?.trim()
+              ? deriveBranchLabel(labelSourceNode.sourceQuote, 24)
+              : deriveBranchLabel(labelSourceNode.content, 24)) ||
+            'Branch';
+
+      threadGroups.push({
+        id: `group_${firstNode.id}`,
+        rootNodeId: labelSourceNode.id,
+        label: rawLabel,
+        isRoot,
+        isOnActivePath: isGroupActive,
+        x: gMinX - THREAD_GROUP_PAD_X,
+        y: gMinY - THREAD_GROUP_PAD_TOP,
+        width: gMaxX - gMinX + THREAD_GROUP_PAD_X * 2,
+        height: gMaxY - gMinY + THREAD_GROUP_PAD_TOP + THREAD_GROUP_PAD_BOTTOM,
       });
     }
   }
@@ -410,10 +626,17 @@ export function computeTreeLayout(
     maxX = Math.max(maxX, n.x + n.width);
     maxY = Math.max(maxY, n.y + n.height);
   }
+  for (const g of threadGroups) {
+    minX = Math.min(minX, g.x);
+    minY = Math.min(minY, g.y);
+    maxX = Math.max(maxX, g.x + g.width);
+    maxY = Math.max(maxY, g.y + g.height);
+  }
 
   return {
     nodes,
     edges,
+    threadGroups,
     bounds: {
       minX: Number.isFinite(minX) ? minX : 0,
       minY: Number.isFinite(minY) ? minY : 0,

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import {
   Check,
   GitBranch,
@@ -30,6 +30,7 @@ interface SidebarProps {
   onRenameConversation?: (id: string, newTitle: string) => void;
   onTogglePinConversation?: (id: string) => void;
   onToggleTheme: () => void;
+  footerSlot?: ReactNode;
 }
 
 export function Sidebar({
@@ -46,6 +47,7 @@ export function Sidebar({
   onRenameConversation,
   onTogglePinConversation,
   onToggleTheme,
+  footerSlot,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -273,8 +275,9 @@ export function Sidebar({
         )}
       </nav>
 
-      {/* Footer: Theme toggle */}
-      <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 shrink-0">
+      {/* Footer: Optional slot + Theme toggle */}
+      <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 shrink-0 space-y-1">
+        {footerSlot}
         <button
           type="button"
           onClick={onToggleTheme}

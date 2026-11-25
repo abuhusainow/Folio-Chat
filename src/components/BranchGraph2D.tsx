@@ -13,6 +13,8 @@ import {
   ArrowLeftRight,
   Ban,
   Check,
+  ChevronDown,
+  Columns3,
   Crosshair,
   GitBranch,
   GitBranchPlus,
@@ -27,7 +29,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { BranchColorScope, Conversation, TreeOrientation } from '../types/chat';
+import type {
+  ActiveViewportMarker,
+  BranchColorScope,
+  Conversation,
+  TreeLayoutStyle,
+  TreeOrientation,
+  TreePositionMarkerStyle,
+} from '../types/chat';
 import { computeTreeLayout, type PositionedNode } from '../utils/treeLayout';
 import {
   deriveBranchLabel,
@@ -61,8 +70,10 @@ interface BranchGraph2DProps {
   conversation: Conversation;
   selectedNodeId: string | null;
   branchParentId: string | null;
+  viewportMarkers?: ActiveViewportMarker[];
   colorPrefs?: BranchColorPrefs;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
+  onOpenNodeAsWindow?: (nodeId: string) => void;
   onStartBranchFrom: (nodeId: string) => void;
   onSetBranchColor?: (
     nodeId: string,
@@ -89,8 +100,10 @@ export function BranchGraph2D({
   conversation,
   selectedNodeId,
   branchParentId,
+  viewportMarkers = [],
   colorPrefs,
   onSelectNode,
+  onOpenNodeAsWindow,
   onStartBranchFrom,
   onSetBranchColor,
   onChangeDefaultColorScope,
@@ -100,8 +113,55 @@ export function BranchGraph2D({
   onDeleteSubtree,
 }: BranchGraph2DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
   const [orientation, setOrientation] = useState<TreeOrientation>('vertical');
   const [graphMode, setGraphMode] = useState<'detail' | 'entries'>('detail');
+  const [layoutStyle, setLayoutStyle] = useState<TreeLayoutStyle>(() => {
+    try {
+      const saved = window.localStorage.getItem('folio_tree_layout_style_v1');
+      if (saved === 'spine' || saved === 'symmetric' || saved === 'column') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'spine';
+  });
+  const [positionMarkerStyle, setPositionMarkerStyle] = useState<TreePositionMarkerStyle>(() => {
+    try {
+      const saved = window.localStorage.getItem('folio_tree_position_style_v1');
+      if (saved === 'badges' || saved === 'radar') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'badges';
+  });
+  const [isLayoutMenuOpen, setIsLayoutMenuOpen] = useState(false);
+  const [revealedToolbarId, setRevealedToolbarId] = useState<string | null>(null);
+  const toolbarRevealTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toolbarRevealTimerRef.current !== null) {
+        window.clearTimeout(toolbarRevealTimerRef.current);
+      }
+    };
+  }, []);
+
+  const startToolbarReveal = useCallback((id: string) => {
+    if (toolbarRevealTimerRef.current !== null) {
+      window.clearTimeout(toolbarRevealTimerRef.current);
+    }
+    toolbarRevealTimerRef.current = window.setTimeout(() => {
+      setRevealedToolbarId(id);
+    }, 7000);
+  }, []);
+
+  const cancelToolbarReveal = useCallback(() => {
+    if (toolbarRevealTimerRef.current !== null) {
+      window.clearTimeout(toolbarRevealTimerRef.current);
+      toolbarRevealTimerRef.current = null;
+    }
+    setRevealedToolbarId(null);
+  }, []);
   const [showUserTiles, setShowUserTiles] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SHOW_USER_TILES_KEY) !== 'false';
@@ -241,9 +301,50 @@ export function BranchGraph2D({
     }
   }, []);
 
+  const handleSelectLayoutStyle = useCallback((nextStyle: TreeLayoutStyle) => {
+    setLayoutStyle(nextStyle);
+    setIsLayoutMenuOpen(false);
+    try {
+      window.localStorage.setItem('folio_tree_layout_style_v1', nextStyle);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleSelectPositionMarkerStyle = useCallback((nextStyle: TreePositionMarkerStyle) => {
+    setPositionMarkerStyle(nextStyle);
+    try {
+      window.localStorage.setItem('folio_tree_position_style_v1', nextStyle);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isLayoutMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (layoutMenuRef.current && !layoutMenuRef.current.contains(e.target as Node)) {
+        setIsLayoutMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsLayoutMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [isLayoutMenuOpen]);
+
   const layout = useMemo(
-    () => computeTreeLayout(conversation, orientation, { hideUserNodes: !showUserTiles }),
-    [conversation, orientation, showUserTiles]
+    () =>
+      computeTreeLayout(conversation, orientation, {
+        hideUserNodes: !showUserTiles,
+        layoutStyle,
+      }),
+    [conversation, orientation, showUserTiles, layoutStyle]
   );
 
   const branchOutline = useMemo(() => buildBranchOutline(conversation), [conversation]);
@@ -255,6 +356,46 @@ export function BranchGraph2D({
     () => computeEntryPointsLayout(branchOutline, orientation, activeBranchRootId),
     [branchOutline, orientation, activeBranchRootId]
   );
+
+  // Map live viewport markers to visible Detail tiles (gracefully mapping hidden user nodes to their visible model reply)
+  const detailMarkersByNodeId = useMemo(() => {
+    const map = new Map<string, ActiveViewportMarker[]>();
+    if (viewportMarkers.length === 0) return map;
+    const visibleIds = new Set(layout.nodes.map((n) => n.node.id));
+    for (const marker of viewportMarkers) {
+      let targetId = marker.nodeId;
+      if (!visibleIds.has(targetId) && !showUserTiles) {
+        const raw = conversation.nodes[targetId];
+        if (raw?.role === 'user') {
+          const modelChild = Object.values(conversation.nodes).find(
+            (n) => n.parentId === targetId && visibleIds.has(n.id)
+          );
+          if (modelChild) targetId = modelChild.id;
+        }
+      }
+      if (!visibleIds.has(targetId)) continue;
+      const list = map.get(targetId) ?? [];
+      list.push(marker);
+      map.set(targetId, list);
+    }
+    return map;
+  }, [conversation.nodes, layout.nodes, showUserTiles, viewportMarkers]);
+
+  // Map live viewport markers to Entry-Point cards (by branch root)
+  const entryMarkersByRootId = useMemo(() => {
+    const map = new Map<string, ActiveViewportMarker[]>();
+    if (viewportMarkers.length === 0) return map;
+    for (const marker of viewportMarkers) {
+      const rootId = findBranchRootForNode(conversation, marker.nodeId);
+      if (!rootId) continue;
+      const list = map.get(rootId) ?? [];
+      if (!list.some((m) => m.windowId === marker.windowId)) {
+        list.push(marker);
+        map.set(rootId, list);
+      }
+    }
+    return map;
+  }, [conversation, viewportMarkers]);
 
   const activeBounds = graphMode === 'entries' ? entryLayout.bounds : layout.bounds;
   const hasAnyNodes =
@@ -322,9 +463,9 @@ export function BranchGraph2D({
     if (targetId) focusNodeOnCanvas(targetId);
   }, [conversation.activeNodeId, focusNodeOnCanvas, selectedNodeId]);
 
-  // Fit automatically when switching conversation, orientation, graphMode, showUserTiles, or when canvas resizes
+  // Fit automatically when switching conversation, orientation, graphMode, layoutStyle, showUserTiles, or when canvas resizes
   useEffect(() => {
-    const key = `${conversation.id}:${orientation}:${graphMode}:${showUserTiles}:${hasAnyNodes ? 'nonempty' : 'empty'}`;
+    const key = `${conversation.id}:${orientation}:${graphMode}:${layoutStyle}:${showUserTiles}:${hasAnyNodes ? 'nonempty' : 'empty'}`;
     if (key !== lastAutoFitKeyRef.current && hasAnyNodes) {
       lastAutoFitKeyRef.current = key;
       const frame = window.requestAnimationFrame(() => {
@@ -332,7 +473,7 @@ export function BranchGraph2D({
       });
       return () => window.cancelAnimationFrame(frame);
     }
-  }, [conversation.id, orientation, graphMode, showUserTiles, hasAnyNodes, fitToView]);
+  }, [conversation.id, orientation, graphMode, layoutStyle, showUserTiles, hasAnyNodes, fitToView]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -438,6 +579,99 @@ export function BranchGraph2D({
   const svgWidth = Math.max(activeBounds.maxX + 200, 1200);
   const svgHeight = Math.max(activeBounds.maxY + 200, 900);
 
+  // Renders Option 1 (Fenster-Badges) or Option 2 (Live-Radar) overlay on a 2D tree tile
+  const renderPositionMarkers = (markers: ActiveViewportMarker[] | undefined) => {
+    if (!markers || markers.length === 0) return null;
+    const primary = markers.find((m) => m.isFocused) ?? markers[0];
+
+    if (positionMarkerStyle === 'badges') {
+      return (
+        <>
+          <span
+            aria-hidden="true"
+            style={{
+              borderColor: primary.color,
+              boxShadow: primary.isFocused
+                ? `0 0 0 3px ${hexToRgba(primary.color, 0.24)}`
+                : `0 0 0 2px ${hexToRgba(primary.color, 0.16)}`,
+            }}
+            className="pointer-events-none absolute inset-0 rounded-xl border-2 transition-all"
+          />
+          <div className="pointer-events-none absolute -top-2.5 right-2 z-20 flex items-center gap-1">
+            {markers.map((m) => (
+              <span
+                key={m.windowId}
+                data-testid={`viewport-badge-${m.windowId}`}
+                style={{ backgroundColor: m.color }}
+                title={
+                  m.windowLabel
+                    ? `${m.windowNumber ? `${m.windowNumber} ` : ''}${m.windowLabel}${m.isFocused ? ' (Fokus)' : ''}`
+                    : 'Aktuelle Position'
+                }
+                className={`inline-flex h-4.5 items-center gap-1 rounded-full px-1.5 font-mono text-[9.5px] font-bold text-white shadow-sm ${
+                  m.isFocused ? 'ring-2 ring-white dark:ring-[#141821]' : 'opacity-95'
+                }`}
+              >
+                {m.isFocused && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse shrink-0" />
+                )}
+                <span>{m.windowNumber ?? 'Hier'}</span>
+              </span>
+            ))}
+          </div>
+        </>
+      );
+    }
+
+    // Option 2: Live-Radar (colored left accent bar + pulsing radar dot(s) on left edge)
+    return (
+      <>
+        <span
+          aria-hidden="true"
+          style={{
+            borderColor: primary.color,
+            boxShadow: primary.isFocused
+              ? `0 0 0 2px ${hexToRgba(primary.color, 0.2)}`
+              : undefined,
+          }}
+          className="pointer-events-none absolute inset-0 rounded-xl border-2 transition-all"
+        />
+        <span
+          aria-hidden="true"
+          style={{ backgroundColor: primary.color }}
+          className="pointer-events-none absolute left-0 top-2 bottom-2 w-[3.5px] rounded-r-full"
+        />
+        <div className="pointer-events-none absolute -left-2 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1">
+          {markers.map((m) => (
+            <span
+              key={m.windowId}
+              data-testid={`viewport-radar-${m.windowId}`}
+              title={
+                m.windowLabel
+                  ? `${m.windowNumber ? `${m.windowNumber} ` : ''}${m.windowLabel}${m.isFocused ? ' (Fokus)' : ''}`
+                  : 'Aktuelle Position'
+              }
+              className="relative flex h-3.5 w-3.5 items-center justify-center"
+            >
+              {m.isFocused && (
+                <span
+                  style={{ backgroundColor: m.color }}
+                  className="absolute inline-flex h-full w-full rounded-full opacity-50 animate-ping"
+                />
+              )}
+              <span
+                style={{ backgroundColor: m.color }}
+                className="relative inline-flex h-3 w-3 items-center justify-center rounded-full shadow-xs ring-2 ring-white dark:ring-[#141821]"
+              >
+                <span className="h-1 w-1 rounded-full bg-white" />
+              </span>
+            </span>
+          ))}
+        </div>
+      </>
+    );
+  };
+
   return (
     <section
       aria-label="2D-Baumansicht der Konversation"
@@ -463,26 +697,38 @@ export function BranchGraph2D({
           <button
             type="button"
             onClick={() => {
+              cancelToolbarReveal();
               setIsProvenanceMode((prev) => {
                 if (prev) setHoveredProvenanceNodeId(null);
                 return !prev;
               });
             }}
             onPointerDown={(e) => e.stopPropagation()}
+            onMouseEnter={() => startToolbarReveal('provenance')}
+            onMouseLeave={cancelToolbarReveal}
             aria-pressed={isProvenanceMode}
+            aria-label="Herkunft-Modus: Über eine Kachel fahren, um Quell-Kacheln, Zweige und Ziele zu sehen"
             data-testid="provenance-mode-bubble"
-            title="Herkunft-Modus (Mauszeiger): Aktivieren und über eine Kachel fahren, um alle Quell-Kacheln, Zweige & Ziele zu sehen"
-            className={`inline-flex h-[30px] w-[30px] items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors cursor-pointer shrink-0 ${
+            className={`inline-flex h-[30px] items-center justify-center rounded-full border px-2 text-xs font-medium shadow-sm backdrop-blur-sm transition-all cursor-pointer shrink-0 whitespace-nowrap ${
               isProvenanceMode
                 ? 'border-emerald-500 bg-emerald-600 text-white ring-2 ring-emerald-500/30'
                 : 'border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-[#141821]/95 text-slate-600 dark:text-slate-300 hover:border-emerald-400 hover:text-emerald-700 dark:hover:border-emerald-500 dark:hover:text-emerald-300'
             }`}
           >
-            <MousePointer className="h-3.5 w-3.5" aria-hidden="true" />
+            <MousePointer className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span
+              className={`overflow-hidden transition-all duration-300 ease-out ${
+                revealedToolbarId === 'provenance'
+                  ? 'max-w-[110px] opacity-100 ml-1.5'
+                  : 'max-w-0 opacity-0 ml-0'
+              }`}
+            >
+              Herkunft
+            </span>
           </button>
         </div>
 
-        {/* Right: View Mode (Detail | Einstiegspunkte) + Orientation */}
+        {/* Right: Compact Icon-Only Controls (labels expand inline after 7s hover) */}
         <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5">
           <div
             role="group"
@@ -491,33 +737,210 @@ export function BranchGraph2D({
           >
             <button
               type="button"
-              onClick={() => setGraphMode('detail')}
+              onClick={() => {
+                cancelToolbarReveal();
+                setGraphMode('detail');
+              }}
+              onMouseEnter={() => startToolbarReveal('detail')}
+              onMouseLeave={cancelToolbarReveal}
               aria-pressed={graphMode === 'detail'}
-              title="Detail-Ansicht (alle Nachrichten-Kacheln)"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+              aria-label="Detail-Ansicht (alle Nachrichten-Kacheln)"
+              className={`inline-flex h-7 items-center justify-center rounded-md px-2 text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
                 graphMode === 'detail'
                   ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Detail</span>
+              <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span
+                className={`overflow-hidden transition-all duration-300 ease-out ${
+                  revealedToolbarId === 'detail'
+                    ? 'max-w-[90px] opacity-100 ml-1.5'
+                    : 'max-w-0 opacity-0 ml-0'
+                }`}
+              >
+                Detail
+              </span>
             </button>
             <button
               type="button"
-              onClick={() => setGraphMode('entries')}
+              onClick={() => {
+                cancelToolbarReveal();
+                setGraphMode('entries');
+              }}
+              onMouseEnter={() => startToolbarReveal('entries')}
+              onMouseLeave={cancelToolbarReveal}
               aria-pressed={graphMode === 'entries'}
-              title="Nur Haupt-Einstiegspunkte der Zweige"
+              aria-label="Einstiegspunkte (nur Haupt-Einstiegspunkte der Zweige)"
               data-testid="graph-mode-entries-btn"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex h-7 items-center justify-center rounded-md px-2 text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
                 graphMode === 'entries'
                   ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <List className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Einstiegspunkte</span>
+              <List className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span
+                className={`overflow-hidden transition-all duration-300 ease-out ${
+                  revealedToolbarId === 'entries'
+                    ? 'max-w-[130px] opacity-100 ml-1.5'
+                    : 'max-w-0 opacity-0 ml-0'
+                }`}
+              >
+                Einstiegspunkte
+              </span>
             </button>
+          </div>
+
+          <div ref={layoutMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                cancelToolbarReveal();
+                setIsLayoutMenuOpen((prev) => !prev);
+              }}
+              onMouseEnter={() => startToolbarReveal('layout')}
+              onMouseLeave={cancelToolbarReveal}
+              aria-haspopup="menu"
+              aria-expanded={isLayoutMenuOpen}
+              aria-label="Baum-Anordnung und Positions-Marker wählen"
+              data-testid="tree-layout-style-menu-btn"
+              className="inline-flex h-[32px] items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#141821]/95 px-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700 shadow-xs backdrop-blur-sm transition-all whitespace-nowrap cursor-pointer"
+            >
+              <Columns3 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+              <span
+                className={`inline-flex items-center gap-1 overflow-hidden transition-all duration-300 ease-out ${
+                  revealedToolbarId === 'layout'
+                    ? 'max-w-[140px] opacity-100 ml-1.5'
+                    : 'max-w-0 opacity-0 ml-0'
+                }`}
+              >
+                <span>
+                  {graphMode === 'detail'
+                    ? layoutStyle === 'spine'
+                      ? 'Stamm-Achse'
+                      : layoutStyle === 'symmetric'
+                        ? 'Symmetrisch'
+                        : 'Zweig-Säule'
+                    : positionMarkerStyle === 'badges'
+                      ? 'Fenster-Badges'
+                      : 'Live-Radar'}
+                </span>
+                <ChevronDown
+                  className={`h-3 w-3 text-slate-400 transition-transform ${isLayoutMenuOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </span>
+            </button>
+
+            {isLayoutMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Baum-Ansicht & Positions-Marker"
+                className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 dark:border-slate-700/90 bg-white/98 dark:bg-[#141925]/98 p-1.5 shadow-xl backdrop-blur-md z-40 space-y-1.5"
+              >
+                {graphMode === 'detail' && (
+                  <div className="space-y-0.5">
+                    <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                      Baum-Anordnung
+                    </div>
+                    {(
+                      [
+                        {
+                          id: 'spine' as TreeLayoutStyle,
+                          label: 'Stamm-Achse',
+                          desc: 'Fortsetzungen gerade, Branches rechts',
+                        },
+                        {
+                          id: 'symmetric' as TreeLayoutStyle,
+                          label: 'Symmetrisch',
+                          desc: 'Fortsetzungen mittig, Branches links & rechts',
+                        },
+                        {
+                          id: 'column' as TreeLayoutStyle,
+                          label: 'Zweig-Säule',
+                          desc: 'Fortsetzungen gruppiert, Branches daneben',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const isSelected = layoutStyle === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={isSelected}
+                          data-testid={`tree-layout-option-${opt.id}`}
+                          onClick={() => handleSelectLayoutStyle(opt.id)}
+                          className={`w-full flex items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold leading-tight">{opt.label}</div>
+                            <div className="mt-0.5 text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                              {opt.desc}
+                            </div>
+                          </div>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 mt-0.5 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className={graphMode === 'detail' ? 'pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-0.5' : 'space-y-0.5'}>
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    Positions-Marker
+                  </div>
+                  {(
+                    [
+                      {
+                        id: 'badges' as TreePositionMarkerStyle,
+                        label: 'Fenster-Badges',
+                        desc: 'Spaltennummern (01, 02…) bzw. „Hier“ an der Kachel',
+                      },
+                      {
+                        id: 'radar' as TreePositionMarkerStyle,
+                        label: 'Live-Radar',
+                        desc: 'Pulsierender Lesepunkt & farbige Seitenleiste',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const isSelected = positionMarkerStyle === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        data-testid={`tree-position-option-${opt.id}`}
+                        onClick={() => handleSelectPositionMarkerStyle(opt.id)}
+                        className={`w-full flex items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold leading-tight">{opt.label}</div>
+                          <div className="mt-0.5 text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                            {opt.desc}
+                          </div>
+                        </div>
+                        {isSelected && (
+                          <Check className="h-3.5 w-3.5 mt-0.5 shrink-0 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div
@@ -527,31 +950,57 @@ export function BranchGraph2D({
           >
             <button
               type="button"
-              onClick={() => setOrientation('vertical')}
+              onClick={() => {
+                cancelToolbarReveal();
+                setOrientation('vertical');
+              }}
+              onMouseEnter={() => startToolbarReveal('vertical')}
+              onMouseLeave={cancelToolbarReveal}
               aria-pressed={orientation === 'vertical'}
               aria-label="Vertikales Baum-Layout"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex h-7 items-center justify-center rounded-md px-2 text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
                 orientation === 'vertical'
                   ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <ArrowDownUp className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Vertikal</span>
+              <ArrowDownUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span
+                className={`overflow-hidden transition-all duration-300 ease-out ${
+                  revealedToolbarId === 'vertical'
+                    ? 'max-w-[90px] opacity-100 ml-1.5'
+                    : 'max-w-0 opacity-0 ml-0'
+                }`}
+              >
+                Vertikal
+              </span>
             </button>
             <button
               type="button"
-              onClick={() => setOrientation('horizontal')}
+              onClick={() => {
+                cancelToolbarReveal();
+                setOrientation('horizontal');
+              }}
+              onMouseEnter={() => startToolbarReveal('horizontal')}
+              onMouseLeave={cancelToolbarReveal}
               aria-pressed={orientation === 'horizontal'}
               aria-label="Horizontales Baum-Layout"
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex h-7 items-center justify-center rounded-md px-2 text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
                 orientation === 'horizontal'
                   ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
-              <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Horizontal</span>
+              <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span
+                className={`overflow-hidden transition-all duration-300 ease-out ${
+                  revealedToolbarId === 'horizontal'
+                    ? 'max-w-[100px] opacity-100 ml-1.5'
+                    : 'max-w-0 opacity-0 ml-0'
+                }`}
+              >
+                Horizontal
+              </span>
             </button>
           </div>
         </div>
@@ -616,13 +1065,72 @@ export function BranchGraph2D({
             }}
             className="relative will-change-transform"
           >
-            {/* SVG Edges Layer */}
+            {/* SVG Thread Groups (Zweig-Säule) & Edges Layer */}
             <svg
               width={svgWidth}
               height={svgHeight}
               className="pointer-events-none overflow-visible"
               aria-hidden="true"
             >
+              {graphMode === 'detail' &&
+                layoutStyle === 'column' &&
+                layout.threadGroups.map((group) => {
+                  const groupColor = resolveNodeBranchColor(conversation, group.rootNodeId);
+                  const isDarkDoc =
+                    typeof document !== 'undefined' &&
+                    document.documentElement.classList.contains('dark');
+                  const fillColor = groupColor
+                    ? hexToRgba(groupColor.color, isDarkDoc ? 0.1 : 0.24)
+                    : group.isRoot
+                      ? isDarkDoc
+                        ? 'rgba(37, 99, 235, 0.09)'
+                        : 'rgba(37, 99, 235, 0.05)'
+                      : isDarkDoc
+                        ? 'rgba(139, 92, 246, 0.09)'
+                        : 'rgba(139, 92, 246, 0.05)';
+                  const strokeColor = groupColor
+                    ? darkenHex(groupColor.color, 0.65)
+                    : group.isRoot
+                      ? isDarkDoc
+                        ? 'rgba(96, 165, 250, 0.35)'
+                        : 'rgba(37, 99, 235, 0.25)'
+                      : isDarkDoc
+                        ? 'rgba(167, 139, 250, 0.35)'
+                        : 'rgba(139, 92, 246, 0.28)';
+                  const labelColor = groupColor
+                    ? darkenHex(groupColor.color, isDarkDoc ? 0.9 : 0.45)
+                    : group.isRoot
+                      ? isDarkDoc
+                        ? '#93C5FD'
+                        : '#2563EB'
+                      : isDarkDoc
+                        ? '#C4B5FD'
+                        : '#7C3AED';
+                  return (
+                    <g key={group.id}>
+                      <rect
+                        x={group.x}
+                        y={group.y}
+                        width={group.width}
+                        height={group.height}
+                        rx={16}
+                        fill={fillColor}
+                        stroke={strokeColor}
+                        strokeWidth={group.isOnActivePath ? 1.6 : 1.2}
+                      />
+                      <text
+                        x={group.x + 12}
+                        y={group.y + 16}
+                        fontSize={10}
+                        fontWeight={700}
+                        letterSpacing="0.03em"
+                        fill={labelColor}
+                      >
+                        {group.label.toUpperCase()}
+                      </text>
+                    </g>
+                  );
+                })}
               {graphMode === 'entries'
                 ? entryLayout.edges.map((edge) => {
                     const targetResolvedColor = resolveNodeBranchColor(conversation, edge.targetId);
@@ -847,6 +1355,8 @@ export function BranchGraph2D({
                           )}
                         </div>
                       </button>
+
+                      {renderPositionMarkers(entryMarkersByRootId.get(entry.rootNodeId))}
 
                       {onDeleteSubtree && (
                         <button
@@ -1118,6 +1628,8 @@ export function BranchGraph2D({
                       </span>
                     </div>
                   </button>
+
+                  {renderPositionMarkers(detailMarkersByNodeId.get(node.id))}
 
                   {/* Quick Branch Action on Assistant Nodes (sibling to main button, never nested) */}
                   {node.role === 'model' && (
@@ -1440,6 +1952,9 @@ export function BranchGraph2D({
               }
               onDeleteSavedColor={onDeleteSavedColor}
               onSaveTitle={(title) => onRenameBranch(titleTargetId, title)}
+              onOpenAsOwnWindow={
+                onOpenNodeAsWindow ? () => onOpenNodeAsWindow(popoverState.nodeId) : undefined
+              }
               onClose={() => setPopoverState(null)}
             />
           );

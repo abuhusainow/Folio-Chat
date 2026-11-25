@@ -556,22 +556,34 @@ export function findBranchRootForNode(conv: Conversation, nodeId: string | null)
     if (current.parentId === null) {
       return current.id;
     }
-    if (current.role === 'user' && current.isBranchStart) {
-      return current.id;
-    }
-    // Also treat labeled/quoted user forks as branch roots for backward compatibility with seed chats
-    if (
-      current.role === 'user' &&
-      (Boolean(current.branchLabel?.trim()) ||
-        Boolean(current.sourceQuote?.trim()) ||
-        getSiblingInfo(conv, current.id).total > 1)
-    ) {
+    if (isChildBranchStart(conv, current)) {
       return current.id;
     }
     current = conv.nodes[current.parentId];
   }
 
   return conv.rootIds[0] ?? null;
+}
+
+/**
+ * Walks direct in-branch continuations (`!isChildBranchStart`) from `startNodeId`
+ * down to the last node of that same linear branch (never jumping sideways into a sub-branch).
+ */
+export function getLinearBranchLeaf(conv: Conversation, startNodeId: string): string {
+  if (!conv.nodes[startNodeId]) return startNodeId;
+  let currentId = startNodeId;
+  const visited = new Set<string>([currentId]);
+
+  while (true) {
+    const children = getChildren(conv, currentId);
+    if (children.length === 0) break;
+    const continuation = children.find((c) => !isChildBranchStart(conv, c));
+    if (!continuation || visited.has(continuation.id)) break;
+    visited.add(continuation.id);
+    currentId = continuation.id;
+  }
+
+  return currentId;
 }
 
 /**

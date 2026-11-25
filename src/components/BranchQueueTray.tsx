@@ -11,8 +11,10 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
+  GitBranchPlus,
   GripHorizontal,
   GripVertical,
+  Plus,
   Trash2,
   X,
 } from 'lucide-react';
@@ -23,6 +25,9 @@ interface BranchQueueTrayProps {
   isStreaming: boolean;
   newestItemId: string | null;
   focusedItemRequest?: { itemId: string; triggeredAt: number } | null;
+  canAddWithoutSelection?: boolean;
+  onAddWithoutSelection?: () => void;
+  resolveParentLabel?: (nodeId: string) => string | null;
   onUpdatePrompt: (itemId: string, prompt: string) => void;
   onToggleItemSummary: (itemId: string) => void;
   onSendItem: (itemId: string) => void;
@@ -33,8 +38,8 @@ interface BranchQueueTrayProps {
 
 /**
  * Unobtrusive, draggable floating "Branch-Merkliste" tray (draggable in BOTH expanded & collapsed states).
- * Collects highlighted passages (`Alt+B` / `Vormerken`) while you finish reading a long reply,
- * lets you jot down an optional prompt per highlight, toggle per-item Summary inclusion,
+ * Collects highlighted passages (`Alt+B` / `Vormerken`) or unquoted branch ideas (`+` / `Vormerken` / `Alt+B`)
+ * while you finish reading a long reply, lets you jot down a prompt per item, toggle per-item Summary inclusion,
  * discard (`X` on the left) if answered later, or launch any branch immediately (`→` on the right).
  */
 export function BranchQueueTray({
@@ -42,6 +47,9 @@ export function BranchQueueTray({
   isStreaming,
   newestItemId,
   focusedItemRequest,
+  canAddWithoutSelection = true,
+  onAddWithoutSelection,
+  resolveParentLabel,
   onUpdatePrompt,
   onToggleItemSummary,
   onSendItem,
@@ -201,11 +209,15 @@ export function BranchQueueTray({
     }
   };
 
-  const handlePromptKeyDown = (itemId: string, e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+  const handlePromptKeyDown = (
+    item: QueuedBranchItem,
+    e: ReactKeyboardEvent<HTMLTextAreaElement>
+  ) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isStreaming) {
-        onSendItem(itemId);
+      const canSend = !isStreaming && (Boolean(item.sourceQuote?.trim()) || Boolean(item.prompt.trim()));
+      if (canSend) {
+        onSendItem(item.id);
       }
     }
   };
@@ -290,6 +302,20 @@ export function BranchQueueTray({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
+          {onAddWithoutSelection && (
+            <button
+              type="button"
+              disabled={!canAddWithoutSelection}
+              onClick={onAddWithoutSelection}
+              data-testid="branch-queue-add-unquoted-btn"
+              title="Neue Abzweigung ohne Markierung hinzufügen (Alt+B)"
+              aria-label="Neue Abzweigung ohne Markierung hinzufügen"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-violet-700 dark:text-violet-300 bg-violet-50/90 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/70 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer mr-0.5"
+            >
+              <Plus className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Neu</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onClearAll}
@@ -318,6 +344,10 @@ export function BranchQueueTray({
       >
         {items.map((item) => {
           const isNewest = item.id === newestItemId;
+          const cleanedQuote = item.sourceQuote?.trim() || '';
+          const hasQuote = cleanedQuote.length > 0;
+          const canSend = !isStreaming && (hasQuote || Boolean(item.prompt.trim()));
+          const parentPreview = !hasQuote ? resolveParentLabel?.(item.parentNodeId) : null;
           const summaryTooltip = item.includeSummary
             ? 'Summary mitgeben: Aktiv (Klick zum Deaktivieren)'
             : 'Ohne Summary starten (Klick für Kontext-Summary)';
@@ -346,16 +376,38 @@ export function BranchQueueTray({
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
 
-              {/* CENTER: Highlighted Quote + Auto-Growing Inline Prompt / Comment */}
+              {/* CENTER: Highlighted Quote (or unquoted branch anchor) + Auto-Growing Inline Prompt */}
               <div className="flex-1 min-w-0 space-y-1.5">
-                <button
-                  type="button"
-                  onClick={() => onFocusSourceNode?.(item.parentNodeId)}
-                  title="Zur zitierten Nachricht springen"
-                  className="w-full text-left border-l-2 border-violet-500/80 pl-2 text-[11.5px] leading-snug text-slate-700 dark:text-slate-300 italic line-clamp-2 hover:text-violet-700 dark:hover:text-violet-300 transition-colors cursor-pointer"
-                >
-                  „{item.sourceQuote}“
-                </button>
+                {hasQuote ? (
+                  <button
+                    type="button"
+                    onClick={() => onFocusSourceNode?.(item.parentNodeId)}
+                    title="Zur zitierten Nachricht springen"
+                    className="w-full text-left border-l-2 border-violet-500/80 pl-2 text-[11.5px] leading-snug text-slate-700 dark:text-slate-300 italic line-clamp-2 hover:text-violet-700 dark:hover:text-violet-300 transition-colors cursor-pointer"
+                  >
+                    „{cleanedQuote}“
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onFocusSourceNode?.(item.parentNodeId)}
+                    title="Zur Ausgangsnachricht springen"
+                    className="w-full flex items-center gap-1.5 text-left text-[11px] leading-snug text-slate-500 dark:text-slate-400 hover:text-violet-700 dark:hover:text-violet-300 transition-colors cursor-pointer"
+                  >
+                    <GitBranchPlus
+                      className="h-3 w-3 text-violet-500/90 dark:text-violet-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="font-medium text-violet-700 dark:text-violet-300 shrink-0">
+                      Ohne Markierung
+                    </span>
+                    {parentPreview && (
+                      <span className="truncate text-slate-400 dark:text-slate-500">
+                        · {parentPreview}
+                      </span>
+                    )}
+                  </button>
+                )}
 
                 <textarea
                   ref={(el) => {
@@ -369,8 +421,12 @@ export function BranchQueueTray({
                     el.style.height = 'auto';
                     el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
                   }}
-                  onKeyDown={(e) => handlePromptKeyDown(item.id, e)}
-                  placeholder="Prompt / Frage dazu (optional, Enter sendet)…"
+                  onKeyDown={(e) => handlePromptKeyDown(item, e)}
+                  placeholder={
+                    hasQuote
+                      ? 'Prompt / Frage dazu (optional, Enter sendet)…'
+                      : 'Prompt / Frage für Abzweigung (Enter sendet)…'
+                  }
                   aria-label="Prompt für vorgemerkten Branch"
                   className="w-full resize-none rounded-lg border border-slate-200/90 dark:border-slate-700/80 bg-white dark:bg-[#161C29] px-2 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none leading-snug overflow-y-auto"
                 />
@@ -405,12 +461,14 @@ export function BranchQueueTray({
 
                 <button
                   type="button"
-                  disabled={isStreaming}
+                  disabled={!canSend}
                   onClick={() => onSendItem(item.id)}
                   title={
                     isStreaming
                       ? 'Wartet, bis die laufende Antwort fertig ist…'
-                      : 'Diesen Branch jetzt starten (absenden)'
+                      : !hasQuote && !item.prompt.trim()
+                        ? 'Bitte zuerst einen Prompt eingeben'
+                        : 'Diesen Branch jetzt starten (absenden)'
                   }
                   aria-label="Vorgemerkten Branch jetzt absenden"
                   className="inline-flex w-8 h-8 items-center justify-center rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed shadow-xs transition-colors cursor-pointer"
@@ -430,7 +488,7 @@ export function BranchQueueTray({
           <span>= Summary pro Branch wählbar</span>
         </span>
         <span className="shrink-0">
-          Markieren + <kbd className="font-mono">Alt+B</kbd>
+          Markieren / + · <kbd className="font-mono">Alt+B</kbd>
         </span>
       </div>
     </aside>

@@ -4,14 +4,19 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ReactMarkdown from 'react-markdown';
 import {
+  DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY,
   applyBranchHighlightsToHast,
   buildNodeTextBranchHighlights,
+  findQuoteRange,
+  isHighlightVisible,
+  loadBranchHighlightVisibility,
+  normalizeQuoteForMatch,
   rehypeBranchHighlights,
   type TextBranchHighlight,
 } from './branchHighlights';
 import { StreamingText } from '../components/StreamingText';
 import { addNode, createEmptyConversation, updateNode } from './treeOps';
-import type { QueuedBranchItem } from '../types/chat';
+import type { ChatNoteHighlight, QueuedBranchItem } from '../types/chat';
 
 describe('branchHighlights utilities & HAST rehype plugin', () => {
   it('collects branch, queued (Vormerken), and active draft highlights for a node', () => {
@@ -51,6 +56,14 @@ describe('branchHighlights utilities & HAST rehype plugin', () => {
         parentNodeId: m1.node.id,
         sourceQuote: 'Hooks für reaktive',
         prompt: 'Beispiele für Custom Hooks',
+        includeSummary: true,
+        createdAt: Date.now(),
+      },
+      {
+        id: 'q_unquoted',
+        conversationId: conv.id,
+        parentNodeId: m1.node.id,
+        prompt: 'Allgemeine Frage ohne Markierung',
         includeSummary: true,
         createdAt: Date.now(),
       },
@@ -294,7 +307,7 @@ describe('branchHighlights utilities & HAST rehype plugin', () => {
       buildNodeTextBranchHighlights(conv, m1.node.id, {
         queuedBranches: queued,
         draftQuote: 'Alpha',
-        visibility: { enabled: false, showBranches: true, showQueued: true },
+        visibility: { enabled: false, showBranches: true, showQueued: true, showNotes: true },
       }).length,
       0
     );
@@ -302,7 +315,7 @@ describe('branchHighlights utilities & HAST rehype plugin', () => {
     // Only branches
     const branchesOnly = buildNodeTextBranchHighlights(conv, m1.node.id, {
       queuedBranches: queued,
-      visibility: { enabled: true, showBranches: true, showQueued: false },
+      visibility: { enabled: true, showBranches: true, showQueued: false, showNotes: false },
     });
     assert.equal(branchesOnly.length, 1);
     assert.equal(branchesOnly[0].kind, 'branch');
@@ -310,9 +323,259 @@ describe('branchHighlights utilities & HAST rehype plugin', () => {
     // Only queued
     const queuedOnly = buildNodeTextBranchHighlights(conv, m1.node.id, {
       queuedBranches: queued,
-      visibility: { enabled: true, showBranches: false, showQueued: true },
+      visibility: { enabled: true, showBranches: false, showQueued: true, showNotes: false },
     });
     assert.equal(queuedOnly.length, 1);
     assert.equal(queuedOnly[0].kind, 'queued');
+  });
+
+  it('defaults showNotes to true and keeps loadBranchHighlightVisibility backwards compatible', () => {
+    assert.equal(DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY.showNotes, true);
+    assert.equal(isHighlightVisible('note', DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY), true);
+    assert.equal(
+      isHighlightVisible('note', { enabled: true, showBranches: true, showQueued: true, showNotes: false }),
+      false
+    );
+    assert.equal(
+      isHighlightVisible('note', { enabled: false, showBranches: true, showQueued: true, showNotes: true }),
+      false
+    );
+
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const store = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, val: string) => {
+          store.set(key, val);
+        },
+      },
+    };
+
+    try {
+      // Legacy persisted visibility without showNotes
+      store.set(
+        'folio_branch_highlights_visibility_v1',
+        JSON.stringify({ enabled: true, showBranches: false, showQueued: true })
+      );
+      const loadedLegacy = loadBranchHighlightVisibility();
+      assert.deepEqual(loadedLegacy, {
+        enabled: true,
+        showBranches: false,
+        showQueued: true,
+        showNotes: true,
+      });
+
+      // Persisted visibility with explicit showNotes: false
+      store.set(
+        'folio_branch_highlights_visibility_v1',
+        JSON.stringify({ enabled: true, showBranches: true, showQueued: true, showNotes: false })
+      );
+      const loadedExplicit = loadBranchHighlightVisibility();
+      assert.deepEqual(loadedExplicit, {
+        enabled: true,
+        showBranches: true,
+        showQueued: true,
+        showNotes: false,
+      });
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
+
+  it('disambiguates repeated passages in findQuoteRange using HighlightAnchor', () => {
+    const rawText = 'Erster Kontext: Fokus liegt hier. Zweiter Kontext: Fokus bleibt stabil. Dritter Kontext: Fokus am Ende.';
+    const normalized = normalizeQuoteForMatch(rawText);
+
+    const first = findQuoteRange(normalized, 'Fokus');
+    const byPrefix = findQuoteRange(normalized, 'Fokus', {
+      exact: 'Fokus',
+      prefix: 'Zweiter Kontext:',
+    });
+    const bySuffix = findQuoteRange(normalized, 'Fokus', {
+      exact: 'Fokus',
+      suffix: 'am Ende',
+    });
+    const byPrefixAndSuffix = findQuoteRange(normalized, 'Fokus', {
+      exact: 'Fokus',
+      prefix: 'Zweiter Kontext:',
+      suffix: 'bleibt stabil',
+    });
+    const byOccurrenceIndex = findQuoteRange(normalized, 'Fokus', {
+      exact: 'Fokus',
+      occurrenceIndex: 2,
+    });
+    const byFallbackOccurrenceWhenContextStale = findQuoteRange(normalized, 'Fokus', {
+      exact: 'Fokus',
+      prefix: 'nicht mehr vorhanden',
+      occurrenceIndex: 1,
+    });
+
+    assert.ok(first && byPrefix && bySuffix && byPrefixAndSuffix && byOccurrenceIndex && byFallbackOccurrenceWhenContextStale);
+    assert.equal(normalized.slice(first.start, first.end), 'fokus');
+    assert.ok(byPrefix.start > first.start);
+    assert.equal(byPrefix.start, byPrefixAndSuffix.start);
+    assert.equal(byPrefix.start, byFallbackOccurrenceWhenContextStale.start);
+    assert.ok(bySuffix.start > byPrefix.start);
+    assert.equal(bySuffix.start, byOccurrenceIndex.start);
+  });
+
+  it('builds note highlights from options.noteHighlights and respects showNotes visibility', () => {
+    let conv = createEmptyConversation('Notes Test');
+    const u1 = addNode(conv, { parentId: null, role: 'user', content: 'Erkläre Caching' });
+    conv = u1.conversation;
+    const m1 = addNode(conv, {
+      parentId: u1.node.id,
+      role: 'model',
+      content: 'Cache-Invalidierung ist schwer, aber TTL hilft bei der Begrenzung.',
+    });
+    conv = m1.conversation;
+
+    const noteHighlights: ChatNoteHighlight[] = [
+      {
+        id: 'note_1',
+        nodeId: m1.node.id,
+        quote: 'Cache-Invalidierung',
+        anchor: { exact: 'Cache-Invalidierung', suffix: 'ist schwer', occurrenceIndex: 0 },
+        color: '#FEF08A',
+        emoji: '💡',
+        note: 'Wichtig für Distributed Systems',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: 'note_no_comment',
+        nodeId: m1.node.id,
+        quote: 'TTL hilft',
+        color: '#BBF7D0',
+        emoji: '📌',
+        note: '   ',
+        createdAt: 1001,
+        updatedAt: 1001,
+      },
+      {
+        id: 'note_other_node',
+        nodeId: 'other-node',
+        quote: 'Ignoriert',
+        color: '#FEF08A',
+        emoji: '📝',
+        note: 'Nicht für diesen Node',
+        createdAt: 1002,
+        updatedAt: 1002,
+      },
+    ];
+
+    const built = buildNodeTextBranchHighlights(conv, m1.node.id, { noteHighlights });
+    assert.equal(built.length, 2);
+
+    const hl1 = built.find((h) => h.id === 'note_1');
+    assert.ok(hl1);
+    assert.equal(hl1.kind, 'note');
+    assert.equal(hl1.noteHighlightId, 'note_1');
+    assert.equal(hl1.noteComment, 'Wichtig für Distributed Systems');
+    assert.equal(hl1.noteEmoji, '💡');
+    assert.equal(hl1.color, '#FEF08A');
+    assert.equal(hl1.quote, 'Cache-Invalidierung');
+    assert.equal(hl1.label, 'Wichtig für Distributed Systems');
+    assert.deepEqual(hl1.anchor, {
+      exact: 'Cache-Invalidierung',
+      suffix: 'ist schwer',
+      occurrenceIndex: 0,
+    });
+
+    const hl2 = built.find((h) => h.id === 'note_no_comment');
+    assert.ok(hl2);
+    assert.equal(hl2.kind, 'note');
+    assert.equal(hl2.label, 'TTL hilft');
+
+    // Hidden when showNotes is false
+    const hidden = buildNodeTextBranchHighlights(conv, m1.node.id, {
+      noteHighlights,
+      visibility: { enabled: true, showBranches: true, showQueued: true, showNotes: false },
+    });
+    assert.equal(hidden.length, 0);
+  });
+
+  it('applies note highlights alone and overlapping with branch/queued without nested marks', () => {
+    const markdown = 'System nutzt Event Sourcing und Event Sourcing mit CQRS für Skalierung.';
+    const highlights: TextBranchHighlight[] = [
+      {
+        id: 'note_commented',
+        kind: 'note',
+        quote: 'Event Sourcing',
+        label: 'Kommentierte Stelle',
+        noteHighlightId: 'note_commented',
+        noteComment: 'Merken für Architekturentscheidung',
+        noteEmoji: '💡',
+        color: '#FEF08A',
+        anchor: {
+          exact: 'Event Sourcing',
+          prefix: 'und',
+          suffix: 'mit CQRS',
+          occurrenceIndex: 1,
+        },
+      },
+      {
+        id: 'note_plain',
+        kind: 'note',
+        quote: 'Skalierung',
+        label: 'Skalierung',
+        noteHighlightId: 'note_plain',
+        noteComment: '',
+        noteEmoji: '📌',
+        color: '#BBF7D0',
+      },
+      {
+        id: 'branch_es',
+        kind: 'branch',
+        quote: 'Event Sourcing mit CQRS',
+        label: 'ES + CQRS Branch',
+        branchNodeId: 'branch_es',
+      },
+      {
+        id: 'queue_cqrs',
+        kind: 'queued',
+        quote: 'CQRS',
+        label: 'CQRS Details',
+        queuedItemId: 'queue_cqrs',
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      createElement(
+        ReactMarkdown,
+        {
+          rehypePlugins: [() => rehypeBranchHighlights(highlights)],
+        },
+        markdown
+      )
+    );
+
+    // No nested <mark>
+    assert.equal(/<mark[^>]*>[^<]*<mark/.test(html), false);
+
+    // First "Event Sourcing" before "und" was NOT highlighted (anchor targeted the 2nd occurrence)
+    assert.ok(html.startsWith('<p>System nutzt Event Sourcing und <mark'));
+
+    // Overlapping segment ("Event Sourcing") has both branch and note attributes & classes
+    assert.ok(html.includes('data-branch-highlight-ids="note_commented,branch_es"'));
+    assert.ok(html.includes('data-branch-highlight-kind="branch"'));
+    assert.ok(html.includes('data-note-highlight-id="note_commented"'));
+    assert.ok(html.includes('data-has-note-comment="true"'));
+    assert.ok(html.includes('folio-branch-mark--branch folio-branch-mark--note'));
+
+    // Queued + branch overlapping segment ("CQRS") has no note attributes
+    assert.ok(html.includes('data-branch-highlight-ids="branch_es,queue_cqrs"'));
+
+    // Standalone note without comment ("Skalierung") has note kind, note id, class, and NO data-has-note-comment
+    const plainMarkMatch = html.match(/<mark[^>]*data-note-highlight-id="note_plain"[^>]*>Skalierung<\/mark>/);
+    assert.ok(plainMarkMatch);
+    assert.ok(plainMarkMatch[0].includes('data-branch-highlight-kind="note"'));
+    assert.ok(plainMarkMatch[0].includes('folio-branch-mark--note'));
+    assert.equal(plainMarkMatch[0].includes('data-has-note-comment'), false);
   });
 });

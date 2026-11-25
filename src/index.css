@@ -191,6 +191,26 @@
   background: rgba(248, 250, 252, 0.1);
 }
 
+/* High-contrast typography overrides inside blue user prompt bubbles (Option B) */
+.user-prompt-bubble .chat-markdown blockquote {
+  border-left-color: rgba(255, 255, 255, 0.45);
+  color: rgba(239, 246, 255, 0.95);
+}
+
+.user-prompt-bubble .chat-markdown code:not(pre code) {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.user-prompt-bubble .chat-markdown a {
+  color: #dbeafe;
+  text-decoration: underline;
+}
+
+.user-prompt-bubble .chat-markdown hr {
+  border-top-color: rgba(255, 255, 255, 0.25);
+}
+
 .chat-markdown pre {
   font-family: var(--font-mono);
   font-size: 0.82rem;
@@ -386,6 +406,101 @@
 .folio-branch-mark--multi {
   border-bottom-style: double;
   border-bottom-width: 3px;
+}
+
+/* Note text highlights (pastel fill with live light/dark switching) */
+.folio-branch-mark--note {
+  background-color: var(--note-hl-bg-light, var(--note-hl-bg, rgba(254, 243, 199, 0.55)));
+}
+
+.folio-branch-mark--note:hover {
+  background-color: var(--note-hl-bg-hover-light, var(--note-hl-bg-hover, rgba(254, 243, 199, 0.82)));
+}
+
+.dark .folio-branch-mark--note {
+  background-color: var(--note-hl-bg-dark, var(--note-hl-bg, rgba(254, 243, 199, 0.22)));
+}
+
+.dark .folio-branch-mark--note:hover {
+  background-color: var(--note-hl-bg-hover-dark, var(--note-hl-bg-hover, rgba(254, 243, 199, 0.34)));
+}
+
+/* Subtle comment indicator when a note highlight has a comment and no branch/queued/draft underline */
+.folio-branch-mark--note[data-has-note-comment="true"]:not(.folio-branch-mark--branch):not(.folio-branch-mark--queued):not(.folio-branch-mark--draft) {
+  border-bottom: 1.5px dotted var(--note-hl-border-light, var(--note-hl-border, rgba(180, 145, 70, 0.72)));
+}
+
+.dark .folio-branch-mark--note[data-has-note-comment="true"]:not(.folio-branch-mark--branch):not(.folio-branch-mark--queued):not(.folio-branch-mark--draft) {
+  border-bottom: 1.5px dotted var(--note-hl-border-dark, var(--note-hl-border, rgba(254, 243, 199, 0.55)));
+}
+
+/* Overlap combinations: keep note pastel fill while preserving branch/queued/draft border-bottom */
+.folio-branch-mark--branch.folio-branch-mark--note,
+.folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--note,
+.folio-branch-mark--branch.folio-branch-mark--custom.folio-branch-mark--note,
+.folio-branch-mark--queued.folio-branch-mark--note,
+.folio-branch-mark--draft.folio-branch-mark--note {
+  background-color: var(--note-hl-bg-light, var(--note-hl-bg, rgba(254, 243, 199, 0.55)));
+}
+
+.folio-branch-mark--branch.folio-branch-mark--note:hover,
+.folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--note:hover,
+.folio-branch-mark--branch.folio-branch-mark--custom.folio-branch-mark--note:hover,
+.folio-branch-mark--queued.folio-branch-mark--note:hover,
+.folio-branch-mark--draft.folio-branch-mark--note:hover {
+  background-color: var(--note-hl-bg-hover-light, var(--note-hl-bg-hover, rgba(254, 243, 199, 0.82)));
+}
+
+.dark .folio-branch-mark--branch.folio-branch-mark--note,
+.dark .folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--note,
+.dark .folio-branch-mark--branch.folio-branch-mark--custom.folio-branch-mark--note,
+.dark .folio-branch-mark--queued.folio-branch-mark--note,
+.dark .folio-branch-mark--draft.folio-branch-mark--note {
+  background-color: var(--note-hl-bg-dark, var(--note-hl-bg, rgba(254, 243, 199, 0.22)));
+}
+
+.dark .folio-branch-mark--branch.folio-branch-mark--note:hover,
+.dark .folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--note:hover,
+.dark .folio-branch-mark--branch.folio-branch-mark--custom.folio-branch-mark--note:hover,
+.dark .folio-branch-mark--queued.folio-branch-mark--note:hover,
+.dark .folio-branch-mark--draft.folio-branch-mark--note:hover {
+  background-color: var(--note-hl-bg-hover-dark, var(--note-hl-bg-hover, rgba(254, 243, 199, 0.34)));
+}
+
+/* Gentle pulse highlight when jumping back from Notes into a chat passage */
+@keyframes folio-highlight-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.58);
+  }
+  35% {
+    box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.28);
+  }
+  70% {
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.14);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+  }
+}
+
+.folio-highlight-pulse {
+  animation: folio-highlight-pulse 1.5s ease-out 1;
+  border-radius: 4px;
+}
+
+/* Auto-resizing frameless textarea for Notes */
+.notion-textarea {
+  background: transparent;
+  border: none;
+  outline: none;
+  resize: none;
+  width: 100%;
+  overflow: hidden;
+}
+
+.notion-textarea:focus {
+  outline: none;
+  box-shadow: none;
 }
 
 @keyframes folio-caret-blink {

@@ -1,14 +1,25 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Bookmark,
   Columns2,
   GitBranch,
   GitMerge,
   MessageSquareText,
   PanelsTopLeft,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { WorkspaceViewMode } from '../types/chat';
+import {
+  createDefaultColorPrefs,
+  darkenHex,
+  DEFAULT_HIGHLIGHT_COLOR,
+  getQuickFiveColors,
+  hexToRgba,
+  normalizeHexColor,
+  type BranchColorPrefs,
+} from '../utils/branchColors';
 import type { TextBranchHighlight } from '../utils/branchHighlights';
 
 export interface ActiveHighlightPopoverState {
@@ -17,17 +28,24 @@ export interface ActiveHighlightPopoverState {
   left: number;
 }
 
-interface BranchHighlightPopoverProps {
+export interface BranchHighlightPopoverProps {
   state: ActiveHighlightPopoverState | null;
   viewMode: WorkspaceViewMode;
   onClose: () => void;
   onOpenBranch: (branchNodeId: string, targetMode?: 'chat' | 'split' | 'columns') => void;
   onFocusQueuedItem: (queuedItemId: string) => void;
+  colorPrefs?: BranchColorPrefs;
+  onUpdateNoteHighlight?: (
+    highlightId: string,
+    patch: { color?: string; note?: string }
+  ) => void;
+  onDeleteNoteHighlight?: (highlightId: string) => void;
+  onOpenNoteInNotes?: (highlightId: string) => void;
 }
 
 /**
- * Compact floating picker shown when clicking a highlighted text passage
- * that is linked to multiple branches and/or queued ("Vorgemerkt") items.
+ * Compact floating picker & inline editor shown when clicking a highlighted text passage
+ * that is linked to note highlights, branches, and/or queued ("Vorgemerkt") items.
  */
 export function BranchHighlightPopover({
   state,
@@ -35,8 +53,44 @@ export function BranchHighlightPopover({
   onClose,
   onOpenBranch,
   onFocusQueuedItem,
+  colorPrefs,
+  onUpdateNoteHighlight,
+  onDeleteNoteHighlight,
+  onOpenNoteInNotes,
 }: BranchHighlightPopoverProps) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [localColors, setLocalColors] = useState<Record<string, string>>({});
+  const [localNotes, setLocalNotes] = useState<Record<string, string>>({});
+
+  const effectiveColorPrefs = useMemo(
+    () => colorPrefs ?? createDefaultColorPrefs(),
+    [colorPrefs]
+  );
+
+  const quickColors = useMemo(() => {
+    const colors = getQuickFiveColors(effectiveColorPrefs);
+    return colors.length > 0 ? colors : [DEFAULT_HIGHLIGHT_COLOR];
+  }, [effectiveColorPrefs]);
+
+  // Sync local color & note state whenever the opened popover target changes
+  useEffect(() => {
+    if (!state) {
+      setLocalColors({});
+      setLocalNotes({});
+      return;
+    }
+    const nextColors: Record<string, string> = {};
+    const nextNotes: Record<string, string> = {};
+    for (const item of state.highlights) {
+      if (item.kind === 'note') {
+        const hlId = item.noteHighlightId ?? item.id;
+        nextColors[hlId] = normalizeHexColor(item.color ?? DEFAULT_HIGHLIGHT_COLOR);
+        nextNotes[hlId] = item.noteComment ?? '';
+      }
+    }
+    setLocalColors(nextColors);
+    setLocalNotes(nextNotes);
+  }, [state]);
 
   useEffect(() => {
     if (!state) return;
@@ -64,31 +118,48 @@ export function BranchHighlightPopover({
 
   if (!state || state.highlights.length === 0) return null;
 
+  const noteCount = state.highlights.filter((h) => h.kind === 'note').length;
+  const otherCount = state.highlights.length - noteCount;
+  const hasNotes = noteCount > 0;
+
+  let headerTitle: string;
+  if (noteCount > 0 && otherCount === 0) {
+    headerTitle = noteCount === 1 ? 'Markierung' : `Markierungen (${noteCount})`;
+  } else if (noteCount > 0 && otherCount > 0) {
+    headerTitle = `Markierungen & Branches (${state.highlights.length})`;
+  } else {
+    headerTitle = `Verknüpfte Branches (${state.highlights.length})`;
+  }
+
+  const halfWidth = hasNotes ? 184 : 156;
   const clampedLeft = Math.max(
-    156,
-    Math.min(window.innerWidth - 156, state.left)
+    halfWidth,
+    Math.min(window.innerWidth - halfWidth, state.left)
   );
-  const openBelow = state.top < 170;
+  const openBelowThreshold = hasNotes ? 260 : 170;
+  const openBelow = state.top < openBelowThreshold;
   const clampedTop = openBelow
-    ? Math.min(window.innerHeight - 160, state.top + 28)
+    ? Math.min(window.innerHeight - (hasNotes ? 240 : 160), state.top + 28)
     : Math.max(64, state.top - 8);
 
   return (
     <div
       ref={popoverRef}
       role="dialog"
-      aria-label="Verknüpfte Branches auswählen"
+      aria-label={headerTitle}
       data-testid="branch-highlight-popover"
       style={{
         top: `${clampedTop}px`,
         left: `${clampedLeft}px`,
         transform: openBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
       }}
-      className="fixed z-50 w-[min(320px,calc(100vw-24px))] rounded-xl border border-slate-200 dark:border-slate-700 bg-white/98 dark:bg-[#161C29]/98 backdrop-blur-md shadow-2xl overflow-hidden"
+      className={`fixed z-50 ${
+        hasNotes ? 'w-[min(360px,calc(100vw-24px))]' : 'w-[min(320px,calc(100vw-24px))]'
+      } rounded-xl border border-slate-200 dark:border-slate-700 bg-white/98 dark:bg-[#161C29]/98 backdrop-blur-md shadow-2xl overflow-hidden`}
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-100 dark:border-slate-800">
         <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-          Verknüpfte Branches ({state.highlights.length})
+          {headerTitle}
         </span>
         <button
           type="button"
@@ -100,8 +171,130 @@ export function BranchHighlightPopover({
         </button>
       </div>
 
-      <div className="p-1.5 space-y-1 max-h-60 overflow-y-auto">
+      <div className="p-2 space-y-2 max-h-[420px] overflow-y-auto">
         {state.highlights.map((item) => {
+          if (item.kind === 'note') {
+            const hlId = item.noteHighlightId ?? item.id;
+            const activeColor = normalizeHexColor(
+              localColors[hlId] ?? item.color ?? DEFAULT_HIGHLIGHT_COLOR
+            );
+            const noteValue = localNotes[hlId] ?? item.noteComment ?? '';
+            const quotePreview = item.quote.trim() || item.label;
+
+            return (
+              <div
+                key={item.id}
+                data-testid={`note-highlight-card-${hlId}`}
+                className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/60 dark:bg-slate-900/50 p-2.5 space-y-2"
+              >
+                {/* Quote excerpt with emoji and colored accent */}
+                <div
+                  className="flex items-start gap-2 rounded-md border-l-[3px] px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-100"
+                  style={{
+                    borderLeftColor: darkenHex(activeColor, 0.72),
+                    backgroundColor: hexToRgba(activeColor, 0.24),
+                  }}
+                >
+                  <span className="text-sm leading-4 shrink-0 select-none" aria-hidden="true">
+                    {item.noteEmoji || '💡'}
+                  </span>
+                  <p className="flex-1 min-w-0 line-clamp-3 leading-relaxed">
+                    „{quotePreview}“
+                  </p>
+                </div>
+
+                {/* 5 Quick colors */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    Farbe
+                  </span>
+                  <div className="inline-flex items-center gap-1.5" role="group" aria-label="Markierungsfarbe ändern">
+                    {quickColors.map((hex) => {
+                      const normalized = normalizeHexColor(hex);
+                      const isSelected = normalized === activeColor;
+                      return (
+                        <button
+                          key={normalized}
+                          type="button"
+                          onClick={() => {
+                            setLocalColors((prev) => ({ ...prev, [hlId]: normalized }));
+                            onUpdateNoteHighlight?.(hlId, { color: normalized });
+                          }}
+                          title={`Farbe ${normalized}`}
+                          aria-label={`Farbe ${normalized}`}
+                          aria-pressed={isSelected}
+                          style={{
+                            backgroundColor: normalized,
+                            borderColor: darkenHex(normalized, 0.72),
+                          }}
+                          className={`h-4.5 w-4.5 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
+                            isSelected
+                              ? 'ring-2 ring-blue-500 ring-offset-1 ring-offset-white dark:ring-offset-[#161C29] scale-105'
+                              : ''
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Inline note textarea */}
+                <div>
+                  <textarea
+                    rows={2}
+                    value={noteValue}
+                    placeholder="Notiz zu dieser Markierung…"
+                    aria-label="Notiz zu dieser Markierung"
+                    onChange={(e) => {
+                      const nextNote = e.target.value;
+                      setLocalNotes((prev) => ({ ...prev, [hlId]: nextNote }));
+                      onUpdateNoteHighlight?.(hlId, { note: nextNote });
+                    }}
+                    onBlur={() => {
+                      onUpdateNoteHighlight?.(hlId, { note: noteValue });
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onUpdateNoteHighlight?.(hlId, { note: noteValue });
+                        onClose();
+                      }
+                    }}
+                    className="w-full resize-none rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+
+                {/* Actions */}
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenNoteInNotes?.(hlId);
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition-colors cursor-pointer"
+                  >
+                    <span>In Notes öffnen</span>
+                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteNoteHighlight?.(hlId);
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                    <span>Markierung entfernen</span>
+                  </button>
+                </div>
+              </div>
+            );
+          }
+
           if (item.kind === 'queued' && item.queuedItemId) {
             return (
               <button

@@ -18,9 +18,28 @@ export type IntelligencePresetId =
 
 export type ContextMode = 'compact' | 'full';
 
-export type WorkspaceViewMode = 'chat' | 'columns' | 'split' | 'graph';
+export type WorkspaceViewMode = 'chat' | 'columns' | 'split' | 'graph' | 'notes';
 
 export type TreeOrientation = 'vertical' | 'horizontal';
+
+export type TreeLayoutStyle = 'spine' | 'symmetric' | 'column';
+
+export type TreePositionMarkerStyle = 'badges' | 'radar';
+
+export interface ActiveViewportMarker {
+  /** Node ID currently visible in the chat/column viewport */
+  nodeId: string;
+  /** Column root ID (in Spalten) or 'main' (in Flow/Split) */
+  windowId: string;
+  /** 1-based zero-padded column badge (e.g. "01", "02") in Spalten */
+  windowNumber?: string;
+  /** Window/branch display label */
+  windowLabel?: string;
+  /** True for the currently focused window/view */
+  isFocused: boolean;
+  /** Accent hex color for this viewport marker */
+  color: string;
+}
 
 export interface DraftBranchState {
   parentId: string;
@@ -41,7 +60,7 @@ export interface QueuedBranchItem {
   id: string;
   conversationId: string;
   parentNodeId: string;
-  sourceQuote: string;
+  sourceQuote?: string;
   prompt: string;
   includeSummary: boolean;
   createdAt: number;
@@ -82,6 +101,37 @@ export interface ChatNode {
   feedback?: 'good' | 'bad';
 }
 
+export interface HighlightAnchor {
+  exact: string;
+  prefix?: string;
+  suffix?: string;
+  occurrenceIndex?: number;
+}
+
+export interface ChatNoteHighlight {
+  id: string;
+  nodeId: string;
+  quote: string;
+  anchor?: HighlightAnchor;
+  color: string;
+  emoji: string;
+  note: string;
+  sourceBranchLabel?: string;
+  orphaned?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type NoteDocumentBlock =
+  | { id: string; type: 'thought'; content: string }
+  | { id: string; type: 'callout'; highlightId: string };
+
+export interface ConversationNotes {
+  docTitle: string;
+  highlights: ChatNoteHighlight[];
+  blocks: NoteDocumentBlock[];
+}
+
 export interface Conversation {
   id: string;
   title: string;
@@ -99,6 +149,8 @@ export interface Conversation {
   linkedGeminiChatIds?: string[];
   /** Whether this conversation is pinned at the top of the sidebar */
   pinned?: boolean;
+  /** Optional highlights and structured notes document for this conversation */
+  notes?: ConversationNotes;
 }
 
 export interface IntelligencePreset {
