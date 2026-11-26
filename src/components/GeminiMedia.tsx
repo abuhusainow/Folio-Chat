@@ -19,7 +19,7 @@ import { fetchMediaViaExtension, isExtensionMode, requestGeminiSync } from '../e
 import { useMessageGeminiChatId } from './GeminiChatContext';
 
 const GOOGLE_AUTH_MEDIA_RE =
-  /^https?:\/\/([^/]+\.)?(googleusercontent\.com|usercontent\.google\.com|google\.com|gstatic\.com)\//i;
+  /^https?:\/\/([^/]+\.)?(googleusercontent\.com|usercontent\.google\.com|usercontent\.goog|ggpht\.com|google\.com|gstatic\.com)\//i;
 
 function needsExtensionMediaProxy(src: string): boolean {
   if (!src || src.startsWith('data:')) return false;
@@ -184,8 +184,11 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
       } else {
         setResolvedSrc(rawSrc);
         setFailed(true);
-        // For stale/revoked blob: URLs from earlier syncs, ask Gemini content script to re-capture & sync
-        if (rawSrc.startsWith('blob:') && isExtensionMode()) {
+        // For stale/revoked blob: URLs or expired signed Google media URLs, ask Gemini content script to re-sync fresh URLs
+        if (
+          isExtensionMode() &&
+          (rawSrc.startsWith('blob:') || GOOGLE_AUTH_MEDIA_RE.test(rawSrc))
+        ) {
           requestGeminiSync();
         }
       }

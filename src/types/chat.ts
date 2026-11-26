@@ -115,6 +115,7 @@ export interface ChatNoteHighlight {
   anchor?: HighlightAnchor;
   color: string;
   emoji: string;
+  title?: string;
   note: string;
   sourceBranchLabel?: string;
   orphaned?: boolean;

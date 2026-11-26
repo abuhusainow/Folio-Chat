@@ -158,6 +158,28 @@ async function buildExtension() {
     minify: true,
   });
 
+  // 1c. Bundle SCF preview MAIN-world capture hook (for *.scf.usercontent.goog / *.usercontent.goog subframes)
+  await esbuild.build({
+    entryPoints: [path.resolve(rootDir, 'src/extension/scfCaptureMain.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['chrome114'],
+    outfile: path.resolve(distDir, 'scfCaptureMain.js'),
+    minify: true,
+  });
+
+  // 1d. Bundle SCF preview isolated-world capture script (all_frames + match_origin_as_fallback)
+  await esbuild.build({
+    entryPoints: [path.resolve(rootDir, 'src/extension/scfCapture.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['chrome114'],
+    outfile: path.resolve(distDir, 'scfCapture.js'),
+    minify: true,
+  });
+
   // 2. Bundle MV3 background service worker
   await esbuild.build({
     entryPoints: [path.resolve(rootDir, 'src/extension/background.ts')],

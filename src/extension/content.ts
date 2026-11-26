@@ -6,7 +6,7 @@ import {
   collectLinkedGeminiChatIds,
   extractGeminiChatId,
 } from '../utils/geminiSync';
-import { computePortalGeometry } from '../utils/portalGeometry';
+import { computePortalClipInset, computePortalGeometry } from '../utils/portalGeometry';
 import {
   formatShortcut,
   getDefaultShortcuts,
@@ -37,6 +37,7 @@ import {
   openCanvasEntryChip,
   pinGeminiChatById,
   recoverBlobMediaDataUrl,
+  registerCapturedScfHtml,
   renameGeminiChatById,
   scrapeCurrentGeminiChat,
   scrapeGeminiUiState,
@@ -63,7 +64,9 @@ import {
 const BUTTON_ID = 'folio-chat-gemini-toggle-btn';
 const OVERLAY_ID = 'folio-chat-overlay-container';
 const IFRAME_ID = 'folio-chat-overlay-iframe';
-const PORTAL_LAYER_ID = 'folio-native-portal-layer';
+const ELEVATED_IFRAME_CLASS = 'folio-elevated-portal-iframe';
+const ELEVATED_FULLSCREEN_CLASS = 'folio-elevated-portal-fullscreen';
+const ELEVATED_ANCESTOR_CLASS = 'folio-elevated-portal-ancestor';
 
 let overlayOpen = false;
 let iframeReady = false;
@@ -72,41 +75,168 @@ let cancelActiveObserver: (() => void) | null = null;
 let cachedConversations: Conversation[] = [];
 let deleteQueueChain: Promise<void> = Promise.resolve();
 
-interface NativePortalEntry {
-  clipEl: HTMLDivElement;
-  iframeEl: HTMLIFrameElement;
-  frameUrl: string;
-  reloadKey: number;
+interface SavedIframeInlineStyle {
+  left: string;
+  top: string;
+  width: string;
+  height: string;
+  clipPath: string;
 }
-const nativePortals = new Map<string, NativePortalEntry>();
 
-function ensurePortalLayer(): HTMLDivElement {
-  let layer = document.getElementById(PORTAL_LAYER_ID) as HTMLDivElement | null;
-  if (!layer) {
-    layer = document.createElement('div');
-    layer.id = PORTAL_LAYER_ID;
-    if (!overlayOpen) {
-      layer.classList.add('folio-portal-hidden');
-    }
-    document.documentElement.appendChild(layer);
+interface ElevatedPortalEntry {
+  iframeEl: HTMLIFrameElement;
+  ancestors: HTMLElement[];
+  savedStyle: SavedIframeInlineStyle;
+  frameUrl: string;
+  active: boolean;
+}
+
+const elevatedPortals = new Map<string, ElevatedPortalEntry>();
+const elevatedAncestorRefCounts = new WeakMap<HTMLElement, number>();
+
+function isScfBootstrapUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host.endsWith('.scf.usercontent.goog') || host.endsWith('.usercontent.goog');
+  } catch {
+    return false;
   }
-  return layer;
+}
+
+function normalizeUrlOrigin(url: string): string {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function collectLiveGeminiIframes(): HTMLIFrameElement[] {
+  const results: HTMLIFrameElement[] = [];
+  const overlayContainer = document.getElementById(OVERLAY_ID);
+  const visited = new Set<Node>();
+
+  const walk = (root: ParentNode) => {
+    if (visited.has(root)) return;
+    visited.add(root);
+    const children = root instanceof Document ? [root.documentElement] : Array.from(root.children);
+    for (const child of children) {
+      if (!child || child === overlayContainer) continue;
+      if (child.tagName === 'IFRAME' && child.id !== IFRAME_ID) {
+        results.push(child as HTMLIFrameElement);
+      }
+      const shadow = (child as HTMLElement).shadowRoot;
+      if (shadow) walk(shadow);
+      if (child.children.length > 0) walk(child);
+    }
+  };
+
+  walk(document);
+  return results;
+}
+
+function findLiveGeminiIframeForUrl(
+  frameUrl: string,
+  portalId: string
+): HTMLIFrameElement | null {
+  const targetOrigin = normalizeUrlOrigin(frameUrl);
+  const inUseByOther = new Set<HTMLIFrameElement>();
+  for (const [id, entry] of elevatedPortals) {
+    if (id !== portalId && entry.active) {
+      inUseByOther.add(entry.iframeEl);
+    }
+  }
+
+  const iframes = collectLiveGeminiIframes();
+  // 1. Exact src match
+  for (const frame of iframes) {
+    if (inUseByOther.has(frame)) continue;
+    const rawSrc = (frame.getAttribute('src') ?? '').trim();
+    if (rawSrc === frameUrl || frame.src === frameUrl) {
+      return frame;
+    }
+  }
+  // 2. Same unique scf.usercontent.goog / usercontent.goog origin match
+  if (targetOrigin && isScfBootstrapUrl(frameUrl)) {
+    for (const frame of iframes) {
+      if (inUseByOther.has(frame)) continue;
+      const rawSrc = (frame.getAttribute('src') ?? '').trim();
+      if (rawSrc && normalizeUrlOrigin(rawSrc) === targetOrigin) {
+        return frame;
+      }
+    }
+  }
+  // 3. Ancestor stamped with data-folio-frame-url
+  for (const frame of iframes) {
+    if (inUseByOther.has(frame)) continue;
+    const taggedHost = frame.closest?.('[data-folio-frame-url]');
+    const taggedUrl = taggedHost?.getAttribute('data-folio-frame-url')?.trim();
+    if (
+      taggedUrl &&
+      (taggedUrl === frameUrl ||
+        (targetOrigin && normalizeUrlOrigin(taggedUrl) === targetOrigin))
+    ) {
+      return frame;
+    }
+  }
+  return null;
+}
+
+function releaseElevatedEntry(entry: ElevatedPortalEntry): void {
+  if (!entry.active) return;
+  entry.active = false;
+  entry.iframeEl.classList.remove(ELEVATED_IFRAME_CLASS, ELEVATED_FULLSCREEN_CLASS);
+  entry.iframeEl.style.left = entry.savedStyle.left;
+  entry.iframeEl.style.top = entry.savedStyle.top;
+  entry.iframeEl.style.width = entry.savedStyle.width;
+  entry.iframeEl.style.height = entry.savedStyle.height;
+  entry.iframeEl.style.clipPath = entry.savedStyle.clipPath;
+
+  for (const anc of entry.ancestors) {
+    const nextCount = (elevatedAncestorRefCounts.get(anc) ?? 1) - 1;
+    if (nextCount <= 0) {
+      elevatedAncestorRefCounts.delete(anc);
+      anc.classList.remove(ELEVATED_ANCESTOR_CLASS);
+    } else {
+      elevatedAncestorRefCounts.set(anc, nextCount);
+    }
+  }
+  entry.ancestors = [];
+}
+
+function releaseAllElevatedPortals(): void {
+  for (const entry of elevatedPortals.values()) {
+    releaseElevatedEntry(entry);
+  }
+}
+
+function notifyPortalStatus(portalId: string, attached: boolean): void {
+  const iframe = getIframe();
+  if (!iframe?.contentWindow || !iframeReady) return;
+  iframe.contentWindow.postMessage(
+    {
+      source: 'folio-portal-host',
+      type: 'FOLIO_PORTAL_STATUS',
+      portalId,
+      attached,
+    },
+    extensionOrigin || '*'
+  );
 }
 
 function updatePortalLayerVisibility(): void {
-  const layer = document.getElementById(PORTAL_LAYER_ID);
-  if (!layer) return;
-  if (overlayOpen) {
-    layer.classList.remove('folio-portal-hidden');
-  } else {
-    layer.classList.add('folio-portal-hidden');
+  if (!overlayOpen) {
+    releaseAllElevatedPortals();
   }
 }
 
 function syncNativePortal(
   msg: Extract<FolioToContentMessage, { type: 'FOLIO_PORTAL_SYNC' }>
 ): void {
-  if (!/^https?:\/\//i.test(msg.frameUrl)) return;
+  if (!/^https?:\/\//i.test(msg.frameUrl)) {
+    notifyPortalStatus(msg.portalId, false);
+    return;
+  }
 
   const overlayIframe = getIframe();
   const overlayRect = overlayIframe?.getBoundingClientRect();
@@ -121,77 +251,144 @@ function syncNativePortal(
     overlayOffset
   );
 
-  const existing = nativePortals.get(msg.portalId);
+  const existing = elevatedPortals.get(msg.portalId);
   if (!overlayOpen || !geom.visible) {
     if (existing) {
-      existing.clipEl.style.display = 'none';
+      releaseElevatedEntry(existing);
     }
     return;
   }
 
-  const layer = ensurePortalLayer();
-  let entry = existing;
-  const nextReloadKey = msg.reloadKey ?? 0;
+  // Locate Gemini's REAL live <web-preview> iframe (NEVER spawn a blank clone iframe!)
+  let targetIframe: HTMLIFrameElement | null =
+    existing && existing.iframeEl.isConnected && existing.frameUrl === msg.frameUrl
+      ? existing.iframeEl
+      : null;
 
-  if (!entry) {
-    const clipEl = document.createElement('div');
-    clipEl.className = 'folio-portal-clip';
-    clipEl.setAttribute('data-folio-portal-id', msg.portalId);
-
-    const iframeEl = document.createElement('iframe');
-    iframeEl.className = 'folio-portal-iframe';
-    iframeEl.title = msg.title || 'Interaktive Gemini-Vorschau';
-    iframeEl.referrerPolicy = 'strict-origin-when-cross-origin';
-    iframeEl.setAttribute(
-      'sandbox',
-      'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads'
-    );
-    iframeEl.src = msg.frameUrl;
-
-    clipEl.appendChild(iframeEl);
-    layer.appendChild(clipEl);
-    entry = {
-      clipEl,
-      iframeEl,
-      frameUrl: msg.frameUrl,
-      reloadKey: nextReloadKey,
-    };
-    nativePortals.set(msg.portalId, entry);
-  } else if (entry.frameUrl !== msg.frameUrl || entry.reloadKey !== nextReloadKey) {
-    entry.frameUrl = msg.frameUrl;
-    entry.reloadKey = nextReloadKey;
-    entry.iframeEl.title = msg.title || 'Interaktive Gemini-Vorschau';
-    if (entry.iframeEl.src === msg.frameUrl) {
-      const targetEntry = entry;
-      targetEntry.iframeEl.src = 'about:blank';
-      window.setTimeout(() => {
-        if (nativePortals.get(msg.portalId) === targetEntry) {
-          targetEntry.iframeEl.src = msg.frameUrl;
-        }
-      }, 20);
-    } else {
-      entry.iframeEl.src = msg.frameUrl;
+  if (!targetIframe) {
+    if (existing) {
+      releaseElevatedEntry(existing);
+      elevatedPortals.delete(msg.portalId);
     }
+    targetIframe = findLiveGeminiIframeForUrl(msg.frameUrl, msg.portalId);
   }
 
-  entry.clipEl.style.display = 'block';
-  entry.clipEl.style.left = `${geom.clipLeft}px`;
-  entry.clipEl.style.top = `${geom.clipTop}px`;
-  entry.clipEl.style.width = `${geom.clipWidth}px`;
-  entry.clipEl.style.height = `${geom.clipHeight}px`;
-  entry.clipEl.style.zIndex = msg.fullscreen ? '2147483647' : '2147483645';
+  if (!targetIframe || !targetIframe.isConnected) {
+    notifyPortalStatus(msg.portalId, false);
+    return;
+  }
 
-  entry.iframeEl.style.left = `${geom.iframeLeft}px`;
-  entry.iframeEl.style.top = `${geom.iframeTop}px`;
-  entry.iframeEl.style.width = `${geom.iframeWidth}px`;
-  entry.iframeEl.style.height = `${geom.iframeHeight}px`;
+  let entry = elevatedPortals.get(msg.portalId);
+  if (!entry || entry.iframeEl !== targetIframe) {
+    entry = {
+      iframeEl: targetIframe,
+      ancestors: [],
+      savedStyle: {
+        left: targetIframe.style.left,
+        top: targetIframe.style.top,
+        width: targetIframe.style.width,
+        height: targetIframe.style.height,
+        clipPath: targetIframe.style.clipPath,
+      },
+      frameUrl: msg.frameUrl,
+      active: false,
+    };
+    elevatedPortals.set(msg.portalId, entry);
+  }
+
+  if (!entry.active) {
+    entry.savedStyle = {
+      left: targetIframe.style.left,
+      top: targetIframe.style.top,
+      width: targetIframe.style.width,
+      height: targetIframe.style.height,
+      clipPath: targetIframe.style.clipPath,
+    };
+    const ancestors: HTMLElement[] = [];
+    let curr: Node | null = targetIframe.parentNode;
+    while (curr && curr !== document.documentElement && curr !== document) {
+      if (curr instanceof HTMLElement) {
+        ancestors.push(curr);
+        const count = elevatedAncestorRefCounts.get(curr) ?? 0;
+        elevatedAncestorRefCounts.set(curr, count + 1);
+        curr.classList.add(ELEVATED_ANCESTOR_CLASS);
+      }
+      curr =
+        curr.parentNode ??
+        (curr instanceof ShadowRoot ? curr.host : null);
+    }
+    entry.ancestors = ancestors;
+    entry.active = true;
+    targetIframe.classList.add(ELEVATED_IFRAME_CLASS);
+  }
+
+  const placement = computePortalClipInset(geom);
+  targetIframe.classList.toggle(ELEVATED_FULLSCREEN_CLASS, Boolean(msg.fullscreen));
+  targetIframe.style.left = `${placement.absLeft}px`;
+  targetIframe.style.top = `${placement.absTop}px`;
+  targetIframe.style.width = `${geom.iframeWidth}px`;
+  targetIframe.style.height = `${geom.iframeHeight}px`;
+  targetIframe.style.clipPath = `inset(${placement.clipInset.top}px ${placement.clipInset.right}px ${placement.clipInset.bottom}px ${placement.clipInset.left}px)`;
+
+  notifyPortalStatus(msg.portalId, true);
+}
+
+const GOOGLE_AUTH_MEDIA_URL_RE =
+  /^https?:\/\/([^/]+\.)?(googleusercontent\.com|usercontent\.google\.com|usercontent\.goog|ggpht\.com|google\.com|gstatic\.com)\//i;
+const MEDIA_RESYNC_COOLDOWN_MS = 3000;
+const lastMediaResyncByChat = new Map<string, number>();
+const inflightMediaNavResyncByChat = new Map<string, Promise<void>>();
+
+async function triggerMediaResyncForChat(
+  targetGeminiChatId: string | null | undefined,
+  forceRefresh: boolean
+): Promise<boolean> {
+  const currentId = extractGeminiChatId(window.location.href);
+
+  // 1. Already viewing the target Gemini chat -> deduplicated live DOM resync
+  if (targetGeminiChatId && currentId === targetGeminiChatId) {
+    const now = Date.now();
+    const last = lastMediaResyncByChat.get(targetGeminiChatId) ?? 0;
+    if (forceRefresh || now - last >= MEDIA_RESYNC_COOLDOWN_MS) {
+      lastMediaResyncByChat.set(targetGeminiChatId, now);
+      syncScrapedChatWithMiniAppHydration(true);
+    }
+    return true;
+  }
+
+  // 2. Explicit "Neu laden" on a different Gemini chat -> SPA-navigate, wait for images, resync
+  if (
+    forceRefresh &&
+    targetGeminiChatId &&
+    currentId !== targetGeminiChatId &&
+    !cancelActiveObserver
+  ) {
+    let inflight = inflightMediaNavResyncByChat.get(targetGeminiChatId);
+    if (!inflight) {
+      inflight = (async () => {
+        try {
+          await navigateToGeminiChatSPA(targetGeminiChatId);
+          await new Promise((r) => setTimeout(r, 500));
+          lastMediaResyncByChat.set(targetGeminiChatId, Date.now());
+          syncScrapedChatWithMiniAppHydration(true);
+        } finally {
+          inflightMediaNavResyncByChat.delete(targetGeminiChatId);
+        }
+      })();
+      inflightMediaNavResyncByChat.set(targetGeminiChatId, inflight);
+    }
+    await inflight;
+    return true;
+  }
+
+  return false;
 }
 
 function removeNativePortal(portalId: string): void {
-  const entry = nativePortals.get(portalId);
+  const entry = elevatedPortals.get(portalId);
   if (!entry) return;
-  entry.clipEl.remove();
-  nativePortals.delete(portalId);
+  releaseElevatedEntry(entry);
+  elevatedPortals.delete(portalId);
 }
 
 const chromeApi = getChromeApi();
@@ -247,7 +444,31 @@ function ensureOverlayMounted(): HTMLDivElement {
   return container;
 }
 
+function requestScfFrameCapture(): void {
+  try {
+    chromeApi?.runtime?.sendMessage?.({ type: 'FOLIO_REQUEST_SCF_CAPTURE' }, () => {
+      void chromeApi?.runtime?.lastError;
+    });
+  } catch {
+    // Ignore extension context errors
+  }
+}
+
+let scfSyncDebounceTimer: number | null = null;
+function scheduleScfCapturedSync(): void {
+  if (scfSyncDebounceTimer !== null) return;
+  scfSyncDebounceTimer = window.setTimeout(() => {
+    scfSyncDebounceTimer = null;
+    if (!cancelActiveObserver) {
+      syncScrapedChatWithMiniAppHydration(false);
+    }
+  }, 120);
+}
+
 function syncScrapedChatWithMiniAppHydration(force = false): void {
+  if (force) {
+    requestScfFrameCapture();
+  }
   const scraped = scrapeCurrentGeminiChat();
   sendToFolioUI({
     source: 'folio-content',
@@ -1223,6 +1444,7 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
             type: 'GEMINI_MEDIA_RESULT',
             requestId,
             url,
+            resyncTriggered: hydrated || undefined,
             error: hydrated
               ? 'Bild neu synchronisiert.'
               : 'Temporäre Blob-URL abgelaufen — bitte Chat neu synchronisieren.',
@@ -1236,7 +1458,7 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
             { type: 'FOLIO_FETCH_MEDIA', url },
             (rawResp: unknown) => {
               const resp = rawResp as
-                | { ok?: boolean; dataUrl?: string; mimeType?: string; error?: string }
+                | { ok?: boolean; dataUrl?: string; mimeType?: string; error?: string; status?: number }
                 | undefined;
               if (resp?.ok && resp.dataUrl) {
                 sendToFolioUI({
@@ -1246,6 +1468,7 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
                   url,
                   dataUrl: resp.dataUrl,
                   mimeType: resp.mimeType,
+                  status: resp.status,
                 });
               } else {
                 // Fallback: try capturing live pixels if this exact image is already decoded in Gemini DOM
@@ -1260,12 +1483,31 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
                     dataUrl: fallbackCanvas,
                     mimeType: mimeMatch?.[1] || 'image/webp',
                   });
+                } else if (GOOGLE_AUTH_MEDIA_URL_RE.test(url)) {
+                  // Self-heal expired signed Google URLs by re-syncing fresh URLs from live Gemini DOM
+                  void triggerMediaResyncForChat(
+                    msg.targetGeminiChatId,
+                    Boolean(msg.forceRefresh)
+                  ).then((resyncTriggered) => {
+                    sendToFolioUI({
+                      source: 'folio-content',
+                      type: 'GEMINI_MEDIA_RESULT',
+                      requestId,
+                      url,
+                      status: resp?.status,
+                      resyncTriggered: resyncTriggered || undefined,
+                      error: resyncTriggered
+                        ? 'Bild-URL wird aus Gemini aktualisiert…'
+                        : resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
+                    });
+                  });
                 } else {
                   sendToFolioUI({
                     source: 'folio-content',
                     type: 'GEMINI_MEDIA_RESULT',
                     requestId,
                     url,
+                    status: resp?.status,
                     error: resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
                   });
                 }
@@ -1352,13 +1594,41 @@ window.addEventListener('message', (event) => {
   void handleFolioMessage(data as FolioToContentMessage);
 });
 
-// Listen for toolbar icon toggle and Drive Sync broadcasts from background service worker
-chromeApi?.runtime?.onMessage?.addListener((rawMsg) => {
-  const msg = rawMsg as ({ type?: string } | BackgroundDriveSyncBroadcast) | null;
+// Listen for toolbar icon toggle, SCF HTML captures, and Drive Sync broadcasts from background service worker
+chromeApi?.runtime?.onMessage?.addListener((rawMsg, _sender, sendResponse) => {
+  const msg = rawMsg as
+    | {
+        type?: string;
+        scfOrigin?: string;
+        frameUrl?: string;
+        html?: string;
+        title?: string;
+        source?: string;
+      }
+    | BackgroundDriveSyncBroadcast
+    | null;
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'FOLIO_TOGGLE_OVERLAY') {
     setOverlayOpen(!overlayOpen, true);
     return;
+  }
+  if (
+    msg.type === 'FOLIO_SCF_HTML_CAPTURED' &&
+    typeof msg.html === 'string' &&
+    typeof msg.scfOrigin === 'string'
+  ) {
+    const updated = registerCapturedScfHtml({
+      scfOrigin: msg.scfOrigin,
+      frameUrl: typeof msg.frameUrl === 'string' ? msg.frameUrl : undefined,
+      html: msg.html,
+      title: typeof msg.title === 'string' ? msg.title : undefined,
+      source: typeof msg.source === 'string' ? msg.source : undefined,
+    });
+    if (updated) {
+      scheduleScfCapturedSync();
+    }
+    sendResponse?.({ ok: true });
+    return false;
   }
   if (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && 'state' in msg && msg.state) {
     sendToFolioUI({

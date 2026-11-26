@@ -54,6 +54,7 @@ Von dieser Stelle aus kannst du für jede Richtung einen eigenen **Branch** öff
         id: 'n_b1_u',
         parentId: 'n_root_m1',
         role: 'user',
+        isBranchStart: true,
         branchLabel: 'Pendler-Kompass',
         content:
           'Lass uns Richtung 1 (Multimodaler Pendler-Kompass) vertiefen. Welche Kernfunktionen braucht die erste Version wirklich, um tägliche Nutzung zu erreichen?',
@@ -81,6 +82,7 @@ Sollen wir als Nächstes die **technische Datenanbindung (GTFS-RT)** oder das **
         id: 'n_b1_sub1_u',
         parentId: 'n_b1_m',
         role: 'user',
+        isBranchStart: true,
         branchLabel: 'GTFS-RT & Daten',
         content:
           'Zeig mir eine schlanke Architektur für die Echtzeit-ÖPNV-Daten (GTFS-RT + DELFI) und wie wir Latenz unter 200 ms halten.',
@@ -111,6 +113,7 @@ Sollen wir als Nächstes die **technische Datenanbindung (GTFS-RT)** oder das **
         id: 'n_b1_sub2_u',
         parentId: 'n_b1_m',
         role: 'user',
+        isBranchStart: true,
         branchLabel: 'Monetarisierung',
         content:
           'Wie finanzieren wir den Pendler-Kompass nachhaltig, ohne die kostenlose Kernfunktion mit Werbung zu überladen?',
@@ -136,6 +139,7 @@ Sollen wir als Nächstes die **technische Datenanbindung (GTFS-RT)** oder das **
         id: 'n_b2_u',
         parentId: 'n_root_m1',
         role: 'user',
+        isBranchStart: true,
         branchLabel: 'B2B-Budget',
         content:
           'Wie sieht dagegen der Go-to-Market für Richtung 2 (B2B-Mobilitätsbudget) aus? Wer entscheidet im Mittelstand?',
@@ -162,6 +166,7 @@ Sollen wir als Nächstes die **technische Datenanbindung (GTFS-RT)** oder das **
         id: 'n_b3_u',
         parentId: 'n_root_m1',
         role: 'user',
+        isBranchStart: true,
         branchLabel: 'P2P-Carsharing',
         content:
           'Was sind die größten Risiken bei Richtung 3 (Nachbarschafts-Carsharing) in den ersten 6 Monaten?',

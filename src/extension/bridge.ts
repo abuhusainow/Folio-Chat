@@ -8,6 +8,11 @@ import {
 } from '../types/sync';
 import { getChromeApi, getDriveRedirectUrl } from './chromeApi';
 import {
+  deleteCachedMedia,
+  getCachedMedia,
+  setCachedMedia,
+} from '../utils/mediaCache';
+import {
   CHROME_STORAGE_KEYS,
   type BackgroundDriveSyncRequest,
   type BackgroundDriveSyncResponse,
@@ -290,8 +295,10 @@ const inflightMediaRequests = new Map<string, Promise<MediaCacheEntry | null>>()
 /**
  * Fetches authenticated Gemini/Google media (`blob:` from `gemini.google.com` or
  * cookie-gated `googleusercontent.com` / `google.com` AI images, GIFs, uploaded previews,
- * Veo videos, audio) via the content script + MV3 background service worker so media
- * never breaks with 403/CORP errors inside the `chrome-extension://` overlay iframe.
+ * Veo videos, audio) via:
+ *   1. In-memory cache
+ *   2. Persistent IndexedDB cache (`folio-media-cache-v1`) so expiring signed URLs stay visible days later
+ *   3. Content script + MV3 background service worker fetch (which also populates both caches)
  */
 export function fetchMediaViaExtension(
   url: string,
@@ -300,73 +307,94 @@ export function fetchMediaViaExtension(
   if (typeof window === 'undefined' || !url || url.startsWith('data:')) {
     return Promise.resolve(null);
   }
-  if (options?.forceRefresh) {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (forceRefresh) {
     mediaDataCache.delete(url);
+    void deleteCachedMedia(url);
   } else {
     const cached = mediaDataCache.get(url);
     if (cached) return Promise.resolve(cached);
   }
 
   const existingPromise = inflightMediaRequests.get(url);
-  if (existingPromise && !options?.forceRefresh) return existingPromise;
+  if (existingPromise && !forceRefresh) return existingPromise;
 
-  const promise = new Promise<MediaCacheEntry | null>((resolve) => {
-    const requestId = `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    let settled = false;
+  const rememberInMemory = (entry: MediaCacheEntry) => {
+    if (mediaDataCache.size >= 80) {
+      const firstKey = mediaDataCache.keys().next().value;
+      if (firstKey) mediaDataCache.delete(firstKey);
+    }
+    mediaDataCache.set(url, entry);
+  };
 
-    const cleanup = () => {
-      window.removeEventListener('message', onMessage);
-      window.clearTimeout(timeoutId);
-      if (inflightMediaRequests.get(url) === promise) {
-        inflightMediaRequests.delete(url);
+  const promise = (async (): Promise<MediaCacheEntry | null> => {
+    // 2. Check persistent IndexedDB cache before hitting the network / expired signed URL
+    if (!forceRefresh) {
+      const persisted = await getCachedMedia(url);
+      if (persisted?.dataUrl) {
+        rememberInMemory(persisted);
+        return persisted;
       }
-    };
+    }
 
-    const finish = (entry: MediaCacheEntry | null) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (entry) {
-        // Keep cache bounded (max 80 entries)
-        if (mediaDataCache.size >= 80) {
-          const firstKey = mediaDataCache.keys().next().value;
-          if (firstKey) mediaDataCache.delete(firstKey);
+    // 3. Fetch via content script + MV3 background service worker
+    return new Promise<MediaCacheEntry | null>((resolve) => {
+      const requestId = `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      let settled = false;
+
+      const cleanup = () => {
+        window.removeEventListener('message', onMessage);
+        window.clearTimeout(timeoutId);
+      };
+
+      const finish = (entry: MediaCacheEntry | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (entry) {
+          rememberInMemory(entry);
+          // Persist permanently in IndexedDB so expiring Google signed URLs survive browser restarts & days later
+          void setCachedMedia(url, entry);
         }
-        mediaDataCache.set(url, entry);
-      }
-      resolve(entry);
-    };
+        resolve(entry);
+      };
 
-    const onMessage = (event: MessageEvent) => {
-      const data = event.data as Partial<ContentToFolioMessage> | null;
-      if (
-        !data ||
-        data.source !== 'folio-content' ||
-        data.type !== 'GEMINI_MEDIA_RESULT' ||
-        data.requestId !== requestId
-      ) {
-        return;
-      }
-      if (data.dataUrl) {
-        finish({
-          dataUrl: data.dataUrl,
-          mimeType: data.mimeType || 'application/octet-stream',
-        });
-      } else {
-        finish(null);
-      }
-    };
+      const onMessage = (event: MessageEvent) => {
+        const data = event.data as Partial<ContentToFolioMessage> | null;
+        if (
+          !data ||
+          data.source !== 'folio-content' ||
+          data.type !== 'GEMINI_MEDIA_RESULT' ||
+          data.requestId !== requestId
+        ) {
+          return;
+        }
+        if (data.dataUrl) {
+          finish({
+            dataUrl: data.dataUrl,
+            mimeType: data.mimeType || 'application/octet-stream',
+          });
+        } else {
+          finish(null);
+        }
+      };
 
-    const timeoutId = window.setTimeout(() => finish(null), 15_000);
-    window.addEventListener('message', onMessage);
+      const timeoutId = window.setTimeout(() => finish(null), 15_000);
+      window.addEventListener('message', onMessage);
 
-    postToGeminiContent({
-      source: 'folio-ui',
-      type: 'FOLIO_FETCH_MEDIA',
-      requestId,
-      url,
-      targetGeminiChatId: options?.targetGeminiChatId ?? null,
+      postToGeminiContent({
+        source: 'folio-ui',
+        type: 'FOLIO_FETCH_MEDIA',
+        requestId,
+        url,
+        targetGeminiChatId: options?.targetGeminiChatId ?? null,
+        forceRefresh,
+      });
     });
+  })().finally(() => {
+    if (inflightMediaRequests.get(url) === promise) {
+      inflightMediaRequests.delete(url);
+    }
   });
 
   inflightMediaRequests.set(url, promise);

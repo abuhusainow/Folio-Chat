@@ -190,6 +190,7 @@ export type FolioToContentMessage =
       requestId: string;
       url: string;
       targetGeminiChatId?: string | null;
+      forceRefresh?: boolean;
     }
   | {
       source: 'folio-ui';
@@ -262,6 +263,8 @@ export type ContentToFolioMessage =
       dataUrl?: string;
       mimeType?: string;
       error?: string;
+      status?: number;
+      resyncTriggered?: boolean;
     }
   | {
       source: 'folio-content';

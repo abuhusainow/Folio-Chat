@@ -17,6 +17,7 @@ import {
 import { getChromeApi } from '../extension/chromeApi';
 import {
   isExtensionMode,
+  openGeminiChatInNativeUI,
   removeNativePortalFrame,
   requestGeminiSync,
   requestHydrateCanvasApp,
@@ -256,6 +257,19 @@ function computeAncestorScrollClipRect(el: HTMLElement): PortalClipRect | null {
   return clip;
 }
 
+const BLOCKING_OVERLAY_SELECTOR =
+  '[role="dialog"], [aria-modal="true"], [data-testid="floating-graph-window"], [data-selection-popover="true"], [role="menu"], [role="listbox"]';
+
+function isScfBootstrapFrameUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host.endsWith('.scf.usercontent.goog') || host.endsWith('.usercontent.goog');
+  } catch {
+    return false;
+  }
+}
+
 interface NativeGeminiPortalSlotProps {
   frameUrl: string;
   title: string;
@@ -264,13 +278,17 @@ interface NativeGeminiPortalSlotProps {
   heightPx?: number;
   fullscreen?: boolean;
   paused?: boolean;
+  onSyncCode?: () => void;
+  onOpenInGemini?: () => void;
+  onStatusChange?: (status: 'connecting' | 'attached' | 'unavailable') => void;
 }
 
 /**
- * Coordinates a native `<iframe>` hosted directly on `https://gemini.google.com`
- * (above the Folio Chat overlay, clipped strictly to this slot's scroll viewport).
- * Satisfies Google's `Content-Security-Policy: frame-ancestors https://gemini.google.com`
- * natively when Gemini's HTML source cannot be extracted into `sandbox.html`.
+ * Coordinates in-place CSS elevation of Gemini's live `<web-preview>` iframe
+ * on `https://gemini.google.com` (zero DOM reparenting, clipped strictly to
+ * this slot's scroll viewport). Never spawns a blank clone iframe; when no live
+ * `<web-preview>` is mounted in Gemini's DOM, shows an honest fallback with
+ * working sync / open-in-Gemini controls.
  */
 function NativeGeminiPortalSlot({
   frameUrl,
@@ -280,6 +298,9 @@ function NativeGeminiPortalSlot({
   heightPx,
   fullscreen = false,
   paused = false,
+  onSyncCode,
+  onOpenInGemini,
+  onStatusChange,
 }: NativeGeminiPortalSlotProps) {
   const reactId = useId();
   const portalId = useMemo(
@@ -287,8 +308,38 @@ function NativeGeminiPortalSlot({
     [reactId, fullscreen]
   );
   const slotRef = useRef<HTMLDivElement | null>(null);
+  const [portalStatus, setPortalStatus] = useState<'connecting' | 'attached' | 'unavailable'>(
+    'connecting'
+  );
 
   useEffect(() => {
+    onStatusChange?.(portalStatus);
+  }, [portalStatus, onStatusChange]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        source?: string;
+        type?: string;
+        portalId?: string;
+        attached?: boolean;
+      } | null;
+      if (
+        !data ||
+        data.source !== 'folio-portal-host' ||
+        data.type !== 'FOLIO_PORTAL_STATUS' ||
+        data.portalId !== portalId
+      ) {
+        return;
+      }
+      setPortalStatus(data.attached ? 'attached' : 'unavailable');
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [portalId]);
+
+  useEffect(() => {
+    setPortalStatus('connecting');
     let rafId = 0;
 
     const pushSync = () => {
@@ -307,8 +358,8 @@ function NativeGeminiPortalSlot({
         return;
       }
 
-      // Never float an inline portal over an open Folio modal/lightbox dialog
-      if (!fullscreen && document.querySelector('[role="dialog"][aria-modal="true"]')) {
+      // Never float an inline portal over an open Folio modal, FloatingGraph, popover, or menu
+      if (!fullscreen && document.querySelector(BLOCKING_OVERLAY_SELECTOR)) {
         syncNativePortalFrame({
           portalId,
           frameUrl,
@@ -345,6 +396,10 @@ function NativeGeminiPortalSlot({
     pushSync();
     // Re-sync once after layout settles (e.g. font/KaTeX reflow or sidebar animation)
     const settleTimer = window.setTimeout(pushSync, 160);
+    // If host never confirms attachment within 1.5s, transition out of spinner to honest fallback
+    const fallbackTimer = window.setTimeout(() => {
+      setPortalStatus((prev) => (prev === 'connecting' ? 'unavailable' : prev));
+    }, 1500);
 
     window.addEventListener('scroll', scheduleSync, true);
     window.addEventListener('resize', scheduleSync);
@@ -361,12 +416,13 @@ function NativeGeminiPortalSlot({
     let mo: MutationObserver | null = null;
     if (!fullscreen && typeof MutationObserver !== 'undefined' && document.body) {
       mo = new MutationObserver(scheduleSync);
-      mo.observe(document.body, { childList: true });
+      mo.observe(document.body, { childList: true, subtree: true });
     }
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       window.clearTimeout(settleTimer);
+      window.clearTimeout(fallbackTimer);
       window.removeEventListener('scroll', scheduleSync, true);
       window.removeEventListener('resize', scheduleSync);
       ro?.disconnect();
@@ -381,13 +437,54 @@ function NativeGeminiPortalSlot({
     <div
       ref={slotRef}
       data-testid="interactive-app-native-portal"
+      data-portal-status={portalStatus}
       style={inlineStyle}
-      className={`relative w-full bg-white flex flex-col items-center justify-center gap-2 text-xs text-slate-400 select-none ${
+      className={`relative w-full bg-white dark:bg-[#141923] flex flex-col items-center justify-center gap-3 px-6 text-center text-xs text-slate-500 dark:text-slate-400 select-none ${
         heightPx ? '' : heightClass
       }`}
     >
-      <Loader2 className="h-4 w-4 animate-spin text-blue-500/70" aria-hidden="true" />
-      <span>Interaktive Gemini-Vorschau wird eingeblendet…</span>
+      {portalStatus === 'unavailable' ? (
+        <>
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600/10 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400">
+            <Sparkles className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div className="max-w-sm space-y-1">
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-100">
+              Interaktive Vorschau noch nicht synchronisiert
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Klicke auf „Code synchronisieren“, um den HTML-Code direkt aus Gemini zu laden, oder öffne den Chat in Gemini.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onSyncCode && (
+              <button
+                type="button"
+                onClick={onSyncCode}
+                className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 transition-colors cursor-pointer"
+              >
+                <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Code synchronisieren</span>
+              </button>
+            )}
+            {onOpenInGemini && (
+              <button
+                type="button"
+                onClick={onOpenInGemini}
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>In Gemini öffnen</span>
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <Loader2 className="h-4 w-4 animate-spin text-blue-500/70" aria-hidden="true" />
+          <span>Interaktive Gemini-Vorschau wird eingeblendet…</span>
+        </>
+      )}
     </div>
   );
 }
@@ -404,6 +501,9 @@ interface SandboxIframeProps {
   heightPx?: number;
   fullscreen?: boolean;
   portalPaused?: boolean;
+  onSyncCode?: () => void;
+  onOpenInGemini?: () => void;
+  onPortalStatusChange?: (status: 'connecting' | 'attached' | 'unavailable') => void;
 }
 
 function SandboxIframe({
@@ -418,6 +518,9 @@ function SandboxIframe({
   heightPx,
   fullscreen = false,
   portalPaused = false,
+  onSyncCode,
+  onOpenInGemini,
+  onPortalStatusChange,
 }: SandboxIframeProps) {
   const appId = useId();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -592,6 +695,9 @@ function SandboxIframe({
           heightPx={heightPx}
           fullscreen={fullscreen}
           paused={portalPaused}
+          onSyncCode={onSyncCode}
+          onOpenInGemini={onOpenInGemini}
+          onStatusChange={onPortalStatusChange}
         />
       );
     }
@@ -642,7 +748,19 @@ export function InteractiveAppCard({
 
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>('preview');
   const [preferNativePortal, setPreferNativePortal] = useState(false);
+  const [portalStatus, setPortalStatus] = useState<'connecting' | 'attached' | 'unavailable'>(
+    'connecting'
+  );
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const isScfFrame = isScfBootstrapFrameUrl(frameUrl);
+  const handleOpenInGemini = useCallback(() => {
+    if (messageGeminiChatId) {
+      openGeminiChatInNativeUI(messageGeminiChatId, true);
+    }
+  }, [messageGeminiChatId]);
+  const handleSyncCode = useCallback(() => {
+    requestGeminiSync();
+  }, []);
   const [reloadKey, setReloadKey] = useState(0);
   const [copied, setCopied] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -910,8 +1028,18 @@ export function InteractiveAppCard({
             </button>
           )}
 
-          {/* Open in new tab (works for both standalone HTML apps and external frame URLs) */}
-          {frameUrl ? (
+          {/* Open in new tab (prefer standalone HTML; never open blank *.scf.usercontent.goog shell) */}
+          {htmlCode ? (
+            <button
+              type="button"
+              onClick={() => openHtmlInNewTab(htmlCode)}
+              title="Interaktive Ansicht in neuem Tab öffnen"
+              aria-label="Interaktive Ansicht in neuem Tab öffnen"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700/80 dark:hover:text-white transition-colors cursor-pointer"
+            >
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : frameUrl && !isScfFrame ? (
             <a
               href={frameUrl}
               target="_blank"
@@ -922,12 +1050,12 @@ export function InteractiveAppCard({
             >
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
             </a>
-          ) : htmlCode ? (
+          ) : frameUrl && isExtensionMode() && messageGeminiChatId ? (
             <button
               type="button"
-              onClick={() => openHtmlInNewTab(htmlCode)}
-              title="Interaktive Ansicht in neuem Tab öffnen"
-              aria-label="Interaktive Ansicht in neuem Tab öffnen"
+              onClick={handleOpenInGemini}
+              title="In Gemini öffnen"
+              aria-label="In Gemini öffnen"
               className="inline-flex h-7 w-7 items-center justify-center rounded-full text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700/80 dark:hover:text-white transition-colors cursor-pointer"
             >
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -983,6 +1111,9 @@ export function InteractiveAppCard({
             heightPx={fullscreenMode ? undefined : customHeight}
             fullscreen={fullscreenMode}
             portalPaused={!fullscreenMode && isFullscreen}
+            onSyncCode={handleSyncCode}
+            onOpenInGemini={messageGeminiChatId ? handleOpenInGemini : undefined}
+            onPortalStatusChange={setPortalStatus}
           />
           {(canSwitchPortal || runtimeError) && !fullscreenMode && (
             <div className="px-3.5 py-1.5 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-[#181f2c] flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
@@ -1011,25 +1142,42 @@ export function InteractiveAppCard({
           )}
           {frameUrl && !htmlCode && isExtensionMode() && (
             <div className="px-3.5 py-2 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-[#181f2c] flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-600 dark:text-slate-300">
-              <span>Live über Gemini-Vorschau verbunden</span>
+              <span>
+                {portalStatus === 'attached'
+                  ? 'Live über Gemini-Vorschau verbunden'
+                  : portalStatus === 'unavailable'
+                    ? 'Vorschau bereit zur Synchronisierung'
+                    : 'Verbinde mit Gemini-Vorschau…'}
+              </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => requestGeminiSync()}
+                  onClick={handleSyncCode}
                   className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
                 >
                   <RotateCw className="h-3 w-3" aria-hidden="true" />
                   <span>Code synchronisieren</span>
                 </button>
-                <a
-                  href={frameUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700 no-underline"
-                >
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  <span>Im Tab öffnen</span>
-                </a>
+                {!isScfFrame ? (
+                  <a
+                    href={frameUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700 no-underline"
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    <span>Im Tab öffnen</span>
+                  </a>
+                ) : messageGeminiChatId ? (
+                  <button
+                    type="button"
+                    onClick={handleOpenInGemini}
+                    className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700 cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    <span>In Gemini öffnen</span>
+                  </button>
+                ) : null}
               </div>
             </div>
           )}

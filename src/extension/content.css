@@ -125,30 +125,41 @@
   display: block;
 }
 
-/* Native https://gemini.google.com Live Portal layer for interactive web apps
-   whose CSP restricts framing to frame-ancestors https://gemini.google.com */
-#folio-native-portal-layer {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 2147483645;
+/* In-place elevation for Gemini's live <web-preview> / <mini-app> iframe
+   (zero DOM reparenting so blob:https://*.scf.usercontent.goog documents stay alive).
+   Only activated as a fallback when captured HTML is not yet available. */
+.folio-elevated-portal-ancestor {
+  transform: none !important;
+  filter: none !important;
+  perspective: none !important;
+  contain: none !important;
+  will-change: auto !important;
+  isolation: auto !important;
+  z-index: auto !important;
+  overflow: visible !important;
+  clip-path: none !important;
+  mask: none !important;
 }
 
-#folio-native-portal-layer.folio-portal-hidden {
-  display: none !important;
+iframe.folio-elevated-portal-iframe {
+  position: fixed !important;
+  border: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  transform: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  z-index: 2147483645 !important;
+  background: transparent !important;
 }
 
-.folio-portal-clip {
-  position: fixed;
-  overflow: hidden;
-  pointer-events: none;
-  background: transparent;
-}
-
-.folio-portal-iframe {
-  position: absolute;
-  border: 0;
-  background: #ffffff;
-  pointer-events: auto;
-  display: block;
+iframe.folio-elevated-portal-iframe.folio-elevated-portal-fullscreen {
+  z-index: 2147483647 !important;
 }

@@ -272,6 +272,25 @@ function sanitizeFilename(raw: string): string {
   return cleaned.slice(0, 64) || 'folio-notizen';
 }
 
+function findSplitHighlightMarks(container: HTMLElement, highlightId: string): HTMLElement[] {
+  const seen = new Set<HTMLElement>();
+  const matches: HTMLElement[] = [];
+
+  for (const el of container.querySelectorAll<HTMLElement>('[data-folio-branch-mark="true"]')) {
+    const directId = el.getAttribute('data-note-highlight-id');
+    const allIds = el.getAttribute('data-branch-highlight-ids');
+    const isMatch =
+      directId === highlightId ||
+      (typeof allIds === 'string' && allIds.split(',').includes(highlightId));
+    if (isMatch && !seen.has(el)) {
+      seen.add(el);
+      matches.push(el);
+    }
+  }
+
+  return matches;
+}
+
 // ---------------------------------------------------------------------------
 // Main Component
 // ---------------------------------------------------------------------------
@@ -322,10 +341,11 @@ export function NotesView({
   const [splitWidth, setSplitWidth] = useState(SPLIT_DEFAULT_WIDTH);
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const [selectedSplitBranchRootId, setSelectedSplitBranchRootId] = useState<string | null>(null);
-  const [splitTargetNodeId, setSplitTargetNodeId] = useState<string | null>(null);
-  const [splitTargetHighlightId, setSplitTargetHighlightId] = useState<string | undefined>(
-    undefined
-  );
+  const [splitJumpRequest, setSplitJumpRequest] = useState<{
+    nodeId: string;
+    highlightId?: string;
+    triggeredAt: number;
+  } | null>(null);
   const [pulsingSplitNodeId, setPulsingSplitNodeId] = useState<string | null>(null);
   const splitMessageRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const splitPulseTimerRef = useRef<number | null>(null);
@@ -349,8 +369,7 @@ export function NotesView({
     setSelectedColors(new Set());
     setSelectedBranchFilter('__all__');
     setSelectedSplitBranchRootId(conversation.rootIds[0] ?? null);
-    setSplitTargetNodeId(null);
-    setSplitTargetHighlightId(undefined);
+    setSplitJumpRequest(null);
   }, [conversation.id]);
 
   // Derived maps
@@ -512,24 +531,60 @@ export function NotesView({
     }
   }, [showNewHighlightPill]);
 
-  // Scroll & pulse target message inside Split-Chat pane
+  // Scroll & pulse exact highlighted text passage (or fallback message) inside Split-Chat pane
   useEffect(() => {
-    if (!splitOpen || !splitTargetNodeId) return;
+    if (!splitOpen || !splitJumpRequest) return;
+    const { nodeId, highlightId } = splitJumpRequest;
+    let pulsedMarkEls: HTMLElement[] = [];
+
     const raf = window.requestAnimationFrame(() => {
-      const el = splitMessageRefs.current.get(splitTargetNodeId);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setPulsingSplitNodeId(splitTargetNodeId);
-        if (splitPulseTimerRef.current !== null) {
-          window.clearTimeout(splitPulseTimerRef.current);
-        }
-        splitPulseTimerRef.current = window.setTimeout(() => {
-          setPulsingSplitNodeId((prev) => (prev === splitTargetNodeId ? null : prev));
-        }, 1800);
+      const messageEl = splitMessageRefs.current.get(nodeId);
+      if (!messageEl) return;
+
+      if (splitPulseTimerRef.current !== null) {
+        window.clearTimeout(splitPulseTimerRef.current);
+        splitPulseTimerRef.current = null;
       }
+
+      const markEls = highlightId ? findSplitHighlightMarks(messageEl, highlightId) : [];
+      if (markEls.length > 0) {
+        setPulsingSplitNodeId(null);
+        markEls[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+        for (const el of markEls) {
+          el.classList.remove('folio-highlight-pulse');
+          void el.offsetWidth;
+          el.classList.add('folio-highlight-pulse');
+        }
+        pulsedMarkEls = markEls;
+        splitPulseTimerRef.current = window.setTimeout(() => {
+          for (const el of markEls) {
+            el.classList.remove('folio-highlight-pulse');
+          }
+          pulsedMarkEls = [];
+          splitPulseTimerRef.current = null;
+        }, 1600);
+        return;
+      }
+
+      messageEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setPulsingSplitNodeId(nodeId);
+      splitPulseTimerRef.current = window.setTimeout(() => {
+        setPulsingSplitNodeId((prev) => (prev === nodeId ? null : prev));
+        splitPulseTimerRef.current = null;
+      }, 1800);
     });
-    return () => window.cancelAnimationFrame(raf);
-  }, [splitOpen, splitTargetNodeId, effectiveSplitBranchRootId]);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (splitPulseTimerRef.current !== null) {
+        window.clearTimeout(splitPulseTimerRef.current);
+        splitPulseTimerRef.current = null;
+      }
+      for (const el of pulsedMarkEls) {
+        el.classList.remove('folio-highlight-pulse');
+      }
+    };
+  }, [splitOpen, splitJumpRequest, effectiveSplitBranchRootId]);
 
   // Split-Chat resize drag handler
   useEffect(() => {
@@ -656,8 +711,11 @@ export function NotesView({
     if (branchRootId) {
       setSelectedSplitBranchRootId(branchRootId);
     }
-    setSplitTargetNodeId(hl.nodeId);
-    setSplitTargetHighlightId(hl.id);
+    setSplitJumpRequest({
+      nodeId: hl.nodeId,
+      highlightId: hl.id,
+      triggeredAt: Date.now(),
+    });
     setSplitOpen(true);
   };
 
@@ -850,6 +908,8 @@ export function NotesView({
                 const calloutBlockId = calloutBlockIdByHighlightId.get(hl.id);
                 const isInDoc = Boolean(calloutBlockId);
                 const branchLabel = resolveBranchLabelForHighlight(conversation, hl);
+                const customTitle = hl.title?.trim() ?? '';
+                const hasTitle = customTitle.length > 0;
                 const hasNote = hl.note.trim().length > 0;
 
                 return (
@@ -872,6 +932,8 @@ export function NotesView({
                       {
                         ...vars,
                         borderLeftColor: 'var(--note-hl-accent)',
+                        backgroundImage:
+                          'linear-gradient(90deg, var(--note-hl-bg) 0%, transparent 78%)',
                       } as CSSProperties
                     }
                     className={`group relative rounded-xl border border-slate-200/85 dark:border-slate-800 border-l-[3.5px] bg-white dark:bg-[#161d2b] p-2.5 transition-all ${
@@ -880,21 +942,36 @@ export function NotesView({
                         : 'opacity-85'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-sm leading-none shrink-0" aria-hidden="true">
+                        <span
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-md border text-xs leading-none shrink-0"
+                          style={{
+                            backgroundColor: isDarkMode
+                              ? 'var(--note-hl-bg-hover)'
+                              : 'var(--note-hl-solid)',
+                            borderColor: 'var(--note-hl-border)',
+                          }}
+                          aria-hidden="true"
+                        >
                           {hl.emoji || getDefaultEmojiForColor(hl.color)}
                         </span>
-                        <span className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                          {branchLabel}
+                        <span
+                          className={`truncate text-[11px] ${
+                            hasTitle
+                              ? 'font-semibold text-slate-800 dark:text-slate-100'
+                              : 'font-medium text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {hasTitle ? customTitle : branchLabel}
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {hasNote && (
                           <span
                             title="Enthält eigene Notiz"
-                            className="inline-flex items-center gap-0.5 rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400"
+                            className="inline-flex items-center gap-0.5 rounded bg-slate-100/90 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400"
                           >
                             <StickyNote className="h-2.5 w-2.5" aria-hidden="true" />
                           </span>
@@ -911,6 +988,14 @@ export function NotesView({
                         >
                           <Trash2 className="h-3 w-3" aria-hidden="true" />
                         </button>
+                        <span
+                          aria-hidden="true"
+                          className="h-2 w-2 rounded-full border shrink-0"
+                          style={{
+                            backgroundColor: 'var(--note-hl-solid)',
+                            borderColor: 'var(--note-hl-accent)',
+                          }}
+                        />
                       </div>
                     </div>
 
@@ -1142,6 +1227,9 @@ export function NotesView({
                               prev === block.highlightId ? null : prev
                             )
                           }
+                          onChangeTitle={(title) =>
+                            onChangeNotes(updateNoteHighlight(notes, block.highlightId, { title }))
+                          }
                           onChangeNote={(note) =>
                             onChangeNotes(updateNoteHighlight(notes, block.highlightId, { note }))
                           }
@@ -1280,8 +1368,7 @@ export function NotesView({
                 value={effectiveSplitBranchRootId ?? ''}
                 onChange={(e) => {
                   setSelectedSplitBranchRootId(e.target.value || null);
-                  setSplitTargetNodeId(null);
-                  setSplitTargetHighlightId(undefined);
+                  setSplitJumpRequest(null);
                 }}
                 aria-label="Branch im Split-Chat auswählen"
                 className="min-w-0 flex-1 truncate rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none cursor-pointer"
@@ -1299,11 +1386,11 @@ export function NotesView({
                 type="button"
                 onClick={() => {
                   const targetId =
-                    splitTargetNodeId ??
+                    splitJumpRequest?.nodeId ??
                     splitThread[splitThread.length - 1]?.id ??
                     effectiveSplitBranchRootId;
                   if (targetId) {
-                    onOpenInFullChat(targetId, splitTargetHighlightId);
+                    onOpenInFullChat(targetId, splitJumpRequest?.highlightId);
                   }
                 }}
                 title="Im Vollbild-Chat öffnen"
@@ -1334,13 +1421,43 @@ export function NotesView({
               splitThread.map((node) => {
                 const isTarget = pulsingSplitNodeId === node.id;
                 const isModel = node.role === 'model';
-                const nodeHighlights =
-                  isModel && highlightVisibility?.enabled !== false
-                    ? buildNodeTextBranchHighlights(conversation, node.id, {
-                        visibility: highlightVisibility,
-                        noteHighlights: notes.highlights,
-                      })
-                    : undefined;
+                let nodeHighlights: TextBranchHighlight[] | undefined;
+                if (isModel) {
+                  const baseHighlights =
+                    highlightVisibility?.enabled !== false
+                      ? buildNodeTextBranchHighlights(conversation, node.id, {
+                          visibility: highlightVisibility,
+                          noteHighlights: notes.highlights,
+                        })
+                      : [];
+                  const targetedHlId =
+                    splitJumpRequest?.nodeId === node.id ? splitJumpRequest.highlightId : undefined;
+                  if (
+                    targetedHlId &&
+                    !baseHighlights.some(
+                      (h) =>
+                        h.kind === 'note' &&
+                        (h.noteHighlightId === targetedHlId || h.id === targetedHlId)
+                    )
+                  ) {
+                    const targetHl = highlightsById.get(targetedHlId);
+                    const quote = targetHl?.quote?.trim();
+                    if (targetHl && quote) {
+                      baseHighlights.push({
+                        id: targetHl.id,
+                        kind: 'note',
+                        quote,
+                        label: targetHl.note?.trim() || deriveBranchLabel(quote, 34),
+                        noteHighlightId: targetHl.id,
+                        noteComment: targetHl.note,
+                        noteEmoji: targetHl.emoji,
+                        color: targetHl.color,
+                        anchor: targetHl.anchor,
+                      });
+                    }
+                  }
+                  nodeHighlights = baseHighlights.length > 0 ? baseHighlights : undefined;
+                }
 
                 return (
                   <div
@@ -1496,8 +1613,7 @@ function ThoughtBlockCard({
           autoFocus
           rows={2}
           ariaLabel="Gedanken-Block bearbeiten"
-          placeholder="Gedanken, Fazit oder Markdown schreiben…"
-          className="text-sm leading-relaxed text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
+          className="text-sm leading-relaxed text-slate-800 dark:text-slate-100"
         />
         <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-400 dark:text-slate-500">
           <span>Markdown &amp; LaTeX unterstützt</span>
@@ -1521,12 +1637,10 @@ function ThoughtBlockCard({
           onStartEdit();
         }
       }}
-      className="rounded-xl border border-transparent hover:border-slate-200/85 dark:hover:border-slate-800 bg-transparent hover:bg-white/75 dark:hover:bg-[#141b28]/70 px-4 py-2.5 transition-colors cursor-text"
+      className="min-h-[40px] rounded-xl border border-transparent hover:border-slate-200/85 dark:hover:border-slate-800 bg-transparent hover:bg-white/75 dark:hover:bg-[#141b28]/70 px-4 py-2.5 transition-colors cursor-text"
     >
       {isEmpty ? (
-        <p className="text-sm italic text-slate-400 dark:text-slate-500">
-          Gedanken, Fazit oder Markdown schreiben…
-        </p>
+        <span className="sr-only">Gedanken-Block bearbeiten</span>
       ) : (
         <NoteMarkdownRenderer
           content={block.content}
@@ -1551,6 +1665,7 @@ function CalloutBlockCard({
   onSelectColor,
   onStartEditNote,
   onFinishEditNote,
+  onChangeTitle,
   onChangeNote,
   onBackLinkClick,
   isInteractiveClick,
@@ -1568,6 +1683,7 @@ function CalloutBlockCard({
   onSelectColor: (hex: string) => void;
   onStartEditNote: () => void;
   onFinishEditNote: () => void;
+  onChangeTitle: (title: string) => void;
   onChangeNote: (note: string) => void;
   onBackLinkClick: (hl: ChatNoteHighlight) => void;
   isInteractiveClick: (e: ReactMouseEvent<HTMLElement>) => boolean;
@@ -1588,6 +1704,8 @@ function CalloutBlockCard({
   const defaultEmoji = getDefaultEmojiForColor(highlight.color);
   const branchLabel = resolveBranchLabelForHighlight(conversation, highlight);
   const normalizedHlColor = normalizeHexColor(highlight.color);
+  const titleValue = highlight.title ?? '';
+  const hasTitle = titleValue.trim().length > 0;
   const hasNote = highlight.note.trim().length > 0;
 
   return (
@@ -1601,9 +1719,9 @@ function CalloutBlockCard({
           borderLeftColor: 'var(--note-hl-accent)',
         } as CSSProperties
       }
-      className="relative rounded-xl border border-l-[3.5px] px-4 py-3.5 shadow-xs transition-colors"
+      className="group/callout relative rounded-xl border border-l-[3.5px] px-4 py-3.5 shadow-xs transition-colors"
     >
-      {/* Top row: Emoji + Quote + Badges & Quick Actions */}
+      {/* Top row: Emoji + Title & Quick Colors + Quote + Note + Bottom-Right Back-Link */}
       <div className="flex items-start gap-3">
         {/* 1-Click Emoji Button + Popover */}
         <div className="relative shrink-0">
@@ -1629,45 +1747,35 @@ function CalloutBlockCard({
           )}
         </div>
 
-        {/* Quote body & meta row */}
+        {/* Quote body & meta rows */}
         <div className="min-w-0 flex-1">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {highlight.orphaned ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100/90 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                  Quelle gelöscht
-                </span>
-              ) : (
-                <span className="inline-flex items-center rounded-full bg-white/75 dark:bg-slate-900/55 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                  Chat-Markierung
-                </span>
-              )}
-
-              {/* Back-link button */}
-              <button
-                type="button"
-                disabled={Boolean(highlight.orphaned)}
-                onClick={() => onBackLinkClick(highlight)}
-                title={
-                  highlight.orphaned
-                    ? 'Ursprüngliche Nachricht wurde gelöscht'
-                    : `Ursprungs-Nachricht in „${branchLabel}“ öffnen`
+          {/* Minimal header row: Optional Note Title + Hover-revealed Quick Color Dots */}
+          <div
+            className={`flex items-center justify-between gap-2 ${
+              hasTitle ? 'mb-1.5' : 'mb-1 min-h-[20px]'
+            }`}
+          >
+            <input
+              type="text"
+              value={titleValue}
+              onChange={(e) => onChangeTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === 'Escape') {
+                  e.preventDefault();
+                  e.currentTarget.blur();
                 }
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                  highlight.orphaned
-                    ? 'bg-slate-200/60 dark:bg-slate-800/60 text-slate-400 dark:text-slate-500 cursor-not-allowed'
-                    : 'bg-white/80 dark:bg-slate-900/65 text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-900 cursor-pointer'
-                }`}
-              >
-                <span aria-hidden="true">🌿</span>
-                <span className="max-w-[180px] truncate">{branchLabel}</span>
-                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
-              </button>
-            </div>
+              }}
+              placeholder="✎ Titel…"
+              aria-label="Titel der Notiz"
+              className={`min-w-0 flex-1 bg-transparent text-xs sm:text-sm tracking-tight focus:outline-none transition-opacity ${
+                hasTitle
+                  ? 'font-semibold text-slate-900 dark:text-slate-100 opacity-100'
+                  : 'font-normal text-slate-700 dark:text-slate-200 placeholder:text-slate-500/80 dark:placeholder:text-slate-400/80 opacity-0 group-hover/callout:opacity-65 focus:opacity-100 focus:font-semibold'
+              }`}
+            />
 
-            {/* Quick color dots */}
-            <div className="flex items-center gap-1">
+            {/* Quick color dots (recede at rest, full opacity on hover/focus) */}
+            <div className="flex items-center gap-1 shrink-0 opacity-25 group-hover/callout:opacity-100 focus-within:opacity-100 transition-opacity">
               {quickColors.map((hex) => {
                 const norm = normalizeHexColor(hex);
                 const isSelected = norm === normalizedHlColor;
@@ -1748,6 +1856,40 @@ function CalloutBlockCard({
                 )}
               </div>
             )}
+
+            {/* Footer row: optional orphaned warning + bottom-right Back-Link chip */}
+            <div
+              className={`mt-2 flex flex-wrap items-center gap-2 ${
+                highlight.orphaned ? 'justify-between' : 'justify-end'
+              }`}
+            >
+              {highlight.orphaned && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100/90 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  Quelle gelöscht
+                </span>
+              )}
+
+              <button
+                type="button"
+                disabled={Boolean(highlight.orphaned)}
+                onClick={() => onBackLinkClick(highlight)}
+                title={
+                  highlight.orphaned
+                    ? 'Ursprüngliche Nachricht wurde gelöscht'
+                    : `Ursprungs-Nachricht in „${branchLabel}“ öffnen`
+                }
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  highlight.orphaned
+                    ? 'bg-slate-200/60 dark:bg-slate-800/60 text-slate-400 dark:text-slate-500 cursor-not-allowed'
+                    : 'bg-slate-900/[0.06] hover:bg-slate-900/[0.12] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-slate-700 dark:text-slate-200 cursor-pointer'
+                }`}
+              >
+                <span aria-hidden="true">🌿</span>
+                <span className="max-w-[180px] truncate">{branchLabel}</span>
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </div>
       </div>

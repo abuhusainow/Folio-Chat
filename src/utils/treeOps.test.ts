@@ -10,11 +10,14 @@ import {
   getBranchStats,
   getDeepestLeaf,
   getLinearBranchLeaf,
+  getLinearBranchThread,
   getPathToNode,
   getSiblingInfo,
   isBranchEntryNode,
+  isChildBranchStart,
   splitPathIntoBranchColumns,
   toggleBranchAbandoned,
+  updateNode,
 } from './treeOps';
 import { buildBranchOutline } from './branchOutline';
 import { createSeedConversations } from '../data/seedChats';
@@ -237,5 +240,49 @@ test('findBranchRootForNode and getLinearBranchLeaf keep continuations inside th
   // getLinearBranchLeaf from m1 walks to m2 (not into b1m!)
   assert.equal(getLinearBranchLeaf(conv, 'm1'), 'm2');
   assert.equal(getLinearBranchLeaf(conv, 'b1'), 'b1m');
+});
+
+test('assigning a custom title (branchLabel) to an in-branch continuation tile never turns it into a new branch', () => {
+  let conv = createEmptyConversation('Title Regression Test');
+  conv = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'Root prompt', createdAt: 100 }).conversation;
+  conv = addNode(conv, { id: 'm1', parentId: 'u1', role: 'model', content: 'Reply 1', createdAt: 101 }).conversation;
+  // Side branch off m1
+  conv = addNode(conv, { id: 'b1u1', parentId: 'm1', role: 'user', content: 'Polymorphe Daten', isBranchStart: true, branchLabel: 'Polymorphe Daten', createdAt: 200 }).conversation;
+  conv = addNode(conv, { id: 'b1m1', parentId: 'b1u1', role: 'model', content: 'Erklärung Polymorphie', createdAt: 201 }).conversation;
+  // Normal continuation inside Branch 1
+  conv = addNode(conv, { id: 'b1u2', parentId: 'b1m1', role: 'user', content: 'Nachfrage zur Schnittstelle', createdAt: 202 }).conversation;
+  conv = addNode(conv, { id: 'b1m2', parentId: 'b1u2', role: 'model', content: 'Fast richtig erkannt', createdAt: 203 }).conversation;
+  // A sub-branch forked off b1m1 alongside the continuation b1u2
+  conv = addNode(conv, { id: 'sub1u', parentId: 'b1m1', role: 'user', content: 'Nebenfrage', isBranchStart: true, createdAt: 210 }).conversation;
+  conv = addNode(conv, { id: 'sub1m', parentId: 'sub1u', role: 'model', content: 'Nebenantwort', createdAt: 211 }).conversation;
+
+  // Give the continuation tile b1u2 a custom display title
+  const titled = updateNode(conv, 'b1u2', { branchLabel: 'Dieselbe Schnittstelle' });
+
+  // b1u2 must NOT become a new branch!
+  assert.equal(isChildBranchStart(titled, titled.nodes['b1u2']), false);
+  assert.equal(isBranchEntryNode(titled, 'b1u2'), false);
+  assert.equal(findBranchRootForNode(titled, 'b1u2'), 'b1u1');
+  assert.equal(findBranchRootForNode(titled, 'b1m2'), 'b1u1');
+
+  // Linear thread of b1u1 still contains b1u2 and b1m2
+  assert.deepEqual(
+    getLinearBranchThread(titled, 'b1u1').map((n) => n.id),
+    ['b1u1', 'b1m1', 'b1u2', 'b1m2']
+  );
+
+  // Branch columns along b1m2 stay at 2 (Hauptchat + Polymorphe Daten), NOT 3!
+  const cols = splitPathIntoBranchColumns(titled, 'b1m2');
+  assert.equal(cols.length, 2);
+  assert.deepEqual(
+    cols[1].nodes.map((n) => n.id),
+    ['b1u1', 'b1m1', 'b1u2', 'b1m2']
+  );
+
+  // Outline still has only 3 branch entries (u1, b1u1, sub1u)
+  assert.deepEqual(
+    buildBranchOutline(titled).map((e) => e.rootNodeId).sort(),
+    ['b1u1', 'sub1u', 'u1']
+  );
 });
 

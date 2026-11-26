@@ -237,6 +237,61 @@ function normalizeForCompare(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 140).toLowerCase();
 }
 
+const GOOGLE_HOSTED_MEDIA_URL_RE =
+  /^https?:\/\/([^/]+\.)?(googleusercontent\.com|usercontent\.google\.com|usercontent\.goog|ggpht\.com|google\.com|gstatic\.com)\//i;
+
+export function extractMarkdownImageUrls(markdown: string): string[] {
+  const urls: string[] = [];
+  const re = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(markdown)) !== null) {
+    if (match[1]) urls.push(match[1]);
+  }
+  return urls;
+}
+
+/**
+ * Returns true when `scrapedContent` provides refreshed Google-hosted image URLs
+ * (e.g. a newly signed `lh3.googleusercontent.com` / `contribution.usercontent.google.com` URL
+ * replacing an expired one, or upgrading to a `data:image/` URL), while guaranteeing
+ * we never downgrade an already-persisted `data:image/` URL back to an expiring `https://` URL.
+ */
+export function hasRefreshedGoogleMediaUrls(
+  existingContent: string,
+  scrapedContent: string
+): boolean {
+  const existingUrls = extractMarkdownImageUrls(existingContent);
+  const scrapedUrls = extractMarkdownImageUrls(scrapedContent);
+  if (existingUrls.length === 0 || scrapedUrls.length === 0) return false;
+
+  const existingDataCount = existingUrls.filter((u) => u.startsWith('data:image/')).length;
+  const scrapedDataCount = scrapedUrls.filter((u) => u.startsWith('data:image/')).length;
+  if (existingDataCount > 0 && scrapedDataCount < existingDataCount) {
+    return false;
+  }
+
+  for (let i = 0; i < Math.min(existingUrls.length, scrapedUrls.length); i += 1) {
+    if (existingUrls[i].startsWith('data:image/') && !scrapedUrls[i].startsWith('data:image/')) {
+      return false;
+    }
+  }
+
+  const existingHasGoogleMedia = existingUrls.some((u) => GOOGLE_HOSTED_MEDIA_URL_RE.test(u));
+  if (!existingHasGoogleMedia) return false;
+
+  if (existingUrls.length !== scrapedUrls.length) return true;
+  return existingUrls.some((u, idx) => u !== scrapedUrls[idx]);
+}
+
+export function cleanDerivedChatTitle(rawTitle?: string | null, fallback = 'Gemini Chat'): string {
+  const cleaned = (rawTitle ?? '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/!\[[^\]]*$/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
 /**
  * Syncs a scraped native Gemini chat into Folio Chat's conversations list:
  * - If `chat.chatId` is already tracked (as root OR as a branch of an existing Folio tree),
@@ -293,6 +348,10 @@ export function syncScrapedGeminiChat(
           !scrapedMsg.content.includes('](blob:') &&
           (scrapedMsg.content.includes('](data:image/') ||
             scrapedMsg.content.includes('](https://'));
+        const refreshesExpiredGoogleMedia = hasRefreshedGoogleMediaUrls(
+          existingNode.content,
+          scrapedMsg.content
+        );
         const hasMoreLinks =
           countLinks(scrapedMsg.content) > countLinks(existingNode.content) ||
           countRealLinks(scrapedMsg.content) > countRealLinks(existingNode.content);
@@ -354,6 +413,7 @@ export function syncScrapedGeminiChat(
           scrapedMsg.content !== existingNode.content &&
           (hasNewImages ||
             replacesDeadBlobMedia ||
+            refreshesExpiredGoogleMedia ||
             hasMoreLinks ||
             hasNewPills ||
             hasNewPromptChips ||
@@ -448,7 +508,7 @@ export function syncScrapedGeminiChat(
     };
   }
 
-  let fresh = createEmptyConversation(scraped.title || 'Gemini Chat');
+  let fresh = createEmptyConversation(cleanDerivedChatTitle(scraped.title));
   fresh.rootGeminiChatId = scraped.chatId;
   fresh.linkedGeminiChatIds = [scraped.chatId];
 

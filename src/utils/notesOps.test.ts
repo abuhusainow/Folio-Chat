@@ -125,6 +125,7 @@ describe('notesOps utilities', () => {
       {
         color: '#dbeafe',
         emoji: '📌',
+        title: 'Wichtige Erkenntnis',
         note: 'Ergänzt',
         quote: 'Geändert',
         sourceBranchLabel: 'Analyse',
@@ -137,6 +138,7 @@ describe('notesOps utilities', () => {
     assert.equal(frozen.highlights[0].quote, 'Original');
     assert.equal(updated.highlights[0].color, '#DBEAFE');
     assert.equal(updated.highlights[0].emoji, '📌');
+    assert.equal(updated.highlights[0].title, 'Wichtige Erkenntnis');
     assert.equal(updated.highlights[0].note, 'Ergänzt');
     assert.equal(updated.highlights[0].quote, 'Geändert');
     assert.equal(updated.highlights[0].sourceBranchLabel, 'Analyse');
@@ -382,5 +384,19 @@ describe('notesOps utilities', () => {
     const blankTitleNotes = createEmptyNotes('   ');
     assert.equal(compileNotesDocumentToMarkdown(blankTitleNotes, 'Chat-Titel'), '# Chat-Titel');
     assert.equal(compileNotesDocumentToMarkdown(blankTitleNotes), '# Notizen');
+
+    // Includes highlight title in blockquote header when set
+    const titled = appendNoteHighlight(createEmptyNotes('Doku'), {
+      id: 'hl_titled',
+      nodeId: 'n3',
+      quote: 'Type Hinting hilft MyPy.',
+      emoji: '💡',
+      title: 'Type Hinting',
+      now: 300,
+    });
+    assert.equal(
+      compileNotesDocumentToMarkdown(titled.notes),
+      '# Doku\n\n> 💡 **Type Hinting**\n>\n> Type Hinting hilft MyPy.'
+    );
   });
 });

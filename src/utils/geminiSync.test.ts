@@ -4,10 +4,12 @@ import { getNodeModelBadgeLabel } from '../types/chat';
 import { buildSmartBranchContext } from './contextBuilder';
 import {
   attachGeminiChatIdToNodes,
+  cleanDerivedChatTitle,
   collectLinkedGeminiChatIds,
   extractGeminiChatId,
   findConversationByGeminiChatId,
   formatBranchPromptForGemini,
+  hasRefreshedGoogleMediaUrls,
   pruneDeletedSubtreeGeminiChats,
   resolveGeminiBranchTarget,
   syncScrapedGeminiChat,
@@ -390,5 +392,56 @@ describe('geminiSync utilities', () => {
       'Sofort · Flash Lite'
     );
     assert.equal(getNodeModelBadgeLabel({}), null);
+  });
+
+  it('refreshes expired Google-hosted image URLs on sync without downgrading persisted data:image/ URLs', () => {
+    let conv = createEmptyConversation('FPGA Lernplan');
+    const oldUrl = 'https://lh3.googleusercontent.com/gg/EXPIRED_TOKEN_DAY_1=s0';
+    const freshUrl = 'https://lh3.googleusercontent.com/gg/FRESH_TOKEN_DAY_5=s0';
+    const u1 = addNode(conv, {
+      parentId: null,
+      role: 'user',
+      content: `![Vorschau des hochgeladenen Bildes](${oldUrl})\n\nJust take a look at it.`,
+      createdAt: 100,
+    });
+    const m1 = addNode(u1.conversation, {
+      parentId: u1.node.id,
+      role: 'model',
+      content: 'Here is a summary.',
+      createdAt: 101,
+    });
+    conv = attachGeminiChatIdToNodes(m1.conversation, [u1.node.id, m1.node.id], 'chat_img_refresh_01');
+
+    const freshUserContent = `![Vorschau des hochgeladenen Bildes](${freshUrl})\n\nJust take a look at it.`;
+    const synced = syncScrapedGeminiChat([conv], {
+      chatId: 'chat_img_refresh_01',
+      chatUrl: 'https://gemini.google.com/app/chat_img_refresh_01',
+      title: 'FPGA Lernplan',
+      messages: [
+        { role: 'user', content: freshUserContent },
+        { role: 'model', content: 'Here is a summary.' },
+      ],
+      scrapedAt: Date.now(),
+    });
+
+    assert.equal(synced.status, 'matched');
+    assert.equal(synced.conversations[0].nodes[u1.node.id].content, freshUserContent);
+
+    // Must NEVER downgrade a persisted data:image/ URL back to an expiring https:// URL
+    const dataUrlContent =
+      '![Vorschau des hochgeladenen Bildes](data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=)\n\nJust take a look at it.';
+    assert.equal(hasRefreshedGoogleMediaUrls(dataUrlContent, freshUserContent), false);
+
+    // Identical Google URLs should not trigger redundant rewrites
+    assert.equal(hasRefreshedGoogleMediaUrls(freshUserContent, freshUserContent), false);
+  });
+
+  it('strips raw markdown image syntax from derived imported chat titles', () => {
+    assert.equal(
+      cleanDerivedChatTitle('![Vorschau des hochgeladenen Bildes](https://lh3.googleusercontent.com/abc) FPGA Plan'),
+      'FPGA Plan'
+    );
+    assert.equal(cleanDerivedChatTitle('![Vorschau des hochgeladene...'), 'Gemini Chat');
+    assert.equal(cleanDerivedChatTitle('Normale Unterhaltung'), 'Normale Unterhaltung');
   });
 });

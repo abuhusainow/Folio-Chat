@@ -13,6 +13,7 @@ export interface AppendNoteHighlightParams {
   anchor?: HighlightAnchor;
   color?: string;
   emoji?: string;
+  title?: string;
   note?: string;
   sourceBranchLabel?: string;
   id?: string;
@@ -20,7 +21,7 @@ export interface AppendNoteHighlightParams {
 }
 
 export type NoteHighlightPatch = Partial<
-  Pick<ChatNoteHighlight, 'color' | 'emoji' | 'note' | 'quote' | 'sourceBranchLabel' | 'orphaned'>
+  Pick<ChatNoteHighlight, 'color' | 'emoji' | 'title' | 'note' | 'quote' | 'sourceBranchLabel' | 'orphaned'>
 >;
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
@@ -65,6 +66,7 @@ export function appendNoteHighlight(
     ...(params.anchor ? { anchor: { ...params.anchor } } : {}),
     color,
     emoji,
+    ...(params.title !== undefined ? { title: params.title } : {}),
     note: params.note ?? '',
     ...(params.sourceBranchLabel !== undefined
       ? { sourceBranchLabel: params.sourceBranchLabel }
@@ -108,6 +110,7 @@ export function updateNoteHighlight(
   const updated: ChatNoteHighlight = {
     ...existing,
     ...(patch.quote !== undefined ? { quote: patch.quote } : {}),
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.note !== undefined ? { note: patch.note } : {}),
     ...(patch.sourceBranchLabel !== undefined
       ? { sourceBranchLabel: patch.sourceBranchLabel }
@@ -355,12 +358,24 @@ export function compileNotesDocumentToMarkdown(
 
     const quoteLines = highlight.quote.replace(/\r\n/g, '\n').split('\n');
     const emojiPrefix = highlight.emoji.trim();
-    const quotedLines = quoteLines.map((line, idx) => {
-      if (idx === 0 && emojiPrefix) {
-        return line ? `> ${emojiPrefix} ${line}` : `> ${emojiPrefix}`;
+    const highlightTitle = highlight.title?.trim();
+    const quotedLines: string[] = [];
+
+    if (highlightTitle) {
+      quotedLines.push(emojiPrefix ? `> ${emojiPrefix} **${highlightTitle}**` : `> **${highlightTitle}**`);
+      quotedLines.push('>');
+      for (const line of quoteLines) {
+        quotedLines.push(line ? `> ${line}` : '>');
       }
-      return line ? `> ${line}` : '>';
-    });
+    } else {
+      quoteLines.forEach((line, idx) => {
+        if (idx === 0 && emojiPrefix) {
+          quotedLines.push(line ? `> ${emojiPrefix} ${line}` : `> ${emojiPrefix}`);
+        } else {
+          quotedLines.push(line ? `> ${line}` : '>');
+        }
+      });
+    }
 
     const branchLabel = highlight.sourceBranchLabel?.trim();
     if (branchLabel) {

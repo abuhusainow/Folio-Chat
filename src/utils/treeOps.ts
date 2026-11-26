@@ -173,7 +173,7 @@ export function addNode(
 
   const existingSiblings = getChildren(conv, params.parentId);
   const existingContinuationSiblings = existingSiblings.filter(
-    (s) => !s.isBranchStart && !s.branchLabel?.trim() && !s.sourceQuote?.trim()
+    (s) => !s.isBranchStart && !s.sourceQuote?.trim()
   );
   const isForkChild = existingContinuationSiblings.length >= 1 && params.role === 'user';
   const cleanedQuote = params.sourceQuote?.trim() || undefined;
@@ -506,13 +506,7 @@ export function splitPathIntoBranchColumns(
   for (let i = 0; i < path.length; i++) {
     const node = path[i];
     const siblingInfo = getSiblingInfo(conv, node.id);
-    const startsNewColumn =
-      i === 0 ||
-      (node.role === 'user' &&
-        (siblingInfo.total > 1 ||
-          Boolean(node.branchLabel?.trim()) ||
-          Boolean(node.sourceQuote?.trim()) ||
-          Boolean(node.isBranchStart)));
+    const startsNewColumn = i === 0 || isChildBranchStart(conv, node);
 
     if (startsNewColumn) {
       const title =
@@ -593,12 +587,12 @@ export function getLinearBranchLeaf(conv: Conversation, startNodeId: string): st
 export function isChildBranchStart(conv: Conversation, child: ChatNode): boolean {
   if (child.role !== 'user') return false;
   if (child.isBranchStart) return true;
-  if (child.branchLabel?.trim() || child.sourceQuote?.trim()) return true;
+  if (child.sourceQuote?.trim()) return true;
   // If parent has multiple children and this child isn't the first non-branch continuation
   const siblings = getChildren(conv, child.parentId);
   if (siblings.length > 1) {
     const firstContinuation = siblings.find(
-      (s) => !s.isBranchStart && !s.branchLabel?.trim() && !s.sourceQuote?.trim()
+      (s) => !s.isBranchStart && !s.sourceQuote?.trim()
     );
     if (firstContinuation && firstContinuation.id !== child.id) {
       return true;

@@ -1235,10 +1235,139 @@ export function mergeEditorLineSlices(slices: string[][]): string {
   return merged.join('\n').trim();
 }
 
+export interface ScfCapturedHtmlEntry {
+  scfOrigin: string;
+  hostname: string;
+  html: string;
+  title?: string;
+  source?: string;
+  capturedAt: number;
+}
+
+const MAX_CAPTURED_SCF_ENTRIES = 60;
+const capturedScfHtmlByOrigin = new Map<string, ScfCapturedHtmlEntry>();
+const capturedScfHtmlByHostname = new Map<string, ScfCapturedHtmlEntry>();
+
+/**
+ * Normalizes an `https://*.scf.usercontent.goog/...` or `blob:https://*.scf.usercontent.goog/<uuid>`
+ * URL to its deterministic `{ origin, hostname }` correlation key.
+ */
+export function normalizeScfOriginKey(rawUrl: string): { origin: string; hostname: string } | null {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const cleaned = trimmed.replace(/^blob:/i, '');
+    const parsed = new URL(cleaned);
+    if (!/^https?:$/i.test(parsed.protocol)) return null;
+    const origin = parsed.origin.toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    if (!origin || !hostname) return null;
+    return { origin, hostname };
+  } catch {
+    return null;
+  }
+}
+
+export function getCapturedScfHtmlForUrl(rawUrl: string): ScfCapturedHtmlEntry | null {
+  const key = normalizeScfOriginKey(rawUrl);
+  if (!key) return null;
+  return (
+    capturedScfHtmlByOrigin.get(key.origin) ??
+    capturedScfHtmlByHostname.get(key.hostname) ??
+    null
+  );
+}
+
+/**
+ * Registers HTML captured from an `*.scf.usercontent.goog` / `*.usercontent.goog` iframe
+ * and immediately stamps any matching `<web-preview>` / `<mini-app>` / `<iframe>` in the live DOM
+ * with `data-folio-extracted-code` so subsequent scrapes emit standalone `folio-app` blocks.
+ */
+export function registerCapturedScfHtml(input: {
+  scfOrigin: string;
+  frameUrl?: string;
+  html: string;
+  title?: string;
+  source?: string;
+}): boolean {
+  const html = (input.html ?? '').trim();
+  if (!html || !looksLikeMiniAppHtml(html)) return false;
+
+  const key =
+    normalizeScfOriginKey(input.scfOrigin) ??
+    (input.frameUrl ? normalizeScfOriginKey(input.frameUrl) : null);
+  if (!key) return false;
+
+  const existing = capturedScfHtmlByOrigin.get(key.origin);
+  const isUpgrade =
+    !existing ||
+    existing.html !== html ||
+    (existing.source === 'scf-dom-fallback' && input.source !== 'scf-dom-fallback');
+
+  const entry: ScfCapturedHtmlEntry = {
+    scfOrigin: key.origin,
+    hostname: key.hostname,
+    html,
+    title: input.title?.trim() || existing?.title,
+    source: input.source || existing?.source,
+    capturedAt: Date.now(),
+  };
+
+  if (capturedScfHtmlByOrigin.has(key.origin)) {
+    capturedScfHtmlByOrigin.delete(key.origin);
+  } else if (capturedScfHtmlByOrigin.size >= MAX_CAPTURED_SCF_ENTRIES) {
+    const oldest = capturedScfHtmlByOrigin.keys().next().value;
+    if (oldest) {
+      const oldestEntry = capturedScfHtmlByOrigin.get(oldest);
+      capturedScfHtmlByOrigin.delete(oldest);
+      if (oldestEntry && capturedScfHtmlByHostname.get(oldestEntry.hostname) === oldestEntry) {
+        capturedScfHtmlByHostname.delete(oldestEntry.hostname);
+      }
+    }
+  }
+  capturedScfHtmlByOrigin.set(key.origin, entry);
+  capturedScfHtmlByHostname.set(key.hostname, entry);
+
+  let stampedAny = false;
+  if (typeof document !== 'undefined' && document.body) {
+    const apps = collectTopLevelMiniApps(document.body);
+    for (const app of apps) {
+      const appSrc = extractMiniAppIframeSrc(app) || extractMiniAppBlobSrc(app);
+      const appKey = appSrc ? normalizeScfOriginKey(appSrc) : null;
+      if (appKey && (appKey.origin === key.origin || appKey.hostname === key.hostname)) {
+        const prev = app.getAttribute('data-folio-extracted-code')?.trim();
+        if (prev !== html) {
+          app.setAttribute('data-folio-extracted-code', html);
+          if (entry.title && !app.getAttribute('data-folio-captured-title')) {
+            app.setAttribute('data-folio-captured-title', entry.title);
+          }
+          stampedAny = true;
+        }
+      }
+    }
+  }
+
+  return isUpgrade || stampedAny;
+}
+
 function extractMiniAppHtmlFromElement(el: Element): string {
   const cached = el.getAttribute('data-folio-extracted-code')?.trim();
   if (cached && (looksLikeMiniAppHtml(cached) || isLikelyJsxOrFrameworkSource(cached))) {
     return cached;
+  }
+
+  // Deterministic 1-to-1 lookup from SCF subframe capture map (by unique scf.usercontent.goog origin)
+  const scfCandidateUrl = extractMiniAppIframeSrc(el) || extractMiniAppBlobSrc(el);
+  if (scfCandidateUrl) {
+    const scfHit = getCapturedScfHtmlForUrl(scfCandidateUrl);
+    if (scfHit?.html) {
+      try {
+        el.setAttribute('data-folio-extracted-code', scfHit.html);
+      } catch {
+        // Ignore read-only elements
+      }
+      return scfHit.html;
+    }
   }
 
   for (const attr of ['srcdoc', 'data-code', 'data-html', 'data-srcdoc']) {
@@ -1855,8 +1984,16 @@ export async function hydrateMiniAppCodesInTurn(
       continue;
     }
 
-    // Strategy 1: Same-origin `blob:` iframe URL — read via MAIN-world Blob cache or direct fetch()!
+    // Strategy 0: Deterministic lookup from MV3 `scf.usercontent.goog` subframe capture cache
     const blobSrc = extractMiniAppBlobSrc(app);
+    const scfCaptured = getCapturedScfHtmlForUrl(liveFrameSrc || blobSrc);
+    if (scfCaptured?.html && looksLikeMiniAppHtml(scfCaptured.html)) {
+      app.setAttribute('data-folio-extracted-code', scfCaptured.html);
+      hydratedAny = true;
+      continue;
+    }
+
+    // Strategy 1: Same-origin `blob:` iframe URL — read via MAIN-world Blob cache or direct fetch()!
     if (blobSrc) {
       const fromMainText = await fetchBlobTextFromMainWorld(blobSrc);
       if (fromMainText && looksLikeMiniAppHtml(fromMainText)) {

@@ -12,6 +12,13 @@ export interface PortalClipRect {
   bottom: number;
 }
 
+export interface PortalClipInset {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 export interface ComputedPortalGeometry {
   visible: boolean;
   clipLeft: number;
@@ -24,11 +31,47 @@ export interface ComputedPortalGeometry {
   iframeHeight: number;
 }
 
+export interface ElevatedPortalPlacement {
+  absLeft: number;
+  absTop: number;
+  clipInset: PortalClipInset;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
 /**
- * Computes the clipped outer box and inner iframe offset so a native
- * `https://gemini.google.com` portal iframe sits pixel-perfectly inside a
- * Folio Chat `InteractiveAppCard` preview slot without ever bleeding over
- * headers, sidebars, or composers during scrolling.
+ * Derives viewport-absolute coordinates and `clip-path: inset(...)` distances
+ * from `ComputedPortalGeometry` for in-place `position: fixed` elevation of a
+ * live `<web-preview>` iframe without reparenting it in the DOM.
+ */
+export function computePortalClipInset(geom: ComputedPortalGeometry): ElevatedPortalPlacement {
+  if (!geom.visible) {
+    return {
+      absLeft: 0,
+      absTop: 0,
+      clipInset: { top: 0, right: 0, bottom: 0, left: 0 },
+    };
+  }
+  const absLeft = round2(geom.clipLeft + geom.iframeLeft);
+  const absTop = round2(geom.clipTop + geom.iframeTop);
+  const top = Math.max(0, round2(-geom.iframeTop));
+  const left = Math.max(0, round2(-geom.iframeLeft));
+  const right = Math.max(0, round2(geom.iframeWidth - left - geom.clipWidth));
+  const bottom = Math.max(0, round2(geom.iframeHeight - top - geom.clipHeight));
+  return {
+    absLeft,
+    absTop,
+    clipInset: { top, right, bottom, left },
+  };
+}
+
+/**
+ * Computes the clipped outer box and inner offset so a live
+ * `https://gemini.google.com` `<web-preview>` iframe elevated in-place sits
+ * pixel-perfectly inside a Folio Chat `InteractiveAppCard` preview slot without
+ * ever bleeding over headers, sidebars, or composers during scrolling.
  */
 export function computePortalGeometry(
   rect: PortalViewportRect | null | undefined,
@@ -90,13 +133,13 @@ export function computePortalGeometry(
 
   return {
     visible: true,
-    clipLeft: Math.round(clipLeft * 100) / 100,
-    clipTop: Math.round(clipTop * 100) / 100,
-    clipWidth: Math.round(clipWidth * 100) / 100,
-    clipHeight: Math.round(clipHeight * 100) / 100,
-    iframeLeft: Math.round((absLeft - clipLeft) * 100) / 100,
-    iframeTop: Math.round((absTop - clipTop) * 100) / 100,
-    iframeWidth: Math.round(rect.width * 100) / 100,
-    iframeHeight: Math.round(rect.height * 100) / 100,
+    clipLeft: round2(clipLeft),
+    clipTop: round2(clipTop),
+    clipWidth: round2(clipWidth),
+    clipHeight: round2(clipHeight),
+    iframeLeft: round2(absLeft - clipLeft),
+    iframeTop: round2(absTop - clipTop),
+    iframeWidth: round2(rect.width),
+    iframeHeight: round2(rect.height),
   };
 }

@@ -165,6 +165,23 @@
     // Ignore if non-writable
   }
 
+  try {
+    const origWinPostMessage = Window.prototype.postMessage;
+    Window.prototype.postMessage = function patchedWinPostMessage(
+      message: unknown,
+      ...rest: unknown[]
+    ) {
+      try {
+        scanValueForHtml(message, 0);
+      } catch {
+        // Never disrupt Gemini window messaging
+      }
+      return (origWinPostMessage as (...a: unknown[]) => void).apply(this, [message, ...rest]);
+    };
+  } catch {
+    // Ignore if non-writable
+  }
+
   const origCreateObjectURL = URL.createObjectURL.bind(URL);
   const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
 

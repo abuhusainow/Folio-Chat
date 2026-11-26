@@ -88,21 +88,30 @@ function sniffMimeFromBytes(buffer: ArrayBuffer): string | null {
 
 async function fetchMediaAsDataUrl(
   url: string
-): Promise<{ ok: true; dataUrl: string; mimeType: string } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; dataUrl: string; mimeType: string; status: number }
+  | { ok: false; error: string; status?: number }
+> {
   if (!/^https?:\/\//i.test(url)) {
     return { ok: false, error: 'Ungültige Medien-URL' };
   }
 
   let response: Response | null = null;
+  let lastStatus: number | undefined;
   // Try with Google session cookies first (required for authenticated lh3.googleusercontent.com/gg/* AI images/GIFs/videos)
   for (const credentials of ['include', 'omit'] as const) {
     try {
       const res = await fetch(url, { credentials, redirect: 'follow' });
+      lastStatus = res.status;
       const ct = (res.headers.get('content-type') ?? '').toLowerCase();
       // Reject HTTP 200 Google Sign-In / interstitial HTML pages masquerading as media!
       if (res.ok && !ct.includes('text/html') && !ct.includes('application/xhtml')) {
         response = res;
         break;
+      }
+      if (res.ok && (ct.includes('text/html') || ct.includes('application/xhtml'))) {
+        // Interstitial / login redirect masquerading as HTTP 200 HTML -> signal auth/expired status
+        lastStatus = 403;
       }
     } catch {
       // Try next credentials mode
@@ -110,20 +119,20 @@ async function fetchMediaAsDataUrl(
   }
 
   if (!response) {
-    return { ok: false, error: 'Medium konnte nicht geladen werden.' };
+    return { ok: false, error: 'Medium konnte nicht geladen werden.', status: lastStatus };
   }
 
   const contentLength = Number(response.headers.get('content-length') ?? '0');
   if (contentLength > MAX_MEDIA_BYTES) {
-    return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.' };
+    return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.', status: response.status };
   }
 
   const buffer = await response.arrayBuffer();
   if (buffer.byteLength === 0) {
-    return { ok: false, error: 'Leere Medienantwort.' };
+    return { ok: false, error: 'Leere Medienantwort.', status: response.status };
   }
   if (buffer.byteLength > MAX_MEDIA_BYTES) {
-    return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.' };
+    return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.', status: response.status };
   }
 
   const sniffed = sniffMimeFromBytes(buffer);
@@ -133,6 +142,7 @@ async function fetchMediaAsDataUrl(
     ok: true,
     dataUrl: `data:${mimeType};base64,${base64}`,
     mimeType,
+    status: response.status,
   };
 }
 
@@ -682,12 +692,229 @@ chromeApi?.action?.onClicked?.addListener((tab) => {
   }
 });
 
-chromeApi?.runtime?.onMessage?.addListener((rawMsg, _sender, sendResponse) => {
+interface ScfCapturedHtmlMessage {
+  type: 'FOLIO_SCF_HTML_CAPTURED';
+  scfOrigin: string;
+  frameUrl?: string;
+  html: string;
+  title?: string;
+  source?: string;
+}
+
+interface ChromeScriptingApi {
+  executeScript?: <T = unknown>(injection: {
+    target: { tabId: number; allFrames?: boolean };
+    func: () => T | Promise<T>;
+  }) => Promise<Array<{ frameId?: number; result?: T }>>;
+}
+
+function getChromeScriptingApi(): ChromeScriptingApi | undefined {
+  const g = globalThis as unknown as { chrome?: { scripting?: ChromeScriptingApi } };
+  return g.chrome?.scripting;
+}
+
+/**
+ * Self-contained function executed via `chrome.scripting.executeScript({ allFrames: true })`
+ * to capture HTML from already-mounted `*.scf.usercontent.goog` / `blob:https://*.scf.usercontent.goog/*`
+ * frames (e.g., tabs that were open before the extension was loaded/reloaded).
+ */
+async function inlineCaptureScfFrame(): Promise<{
+  scfOrigin: string;
+  frameUrl: string;
+  html: string;
+  title?: string;
+  source: string;
+} | null> {
+  if (window === window.top) return null;
+
+  let scfOrigin = '';
+  try {
+    if (
+      window.location.origin &&
+      /^https:\/\/[^/]+\.usercontent\.goog$/i.test(window.location.origin)
+    ) {
+      scfOrigin = window.location.origin.toLowerCase();
+    } else {
+      const cleaned = window.location.href.replace(/^blob:/i, '');
+      const parsed = new URL(cleaned);
+      if (/\.usercontent\.goog$/i.test(parsed.hostname)) {
+        scfOrigin = parsed.origin.toLowerCase();
+      }
+    }
+  } catch {
+    return null;
+  }
+  if (!scfOrigin) return null;
+
+  const isRenderable = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (trimmed.length < 120 || trimmed.length > 3 * 1024 * 1024) return false;
+    if (
+      !/<!doctype\s+html/i.test(trimmed) &&
+      !/<html[\s>]/i.test(trimmed) &&
+      !/<body[\s>]/i.test(trimmed)
+    ) {
+      return false;
+    }
+    return (
+      /<(canvas|svg|script|style|table|form|input|button|h1|h2|h3)\b/i.test(trimmed) ||
+      trimmed.length >= 600
+    );
+  };
+
+  let html = '';
+  let source = '';
+
+  // Tier 2: Same-origin fetch(location.href) for pristine blob: document source
+  if (window.location.protocol === 'blob:') {
+    try {
+      const res = await fetch(window.location.href);
+      if (res.ok) {
+        const text = (await res.text()).trim();
+        if (isRenderable(text)) {
+          html = text;
+          source = 'scf-scripting-blob-fetch';
+        }
+      }
+    } catch {
+      // Fall through to DOM serialization
+    }
+  }
+
+  // Tier 3: Live DOM fallback
+  if (!html && document.documentElement && document.body) {
+    const bodyHtml = document.body.innerHTML.trim();
+    if (
+      bodyHtml.length >= 120 ||
+      Boolean(
+        document.body.querySelector(
+          'canvas, svg, table, form, iframe, [class*="widget"], [class*="card"]'
+        )
+      )
+    ) {
+      const serialized = `<!DOCTYPE html>\n${document.documentElement.outerHTML}`;
+      if (isRenderable(serialized)) {
+        html = serialized;
+        source = 'scf-scripting-dom';
+      }
+    }
+  }
+
+  if (!html) return null;
+
+  const titleMatch =
+    html.match(/<title[^>]*>([^<]{1,120})<\/title>/i) ||
+    html.match(/<h1[^>]*>([^<]{1,120})<\/h1>/i) ||
+    html.match(/<h2[^>]*>([^<]{1,120})<\/h2>/i);
+  const title = titleMatch?.[1]?.trim() || undefined;
+
+  return {
+    scfOrigin,
+    frameUrl: window.location.href,
+    html,
+    title,
+    source,
+  };
+}
+
+async function requestScfCaptureForTab(tabId: number): Promise<number> {
+  let capturedCount = 0;
+
+  // 1. Ping any already-injected `scfCapture.js` subframes in this tab
+  try {
+    chromeApi?.tabs?.sendMessage?.(tabId, { type: 'FOLIO_REQUEST_SCF_CAPTURE' }, () => {
+      void chromeApi?.runtime?.lastError;
+    });
+  } catch {
+    // Ignore
+  }
+
+  // 2. Fallback: run `chrome.scripting.executeScript({ allFrames: true })` for already-open tabs
+  const scripting = getChromeScriptingApi();
+  if (!scripting?.executeScript) return capturedCount;
+
+  try {
+    const results = await scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: inlineCaptureScfFrame,
+    });
+    if (!Array.isArray(results)) return capturedCount;
+    for (const item of results) {
+      const captured = item?.result;
+      if (!captured?.scfOrigin || !captured?.html) continue;
+      capturedCount += 1;
+      const relayMsg: ScfCapturedHtmlMessage = {
+        type: 'FOLIO_SCF_HTML_CAPTURED',
+        scfOrigin: captured.scfOrigin,
+        frameUrl: captured.frameUrl,
+        html: captured.html,
+        title: captured.title,
+        source: captured.source,
+      };
+      try {
+        chromeApi?.tabs?.sendMessage?.(tabId, relayMsg, () => {
+          void chromeApi?.runtime?.lastError;
+        });
+      } catch {
+        // Ignore
+      }
+    }
+  } catch {
+    // Ignore if tab is closed or scripting unavailable
+  }
+
+  return capturedCount;
+}
+
+chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
   const msg = rawMsg as
-    | ({ type?: 'FOLIO_FETCH_MEDIA'; url?: string } | BackgroundDriveSyncRequest)
+    | (
+        | { type?: 'FOLIO_FETCH_MEDIA'; url?: string }
+        | { type?: 'FOLIO_REQUEST_SCF_CAPTURE' }
+        | ScfCapturedHtmlMessage
+        | BackgroundDriveSyncRequest
+      )
     | null;
 
   if (!msg || typeof msg !== 'object') return undefined;
+
+  if (msg.type === 'FOLIO_SCF_HTML_CAPTURED' && typeof msg.html === 'string' && typeof msg.scfOrigin === 'string') {
+    const tabId = (sender as { tab?: { id?: number } } | undefined)?.tab?.id;
+    if (typeof tabId === 'number') {
+      try {
+        chromeApi?.tabs?.sendMessage?.(
+          tabId,
+          {
+            type: 'FOLIO_SCF_HTML_CAPTURED',
+            scfOrigin: msg.scfOrigin,
+            frameUrl: msg.frameUrl,
+            html: msg.html,
+            title: msg.title,
+            source: msg.source,
+          } satisfies ScfCapturedHtmlMessage,
+          () => {
+            void chromeApi?.runtime?.lastError;
+          }
+        );
+      } catch {
+        // Ignore if top frame content script is not mounted
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === 'FOLIO_REQUEST_SCF_CAPTURE') {
+    const tabId = (sender as { tab?: { id?: number } } | undefined)?.tab?.id;
+    if (typeof tabId !== 'number') {
+      sendResponse({ ok: false, capturedCount: 0 });
+      return false;
+    }
+    void requestScfCaptureForTab(tabId)
+      .then((capturedCount) => sendResponse({ ok: true, capturedCount }))
+      .catch(() => sendResponse({ ok: false, capturedCount: 0 }));
+    return true;
+  }
 
   if (msg.type === 'FOLIO_FETCH_MEDIA' && typeof msg.url === 'string') {
     void fetchMediaAsDataUrl(msg.url)
