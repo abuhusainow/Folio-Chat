@@ -326,6 +326,10 @@ export default function App() {
     triggeredAt: number;
     forceNewWindow?: boolean;
   } | null>(null);
+  const [columnCloseTarget, setColumnCloseTarget] = useState<{
+    nodeId: string;
+    triggeredAt: number;
+  } | null>(null);
   const [unreadNotesCount, setUnreadNotesCount] = useState(0);
   const [focusNoteHighlightId, setFocusNoteHighlightId] = useState<string | null>(null);
   const lastChatViewModeRef = useRef<'chat' | 'columns' | 'split'>('split');
@@ -2124,6 +2128,7 @@ export default function App() {
     setDraftBranch(null);
     setInspectedNodeId(null);
     setColumnJumpTarget(null);
+    setColumnCloseTarget(null);
     setChatVisibleNodeId(null);
     setColumnViewportMarkers([]);
     setUnreadNotesCount(0);
@@ -2162,6 +2167,7 @@ export default function App() {
     setDraftBranch(null);
     setInspectedNodeId(null);
     setColumnJumpTarget(null);
+    setColumnCloseTarget(null);
     setChatVisibleNodeId(null);
     setColumnViewportMarkers([]);
     setUnreadNotesCount(0);
@@ -2350,6 +2356,15 @@ export default function App() {
         setViewMode('columns');
       }
       setColumnJumpTarget({ nodeId, triggeredAt: Date.now(), forceNewWindow: true });
+    },
+    [activeConversation.nodes, viewMode]
+  );
+
+  const handleCloseNodeWindow = useCallback(
+    (nodeId: string) => {
+      if (!activeConversation.nodes[nodeId]) return;
+      if (viewMode !== 'columns') return;
+      setColumnCloseTarget({ nodeId, triggeredAt: Date.now() });
     },
     [activeConversation.nodes, viewMode]
   );
@@ -3256,6 +3271,7 @@ export default function App() {
               draftBranch={draftBranch}
               inlineQuote={inlineQuote}
               jumpTarget={columnJumpTarget}
+              closeTarget={columnCloseTarget}
               onViewportMarkersChange={setColumnViewportMarkers}
               isStreaming={isStreaming}
               streamingNodeId={streamingNodeId}
@@ -3590,6 +3606,7 @@ export default function App() {
           isStreaming={isStreaming}
           onSelectNode={handleSelectGraphNode}
           onOpenNodeAsWindow={handleOpenNodeAsWindow}
+          onCloseNodeWindow={viewMode === 'columns' ? handleCloseNodeWindow : undefined}
           onStartBranchFrom={(nodeId) => {
             if (viewMode === 'columns') {
               handleOpenSideBranchPane({ parentId: nodeId });

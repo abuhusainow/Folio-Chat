@@ -112,6 +112,10 @@ interface FolioColumnsViewProps {
     forceNewWindow?: boolean;
     highlightId?: string;
   } | null;
+  closeTarget?: {
+    nodeId: string;
+    triggeredAt: number;
+  } | null;
   onViewportMarkersChange?: (markers: ActiveViewportMarker[]) => void;
   isStreaming: boolean;
   streamingNodeId: string | null;
@@ -195,6 +199,7 @@ export function FolioColumnsView({
   draftBranch,
   inlineQuote,
   jumpTarget,
+  closeTarget,
   onViewportMarkersChange,
   isStreaming,
   streamingNodeId,
@@ -908,6 +913,22 @@ export function FolioColumnsView({
     },
     [focusedWindowRootId]
   );
+
+  // Ctrl+Click on an open tile in the floating 2D-Baum window closes that column in Spalten
+  useEffect(() => {
+    if (!consumeFreshJump('spalten-close', closeTarget?.triggeredAt) || !closeTarget) return;
+    const conv = conversationRef.current;
+    const currentOpenIds = openWindowRootIdsRef.current;
+    if (!conv.nodes[closeTarget.nodeId]) return;
+
+    const containingOpenRoot = currentOpenIds.find((rootId) =>
+      getLinearBranchThread(conv, rootId).some((n) => n.id === closeTarget.nodeId)
+    );
+    const branchRoot = containingOpenRoot ?? findBranchRootForNode(conv, closeTarget.nodeId);
+    if (!branchRoot || !currentOpenIds.includes(branchRoot)) return;
+
+    handleCloseWindow(branchRoot);
+  }, [closeTarget, handleCloseWindow]);
 
   // Keyboard navigation between open parallel windows (configurable: Strg+←/→ on Windows, Alt+←/→ on macOS)
   useEffect(() => {

@@ -85,6 +85,7 @@ interface BranchGraph2DProps {
   isStreaming?: boolean;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
   onOpenNodeAsWindow?: (nodeId: string) => void;
+  onCloseNodeWindow?: (nodeId: string) => void;
   onStartBranchFrom: (nodeId: string) => void;
   onSetBranchColor?: (
     nodeId: string,
@@ -122,6 +123,7 @@ export function BranchGraph2D({
   isStreaming = false,
   onSelectNode,
   onOpenNodeAsWindow,
+  onCloseNodeWindow,
   onStartBranchFrom,
   onSetBranchColor,
   onSetMultiBranchColor,
@@ -1578,6 +1580,13 @@ export function BranchGraph2D({
                             );
                             return;
                           }
+                          if ((e.ctrlKey || e.metaKey) && onCloseNodeWindow) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setPopoverState(null);
+                            onCloseNodeWindow(entry.rootNodeId);
+                            return;
+                          }
                           setPopoverState(null);
                           onSelectNode(entry.leafNodeId);
                         }}
@@ -1799,6 +1808,13 @@ export function BranchGraph2D({
                 if (e.altKey) {
                   e.preventDefault();
                   handleAltSelectTile(node.id, e.ctrlKey || e.metaKey);
+                  return;
+                }
+                if ((e.ctrlKey || e.metaKey) && onCloseNodeWindow) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setPopoverState(null);
+                  onCloseNodeWindow(node.id);
                   return;
                 }
                 setPopoverState(null);
