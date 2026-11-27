@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ImgHTMLAttributes } from 'react';
+import { useEffect, useMemo, useRef, useState, type ImgHTMLAttributes } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
@@ -49,7 +49,38 @@ function extensionFromMime(mimeType: string, fallback = 'bin'): string {
   return fallback;
 }
 
+const SAFE_IMAGE_DATA_RE = /^data:image\/(png|jpeg|jpg|gif|webp|avif|bmp);base64,/i;
+const SAFE_VIDEO_DATA_RE = /^data:video\/[a-z0-9.+-]+;base64,/i;
+const SAFE_AUDIO_DATA_RE = /^data:audio\/[a-z0-9.+-]+;base64,/i;
+
+function isSafeMediaUrl(url: string, kind: 'video' | 'audio' | 'image'): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^blob:https?:\/\//i.test(trimmed)) return true;
+  if (kind === 'video') return SAFE_VIDEO_DATA_RE.test(trimmed);
+  if (kind === 'audio') return SAFE_AUDIO_DATA_RE.test(trimmed);
+  return SAFE_IMAGE_DATA_RE.test(trimmed);
+}
+
+function isSafeDownloadHref(href: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed) return false;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^blob:(https?:|chrome-extension:)\/\//i.test(trimmed)) return true;
+  if (
+    SAFE_IMAGE_DATA_RE.test(trimmed) ||
+    SAFE_VIDEO_DATA_RE.test(trimmed) ||
+    SAFE_AUDIO_DATA_RE.test(trimmed) ||
+    /^data:text\/plain(?:;charset=[^;,]+)?(?:;base64)?,/i.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function triggerDownload(href: string, filename: string): void {
+  if (!isSafeDownloadHref(href)) return;
   const a = document.createElement('a');
   a.href = href;
   a.download = filename;
@@ -93,9 +124,19 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
   const [failed, setFailed] = useState<boolean>(false);
   const [attemptedProxy, setAttemptedProxy] = useState<boolean>(shouldPreProxy);
   const [lightboxOpen, setLightboxOpen] = useState<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const fetchSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const seq = ++fetchSeqRef.current;
     const preProxy = needsExtensionMediaProxy(rawSrc);
     setFailed(false);
     setResolvedMime('');
@@ -115,18 +156,24 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
 
     setResolvedSrc('');
     setIsLoading(true);
-    void fetchMediaViaExtension(rawSrc, { targetGeminiChatId: messageGeminiChatId }).then((entry) => {
-      if (cancelled) return;
-      if (entry?.dataUrl) {
-        setResolvedSrc(entry.dataUrl);
-        setResolvedMime(entry.mimeType);
-        setIsLoading(false);
-      } else {
-        // Fall back to direct URL if proxy failed
+    void fetchMediaViaExtension(rawSrc, { targetGeminiChatId: messageGeminiChatId })
+      .then((entry) => {
+        if (cancelled || !isMountedRef.current || fetchSeqRef.current !== seq) return;
+        if (entry?.dataUrl) {
+          setResolvedSrc(entry.dataUrl);
+          setResolvedMime(entry.mimeType);
+          setIsLoading(false);
+        } else {
+          // Fall back to direct URL if proxy failed
+          setResolvedSrc(rawSrc);
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (cancelled || !isMountedRef.current || fetchSeqRef.current !== seq) return;
         setResolvedSrc(rawSrc);
         setIsLoading(false);
-      }
-    });
+      });
 
     return () => {
       cancelled = true;
@@ -150,18 +197,26 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
 
   const handleImgError = () => {
     if (!attemptedProxy && isExtensionMode() && /^https?:\/\//i.test(rawSrc)) {
+      const seq = ++fetchSeqRef.current;
       setAttemptedProxy(true);
       setIsLoading(true);
-      void fetchMediaViaExtension(rawSrc).then((entry) => {
-        if (entry?.dataUrl) {
-          setResolvedSrc(entry.dataUrl);
-          setResolvedMime(entry.mimeType);
-          setFailed(false);
-        } else {
+      void fetchMediaViaExtension(rawSrc, { targetGeminiChatId: messageGeminiChatId })
+        .then((entry) => {
+          if (!isMountedRef.current || fetchSeqRef.current !== seq) return;
+          if (entry?.dataUrl) {
+            setResolvedSrc(entry.dataUrl);
+            setResolvedMime(entry.mimeType);
+            setFailed(false);
+          } else {
+            setFailed(true);
+          }
+          setIsLoading(false);
+        })
+        .catch(() => {
+          if (!isMountedRef.current || fetchSeqRef.current !== seq) return;
           setFailed(true);
-        }
-        setIsLoading(false);
-      });
+          setIsLoading(false);
+        });
       return;
     }
     setFailed(true);
@@ -170,30 +225,39 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
 
   const handleRetryProxy = () => {
     if (!rawSrc) return;
+    const seq = ++fetchSeqRef.current;
     setFailed(false);
     setIsLoading(true);
     setAttemptedProxy(true);
     void fetchMediaViaExtension(rawSrc, {
       forceRefresh: true,
       targetGeminiChatId: messageGeminiChatId,
-    }).then((entry) => {
-      if (entry?.dataUrl) {
-        setResolvedSrc(entry.dataUrl);
-        setResolvedMime(entry.mimeType);
-        setFailed(false);
-      } else {
+    })
+      .then((entry) => {
+        if (!isMountedRef.current || fetchSeqRef.current !== seq) return;
+        if (entry?.dataUrl) {
+          setResolvedSrc(entry.dataUrl);
+          setResolvedMime(entry.mimeType);
+          setFailed(false);
+        } else {
+          setResolvedSrc(rawSrc);
+          setFailed(true);
+          // For stale/revoked blob: URLs or expired signed Google media URLs, ask Gemini content script to re-sync fresh URLs
+          if (
+            isExtensionMode() &&
+            (rawSrc.startsWith('blob:') || GOOGLE_AUTH_MEDIA_RE.test(rawSrc))
+          ) {
+            requestGeminiSync();
+          }
+        }
+        setIsLoading(false);
+      })
+      .catch(() => {
+        if (!isMountedRef.current || fetchSeqRef.current !== seq) return;
         setResolvedSrc(rawSrc);
         setFailed(true);
-        // For stale/revoked blob: URLs or expired signed Google media URLs, ask Gemini content script to re-sync fresh URLs
-        if (
-          isExtensionMode() &&
-          (rawSrc.startsWith('blob:') || GOOGLE_AUTH_MEDIA_RE.test(rawSrc))
-        ) {
-          requestGeminiSync();
-        }
-      }
-      setIsLoading(false);
-    });
+        setIsLoading(false);
+      });
   };
 
   const handleDownload = async () => {
@@ -204,10 +268,16 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
       return;
     }
     if (isExtensionMode()) {
-      const entry = await fetchMediaViaExtension(rawSrc);
-      if (entry?.dataUrl) {
-        triggerDownload(entry.dataUrl, filename);
-        return;
+      try {
+        const entry = await fetchMediaViaExtension(rawSrc, {
+          targetGeminiChatId: messageGeminiChatId,
+        });
+        if (entry?.dataUrl) {
+          triggerDownload(entry.dataUrl, filename);
+          return;
+        }
+      } catch {
+        // Fall through to direct URL open
       }
     }
     if (/^https?:\/\//i.test(rawSrc)) {
@@ -353,6 +423,7 @@ export function GeminiMediaImage(props: ImgHTMLAttributes<HTMLImageElement>) {
             <img
               src={resolvedSrc}
               alt={alt}
+              referrerPolicy="no-referrer"
               className="max-h-[82vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
             />
           </div>,
@@ -375,10 +446,12 @@ export function parseFolioVideoBlock(raw: string): FolioVideoPayload | null {
   try {
     const parsed = JSON.parse(raw.trim()) as Partial<FolioVideoPayload>;
     const src = typeof parsed.src === 'string' ? parsed.src.trim() : '';
-    if (!src) return null;
+    if (!isSafeMediaUrl(src, 'video')) return null;
+    const rawPoster = typeof parsed.poster === 'string' ? parsed.poster.trim() : '';
+    const poster = rawPoster && isSafeMediaUrl(rawPoster, 'image') ? rawPoster : undefined;
     return {
       src,
-      poster: typeof parsed.poster === 'string' ? parsed.poster.trim() : undefined,
+      poster,
       title: typeof parsed.title === 'string' ? parsed.title.trim() : undefined,
       loop: Boolean(parsed.loop),
       muted: Boolean(parsed.muted),
@@ -394,6 +467,7 @@ export function parseFolioVideoBlock(raw: string): FolioVideoPayload | null {
  * with automatic authenticated media proxying in Extension mode.
  */
 export function GeminiVideoCard({ payload }: { payload: FolioVideoPayload }) {
+  const messageGeminiChatId = useMessageGeminiChatId();
   const shouldPreProxy = useMemo(() => needsExtensionMediaProxy(payload.src), [payload.src]);
   const [videoUrl, setVideoUrl] = useState<string>(shouldPreProxy ? '' : payload.src);
   const [mimeType, setMimeType] = useState<string>('video/mp4');
@@ -413,24 +487,30 @@ export function GeminiVideoCard({ payload }: { payload: FolioVideoPayload }) {
 
     setLoading(true);
     setVideoUrl('');
-    void fetchMediaViaExtension(payload.src).then((entry) => {
-      if (cancelled) return;
-      if (entry?.dataUrl) {
-        const blobUrl = dataUrlToBlobUrl(entry.dataUrl);
-        createdBlobUrl = blobUrl;
-        setVideoUrl(blobUrl || entry.dataUrl);
-        setMimeType(entry.mimeType || 'video/mp4');
-      } else {
+    void fetchMediaViaExtension(payload.src, { targetGeminiChatId: messageGeminiChatId })
+      .then((entry) => {
+        if (cancelled) return;
+        if (entry?.dataUrl) {
+          const blobUrl = dataUrlToBlobUrl(entry.dataUrl);
+          createdBlobUrl = blobUrl;
+          setVideoUrl(blobUrl || entry.dataUrl);
+          setMimeType(entry.mimeType || 'video/mp4');
+        } else {
+          setVideoUrl(payload.src);
+        }
+        setLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
         setVideoUrl(payload.src);
-      }
-      setLoading(false);
-    });
+        setLoading(false);
+      });
 
     return () => {
       cancelled = true;
       if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
     };
-  }, [payload.src, shouldPreProxy]);
+  }, [payload.src, shouldPreProxy, messageGeminiChatId]);
 
   const badgeLabel = payload.loop && payload.muted
     ? 'GIF'
@@ -446,13 +526,21 @@ export function GeminiVideoCard({ payload }: { payload: FolioVideoPayload }) {
       return;
     }
     if (isExtensionMode()) {
-      const entry = await fetchMediaViaExtension(payload.src);
-      if (entry?.dataUrl) {
-        triggerDownload(entry.dataUrl, filename);
-        return;
+      try {
+        const entry = await fetchMediaViaExtension(payload.src, {
+          targetGeminiChatId: messageGeminiChatId,
+        });
+        if (entry?.dataUrl) {
+          triggerDownload(entry.dataUrl, filename);
+          return;
+        }
+      } catch {
+        // Fall through to direct URL open
       }
     }
-    window.open(payload.src, '_blank', 'noopener,noreferrer');
+    if (/^https?:\/\//i.test(payload.src)) {
+      window.open(payload.src, '_blank', 'noopener,noreferrer');
+    }
   };
 
   return (
@@ -563,6 +651,10 @@ export function parseFolioYouTubeBlock(raw: string): FolioYouTubePayload | null 
 
 export function GeminiYouTubeCard({ payload }: { payload: FolioYouTubePayload }) {
   const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    setPlaying(false);
+  }, [payload.videoId]);
   const thumbUrl = `https://i.ytimg.com/vi/${payload.videoId}/hqdefault.jpg`;
   const embedUrl = `https://www.youtube-nocookie.com/embed/${payload.videoId}?autoplay=1&rel=0`;
 
@@ -634,7 +726,7 @@ export function parseFolioAudioBlock(raw: string): FolioAudioPayload | null {
   try {
     const parsed = JSON.parse(raw.trim()) as Partial<FolioAudioPayload>;
     const src = typeof parsed.src === 'string' ? parsed.src.trim() : '';
-    if (!src) return null;
+    if (!isSafeMediaUrl(src, 'audio')) return null;
     return {
       src,
       title: typeof parsed.title === 'string' ? parsed.title.trim() : undefined,
@@ -645,33 +737,50 @@ export function parseFolioAudioBlock(raw: string): FolioAudioPayload | null {
 }
 
 export function GeminiAudioCard({ payload }: { payload: FolioAudioPayload }) {
+  const messageGeminiChatId = useMessageGeminiChatId();
   const shouldPreProxy = useMemo(() => needsExtensionMediaProxy(payload.src), [payload.src]);
   const [audioUrl, setAudioUrl] = useState<string>(shouldPreProxy ? '' : payload.src);
   const [mimeType, setMimeType] = useState<string>('audio/mpeg');
+  const [loading, setLoading] = useState<boolean>(shouldPreProxy);
+  const [error, setError] = useState<boolean>(false);
 
   useEffect(() => {
     let cancelled = false;
     let createdBlobUrl: string | null = null;
+    setError(false);
+
     if (!shouldPreProxy) {
       setAudioUrl(payload.src);
+      setLoading(false);
       return;
     }
-    void fetchMediaViaExtension(payload.src).then((entry) => {
-      if (cancelled) return;
-      if (entry?.dataUrl) {
-        const blobUrl = dataUrlToBlobUrl(entry.dataUrl);
-        createdBlobUrl = blobUrl;
-        setAudioUrl(blobUrl || entry.dataUrl);
-        setMimeType(entry.mimeType || 'audio/mpeg');
-      } else {
+
+    setLoading(true);
+    setAudioUrl('');
+    void fetchMediaViaExtension(payload.src, { targetGeminiChatId: messageGeminiChatId })
+      .then((entry) => {
+        if (cancelled) return;
+        if (entry?.dataUrl) {
+          const blobUrl = dataUrlToBlobUrl(entry.dataUrl);
+          createdBlobUrl = blobUrl;
+          setAudioUrl(blobUrl || entry.dataUrl);
+          setMimeType(entry.mimeType || 'audio/mpeg');
+        } else {
+          setAudioUrl(payload.src);
+        }
+        setLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
         setAudioUrl(payload.src);
-      }
-    });
+        setLoading(false);
+      });
+
     return () => {
       cancelled = true;
       if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
     };
-  }, [payload.src, shouldPreProxy]);
+  }, [payload.src, shouldPreProxy, messageGeminiChatId]);
 
   return (
     <div
@@ -685,7 +794,7 @@ export function GeminiAudioCard({ payload }: { payload: FolioAudioPayload }) {
             {payload.title || 'Audio'}
           </span>
         </div>
-        {audioUrl && (
+        {audioUrl && !error && (
           <button
             type="button"
             onClick={() =>
@@ -698,7 +807,22 @@ export function GeminiAudioCard({ payload }: { payload: FolioAudioPayload }) {
           </button>
         )}
       </div>
-      {audioUrl && <audio src={audioUrl} controls className="w-full h-9" />}
+      {loading ? (
+        <div className="text-xs text-slate-500 dark:text-slate-400 animate-pulse py-1.5">
+          Audio wird geladen…
+        </div>
+      ) : error || !audioUrl ? (
+        <div className="text-xs text-slate-500 dark:text-slate-400 py-1">
+          Audio konnte nicht geladen werden.
+        </div>
+      ) : (
+        <audio
+          src={audioUrl}
+          controls
+          onError={() => setError(true)}
+          className="w-full h-9"
+        />
+      )}
     </div>
   );
 }
@@ -736,13 +860,28 @@ const LANG_EXT_MAP: Record<string, string> = {
  */
 export function GeminiCodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const displayLang = language || 'code';
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch {
       // Ignore clipboard denial
     }
@@ -753,7 +892,7 @@ export function GeminiCodeBlock({ language, code }: { language: string; code: st
     const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     triggerDownload(url, `snippet.${ext}`);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
   return (

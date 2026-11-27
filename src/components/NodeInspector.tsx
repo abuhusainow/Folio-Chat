@@ -62,7 +62,13 @@ export function NodeInspector({
     setIsRenaming(false);
     setReplyText('');
     setNewBranchLabel('');
-  }, [node.id, node.branchLabel]);
+  }, [node.id]);
+
+  useEffect(() => {
+    if (!isRenaming) {
+      setLabelDraft(node.branchLabel ?? '');
+    }
+  }, [node.branchLabel, isRenaming]);
 
   const isAbandoned = node.status === 'abandoned';
 
@@ -115,6 +121,13 @@ export function NodeInspector({
                 type="text"
                 value={labelDraft}
                 onChange={(e) => setLabelDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setLabelDraft(node.branchLabel ?? '');
+                    setIsRenaming(false);
+                  }
+                }}
                 placeholder="Branch-Name..."
                 aria-label="Branch-Name bearbeiten"
                 autoFocus
@@ -129,7 +142,10 @@ export function NodeInspector({
               </button>
               <button
                 type="button"
-                onClick={() => setIsRenaming(false)}
+                onClick={() => {
+                  setLabelDraft(node.branchLabel ?? '');
+                  setIsRenaming(false);
+                }}
                 aria-label="Umbenennen abbrechen"
                 className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
               >

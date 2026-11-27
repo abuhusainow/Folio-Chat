@@ -2,17 +2,20 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import {defineConfig} from 'vite';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 // Ensure Vite bundles the EXACT KaTeX stylesheet version used by rehype-katex at runtime
 // (avoids CSS/HTML class-name mismatch when katex 0.19 is at root and 0.16 is nested in rehype-katex).
 function resolveMatchingKatexCss(): string {
   const nested = path.resolve(
-    __dirname,
+    rootDir,
     'node_modules/rehype-katex/node_modules/katex/dist/katex.min.css'
   );
   if (fs.existsSync(nested)) return nested;
-  return path.resolve(__dirname, 'node_modules/katex/dist/katex.min.css');
+  return path.resolve(rootDir, 'node_modules/katex/dist/katex.min.css');
 }
 
 export default defineConfig(() => {
@@ -31,8 +34,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -42,7 +45,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
         'katex/dist/katex.min.css': resolveMatchingKatexCss(),
       },
     },

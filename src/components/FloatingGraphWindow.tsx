@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import { Maximize2, Minimize2, Network, X } from 'lucide-react';
 import type { ActiveViewportMarker, BranchColorScope, Conversation } from '../types/chat';
 import type { BranchColorPrefs } from '../utils/branchColors';
+import type { MergeBranchOptions } from '../utils/mergeContext';
 import { BranchGraph2D } from './BranchGraph2D';
 
 interface FloatingGraphWindowProps {
@@ -9,6 +10,7 @@ interface FloatingGraphWindowProps {
   branchParentId: string | null;
   viewportMarkers?: ActiveViewportMarker[];
   colorPrefs?: BranchColorPrefs;
+  isStreaming?: boolean;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
   onOpenNodeAsWindow?: (nodeId: string) => void;
   onStartBranchFrom: (nodeId: string) => void;
@@ -16,15 +18,21 @@ interface FloatingGraphWindowProps {
     nodeId: string,
     color: string | undefined,
     scope: BranchColorScope,
+    persistAsDefault?: boolean,
+    pairedHiddenUserId?: string
+  ) => void;
+  onSetMultiBranchColor?: (
+    nodeIds: string[],
+    color: string | null,
     persistAsDefault?: boolean
   ) => void;
   onChangeDefaultColorScope?: (scope: BranchColorScope, nodeId?: string) => void;
   onDeleteSavedColor?: (color: string) => void;
   onRenameBranch?: (nodeId: string, label: string) => void;
   onCreateMergedBranch?: (
-    selectedNodeIds: string[],
+    selectedTileIds: string[],
     prompt: string,
-    options?: { branchLabel?: string; includeSummary?: boolean }
+    options?: MergeBranchOptions
   ) => void;
   onDeleteSubtree?: (nodeId: string) => void;
   onClose: () => void;
@@ -39,10 +47,12 @@ export function FloatingGraphWindow({
   branchParentId,
   viewportMarkers,
   colorPrefs,
+  isStreaming,
   onSelectNode,
   onOpenNodeAsWindow,
   onStartBranchFrom,
   onSetBranchColor,
+  onSetMultiBranchColor,
   onChangeDefaultColorScope,
   onDeleteSavedColor,
   onRenameBranch,
@@ -51,35 +61,55 @@ export function FloatingGraphWindow({
   onClose,
 }: FloatingGraphWindowProps) {
   const [isExpanded, setIsExpanded] = useState(false);
+  const windowRef = useRef<HTMLDivElement | null>(null);
+
+  const clampWindowPosition = (x: number, y: number) => {
+    if (typeof window === 'undefined') return { x, y };
+    const winWidth = windowRef.current?.offsetWidth || Math.min(520, window.innerWidth - 32);
+    const winHeight = windowRef.current?.offsetHeight || Math.min(500, window.innerHeight - 104);
+    const maxX = Math.max(12, window.innerWidth - winWidth - 12);
+    const maxY = Math.max(56, window.innerHeight - Math.min(winHeight, window.innerHeight - 68) - 12);
+    return {
+      x: Math.max(12, Math.min(maxX, x)),
+      y: Math.max(56, Math.min(maxY, y)),
+    };
+  };
+
   const [position, setPosition] = useState(() => {
     if (typeof window === 'undefined') return { x: 760, y: 108 };
+    const estWidth = Math.min(520, window.innerWidth - 32);
+    const estHeight = Math.min(500, window.innerHeight - 104);
     return {
-      x: Math.max(24, window.innerWidth - 540),
-      y: 108,
+      x: Math.max(12, Math.min(window.innerWidth - estWidth - 12, window.innerWidth - 540)),
+      y: Math.max(56, Math.min(window.innerHeight - estHeight - 12, 108)),
     };
   });
 
-  const dragOriginRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
-    null
-  );
+  const dragOriginRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   // Keep floating window inside viewport if browser resizes
   useEffect(() => {
     const handleResize = () => {
-      setPosition((prev) => ({
-        x: Math.max(16, Math.min(window.innerWidth - 360, prev.x)),
-        y: Math.max(56, Math.min(window.innerHeight - 240, prev.y)),
-      }));
+      setPosition((prev) => clampWindowPosition(prev.x, prev.y));
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
   const handleHeaderPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (isExpanded || (e.target instanceof Element && e.target.closest('button'))) return;
+    if (e.button !== 0 || isExpanded || (e.target instanceof Element && e.target.closest('button'))) {
+      return;
+    }
     setIsDragging(true);
     dragOriginRef.current = {
+      pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       origX: position.x,
@@ -94,17 +124,15 @@ export function FloatingGraphWindow({
 
   const handleHeaderPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const origin = dragOriginRef.current;
-    if (!isDragging || !origin) return;
+    if (!isDragging || !origin || origin.pointerId !== e.pointerId) return;
     const dx = e.clientX - origin.startX;
     const dy = e.clientY - origin.startY;
-    setPosition({
-      x: Math.max(12, Math.min(window.innerWidth - 320, origin.origX + dx)),
-      y: Math.max(56, Math.min(window.innerHeight - 120, origin.origY + dy)),
-    });
+    setPosition(clampWindowPosition(origin.origX + dx, origin.origY + dy));
   };
 
   const handleHeaderPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isDragging) return;
+    const origin = dragOriginRef.current;
+    if (!isDragging || (origin && origin.pointerId !== e.pointerId)) return;
     setIsDragging(false);
     dragOriginRef.current = null;
     try {
@@ -130,6 +158,7 @@ export function FloatingGraphWindow({
 
   return (
     <div
+      ref={windowRef}
       role="dialog"
       aria-label="Separates 2D-Baum-Fenster"
       data-testid="floating-graph-window"
@@ -142,6 +171,7 @@ export function FloatingGraphWindow({
         onPointerMove={handleHeaderPointerMove}
         onPointerUp={handleHeaderPointerUp}
         onPointerCancel={handleHeaderPointerUp}
+        onLostPointerCapture={handleHeaderPointerUp}
         className={`h-10 shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141821] px-3 flex items-center justify-between gap-2 select-none ${
           isExpanded ? 'cursor-default' : isDragging ? 'cursor-grabbing' : 'cursor-grab'
         }`}
@@ -187,10 +217,12 @@ export function FloatingGraphWindow({
           branchParentId={branchParentId}
           viewportMarkers={viewportMarkers}
           colorPrefs={colorPrefs}
+          isStreaming={isStreaming}
           onSelectNode={onSelectNode}
           onOpenNodeAsWindow={onOpenNodeAsWindow}
           onStartBranchFrom={onStartBranchFrom}
           onSetBranchColor={onSetBranchColor}
+          onSetMultiBranchColor={onSetMultiBranchColor}
           onChangeDefaultColorScope={onChangeDefaultColorScope}
           onDeleteSavedColor={onDeleteSavedColor}
           onRenameBranch={onRenameBranch}

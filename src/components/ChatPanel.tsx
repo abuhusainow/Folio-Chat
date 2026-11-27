@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -221,6 +221,82 @@ export function ChatPanel({
   const dictationPrefixRef = useRef<string>('');
   const wasDictatingRef = useRef<boolean>(false);
   const lastDictationSeqRef = useRef<number>(0);
+  const copyTimerRef = useRef<number | null>(null);
+  const smoothScrollTimerRef = useRef<number | null>(null);
+  const smoothScrollEndHandlerRef = useRef<(() => void) | null>(null);
+  const isSmoothScrollingToBottomRef = useRef<boolean>(false);
+  const searchHighlightRef = useRef(searchHighlight);
+  searchHighlightRef.current = searchHighlight;
+  const isStreamingRef = useRef(isStreaming);
+  isStreamingRef.current = isStreaming;
+  const conversationNodesRef = useRef(conversation.nodes);
+  conversationNodesRef.current = conversation.nodes;
+  const onVisibleNodeChangeRef = useRef(onVisibleNodeChange);
+  onVisibleNodeChangeRef.current = onVisibleNodeChange;
+
+  const cancelSmoothScrollToBottom = useCallback(() => {
+    isSmoothScrollingToBottomRef.current = false;
+    isProgrammaticScrollRef.current = false;
+    if (smoothScrollTimerRef.current !== null) {
+      window.clearTimeout(smoothScrollTimerRef.current);
+      smoothScrollTimerRef.current = null;
+    }
+    if (smoothScrollEndHandlerRef.current && scrollContainerRef.current) {
+      scrollContainerRef.current.removeEventListener(
+        'scrollend',
+        smoothScrollEndHandlerRef.current
+      );
+      smoothScrollEndHandlerRef.current = null;
+    }
+  }, []);
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      cancelSmoothScrollToBottom();
+    };
+  }, [cancelSmoothScrollToBottom]);
+
+  // Reset per-conversation transient UI state on conversation switch
+  useEffect(() => {
+    setAttachments([]);
+    setBranchLabelInput('');
+    setEditingUserNodeId(null);
+    setEditDraft('');
+    setEditBranchLabel('');
+    setOpenRetryMenuNodeId(null);
+    setOpenMoreMenuNodeId(null);
+    setHighlightPopover(null);
+    lastReportedVisibleNodeRef.current = null;
+    cancelSmoothScrollToBottom();
+  }, [conversation.id, cancelSmoothScrollToBottom]);
+
+  // Close Retry / More action menus on outside click or Escape
+  useEffect(() => {
+    if (!openRetryMenuNodeId && !openMoreMenuNodeId) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest('[data-chat-action-menu]')) return;
+      setOpenRetryMenuNodeId(null);
+      setOpenMoreMenuNodeId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenRetryMenuNodeId(null);
+        setOpenMoreMenuNodeId(null);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openRetryMenuNodeId, openMoreMenuNodeId]);
 
   // Capture existing composer text when dictation starts
   useEffect(() => {
@@ -239,7 +315,10 @@ export function ChatPanel({
     setInput(prefix ? `${prefix} ${dictationUpdate.text}` : dictationUpdate.text);
   }, [dictationUpdate]);
 
-  const activePath = getPathToNode(conversation, conversation.activeNodeId);
+  const activePath = useMemo(
+    () => getPathToNode(conversation, conversation.activeNodeId),
+    [conversation]
+  );
   const activePathNodeIds = useMemo(
     () => new Set(activePath.map((n) => n.id)),
     [activePath]
@@ -247,45 +326,71 @@ export function ChatPanel({
   const activeLeaf = activePath.length > 0 ? activePath[activePath.length - 1] : null;
   const branchTargetNode = branchParentId ? conversation.nodes[branchParentId] ?? null : null;
 
-  const handleBranchHighlightClick = (
-    highlights: TextBranchHighlight[],
-    anchorRect: DOMRect
-  ) => {
-    if (highlights.length === 0) return;
-    if (highlights.length === 1) {
-      const single = highlights[0];
-      if (single.kind === 'branch' && single.branchNodeId) {
-        if (onOpenBranchFromHighlight) {
-          onOpenBranchFromHighlight(single.branchNodeId);
-        } else {
-          onSelectBranchNode(single.branchNodeId, true);
-        }
-        return;
-      }
-      if (single.kind === 'queued' && single.queuedItemId) {
-        onFocusQueuedBranch?.(single.queuedItemId);
-        return;
-      }
-      if (single.kind === 'draft') {
-        textareaRef.current?.focus();
-        return;
-      }
-      if (single.kind === 'note') {
-        setHighlightPopover({
-          highlights,
-          top: anchorRect.top,
-          left: anchorRect.left + anchorRect.width / 2,
-        });
-        return;
+  const branchHighlightsByNodeId = useMemo(() => {
+    const map = new Map<string, TextBranchHighlight[]>();
+    for (const node of activePath) {
+      if (node.role !== 'model') continue;
+      const highlights = buildNodeTextBranchHighlights(conversation, node.id, {
+        queuedBranches,
+        draftQuote: branchParentId === node.id ? branchQuote : null,
+        openBranchIds: activePathNodeIds,
+        visibility: highlightVisibility,
+        noteHighlights: conversation.notes?.highlights,
+      });
+      if (highlights.length > 0) {
+        map.set(node.id, highlights);
       }
     }
+    return map;
+  }, [
+    activePath,
+    conversation,
+    queuedBranches,
+    branchParentId,
+    branchQuote,
+    activePathNodeIds,
+    highlightVisibility,
+  ]);
 
-    setHighlightPopover({
-      highlights,
-      top: anchorRect.top,
-      left: anchorRect.left + anchorRect.width / 2,
-    });
-  };
+  const handleBranchHighlightClick = useCallback(
+    (highlights: TextBranchHighlight[], anchorRect: DOMRect) => {
+      if (highlights.length === 0) return;
+      if (highlights.length === 1) {
+        const single = highlights[0];
+        if (single.kind === 'branch' && single.branchNodeId) {
+          if (onOpenBranchFromHighlight) {
+            onOpenBranchFromHighlight(single.branchNodeId);
+          } else {
+            onSelectBranchNode(single.branchNodeId, true);
+          }
+          return;
+        }
+        if (single.kind === 'queued' && single.queuedItemId) {
+          onFocusQueuedBranch?.(single.queuedItemId);
+          return;
+        }
+        if (single.kind === 'draft') {
+          textareaRef.current?.focus();
+          return;
+        }
+        if (single.kind === 'note') {
+          setHighlightPopover({
+            highlights,
+            top: anchorRect.top,
+            left: anchorRect.left + anchorRect.width / 2,
+          });
+          return;
+        }
+      }
+
+      setHighlightPopover({
+        highlights,
+        top: anchorRect.top,
+        left: anchorRect.left + anchorRect.width / 2,
+      });
+    },
+    [onOpenBranchFromHighlight, onSelectBranchNode, onFocusQueuedBranch]
+  );
 
   const isCurrentLeafAbandoned =
     !branchTargetNode && activeLeaf?.status === 'abandoned';
@@ -317,11 +422,19 @@ export function ChatPanel({
 
   const handleScrollContainerScroll = (el: HTMLDivElement) => {
     saveScrollPosition(scrollMemoryKey, el.scrollTop);
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (isSmoothScrollingToBottomRef.current) {
+      if (distFromBottom <= 36) {
+        cancelSmoothScrollToBottom();
+        isPinnedToBottomRef.current = true;
+        setIsDetachedFromBottom(false);
+      }
+      return;
+    }
     if (isProgrammaticScrollRef.current) {
       isProgrammaticScrollRef.current = false;
       return;
     }
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distFromBottom <= 36) {
       isPinnedToBottomRef.current = true;
       setIsDetachedFromBottom(false);
@@ -334,9 +447,20 @@ export function ChatPanel({
   const scrollToBottomAndReattach = () => {
     const container = scrollContainerRef.current;
     if (!container) return;
+    cancelSmoothScrollToBottom();
     isPinnedToBottomRef.current = true;
     setIsDetachedFromBottom(false);
-    isProgrammaticScrollRef.current = true;
+    const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distFromBottom <= 1) return;
+    isSmoothScrollingToBottomRef.current = true;
+    const onScrollEnd = () => {
+      cancelSmoothScrollToBottom();
+    };
+    smoothScrollEndHandlerRef.current = onScrollEnd;
+    container.addEventListener('scrollend', onScrollEnd, { once: true });
+    smoothScrollTimerRef.current = window.setTimeout(() => {
+      cancelSmoothScrollToBottom();
+    }, 900);
     container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
   };
 
@@ -344,37 +468,44 @@ export function ChatPanel({
   // (zero scroll animation, zero flicker, zero motion sickness!)
   useLayoutEffect(() => {
     prevActiveNodeIdRef.current = conversation.activeNodeId;
-    if (searchHighlight || isStreaming) return;
+    if (searchHighlightRef.current || isStreamingRef.current) return;
     const container = scrollContainerRef.current;
     if (!container) return;
     const savedTop = getScrollPosition(scrollMemoryKey);
     container.scrollTop = savedTop ?? 0;
     const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
-    setIsDetachedFromBottom(distFromBottom > 120);
-  }, [conversation.id, scrollMemoryKey, searchHighlight, isStreaming]);
+    const detached = distFromBottom > 120;
+    isPinnedToBottomRef.current = !detached;
+    setIsDetachedFromBottom(detached);
+  }, [conversation.id, scrollMemoryKey]);
 
   // Jump ONLY when the user explicitly clicks a tile in the 2D-Baum (fresh event) or switches branch live
   // — NEVER replays stale jumps on remount, and jumps cleanly without dizzying smooth-scroll sweeps!
   useEffect(() => {
     if (searchHighlight || isStreaming) return;
 
-    const hasFreshJump = consumeFreshJump('chat', jumpTarget?.triggeredAt);
+    const hasCandidateJump = Boolean(jumpTarget?.triggeredAt);
     const activeNodeChanged = conversation.activeNodeId !== prevActiveNodeIdRef.current;
 
-    if (!hasFreshJump && !activeNodeChanged) return;
-    prevActiveNodeIdRef.current = conversation.activeNodeId;
+    if (!hasCandidateJump && !activeNodeChanged) return;
 
-    const rawTargetId = (hasFreshJump && jumpTarget?.nodeId) || conversation.activeNodeId;
-    if (!rawTargetId) return;
+    let pulseTimeout: number | undefined;
+    let pulsedEls: HTMLElement[] = [];
 
-    const targetHighlightId = hasFreshJump ? jumpTarget?.highlightId : undefined;
-    if (targetHighlightId) {
-      let pulseTimeout: number | undefined;
-      let pulsedEls: HTMLElement[] = [];
+    const frame = window.requestAnimationFrame(() => {
+      const hasFreshJump = consumeFreshJump('chat', jumpTarget?.triggeredAt);
+      const liveActiveNodeChanged = conversation.activeNodeId !== prevActiveNodeIdRef.current;
+      if (!hasFreshJump && !liveActiveNodeChanged) return;
+      prevActiveNodeIdRef.current = conversation.activeNodeId;
 
-      const frame = window.requestAnimationFrame(() => {
-        const container = scrollContainerRef.current;
-        if (!container) return;
+      const rawTargetId = (hasFreshJump && jumpTarget?.nodeId) || conversation.activeNodeId;
+      if (!rawTargetId) return;
+
+      const container = scrollContainerRef.current;
+      if (!container) return;
+
+      const targetHighlightId = hasFreshJump ? jumpTarget?.highlightId : undefined;
+      if (targetHighlightId) {
         const markEls = Array.from(
           container.querySelectorAll<HTMLElement>(
             `[data-note-highlight-id="${CSS.escape(targetHighlightId)}"]`
@@ -400,31 +531,21 @@ export function ChatPanel({
             }
             pulsedEls = [];
           }, 1600);
-          onVisibleNodeChange?.(rawTargetId);
+          onVisibleNodeChangeRef.current?.(rawTargetId);
         }
-      });
+        return;
+      }
 
-      return () => {
-        window.cancelAnimationFrame(frame);
-        if (pulseTimeout !== undefined) window.clearTimeout(pulseTimeout);
-        for (const el of pulsedEls) {
-          el.classList.remove('folio-highlight-pulse');
-        }
-      };
-    }
+      // If targeting a Gemini reply, align the top of its paired User prompt so you read from the start
+      const nodes = conversationNodesRef.current;
+      const targetNode = nodes[rawTargetId];
+      const scrollTargetId =
+        targetNode?.role === 'model' &&
+        targetNode.parentId &&
+        nodes[targetNode.parentId]?.role === 'user'
+          ? targetNode.parentId
+          : rawTargetId;
 
-    // If targeting a Gemini reply, align the top of its paired User prompt so you read from the start
-    const targetNode = conversation.nodes[rawTargetId];
-    const scrollTargetId =
-      targetNode?.role === 'model' &&
-      targetNode.parentId &&
-      conversation.nodes[targetNode.parentId]?.role === 'user'
-        ? targetNode.parentId
-        : rawTargetId;
-
-    const frame = window.requestAnimationFrame(() => {
-      const container = scrollContainerRef.current;
-      if (!container) return;
       const targetEl = container.querySelector<HTMLElement>(
         `[data-chat-node-id="${CSS.escape(scrollTargetId)}"]`
       );
@@ -434,11 +555,18 @@ export function ChatPanel({
         const targetTop = Math.max(0, container.scrollTop + (targetRect.top - containerRect.top) - 16);
         container.scrollTop = targetTop;
         saveScrollPosition(scrollMemoryKey, targetTop);
-        onVisibleNodeChange?.(rawTargetId);
+        onVisibleNodeChangeRef.current?.(rawTargetId);
       }
     });
-    return () => window.cancelAnimationFrame(frame);
-  }, [conversation.activeNodeId, conversation.nodes, jumpTarget, scrollMemoryKey, searchHighlight, isStreaming, onVisibleNodeChange]);
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (pulseTimeout !== undefined) window.clearTimeout(pulseTimeout);
+      for (const el of pulsedEls) {
+        el.classList.remove('folio-highlight-pulse');
+      }
+    };
+  }, [conversation.id, conversation.activeNodeId, jumpTarget, scrollMemoryKey, searchHighlight, isStreaming]);
 
   // Live scroll-position tracker: report which message tile is currently in the reading band for 2D-Baum sync
   const lastReportedVisibleNodeRef = useRef<string | null>(null);
@@ -516,8 +644,11 @@ export function ChatPanel({
     if (!isStreaming || searchHighlight || !isPinnedToBottomRef.current) return;
     const container = scrollContainerRef.current;
     if (!container) return;
-    isProgrammaticScrollRef.current = true;
-    container.scrollTop = container.scrollHeight;
+    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    if (maxTop - container.scrollTop > 1) {
+      isProgrammaticScrollRef.current = true;
+      container.scrollTop = container.scrollHeight;
+    }
   }, [isStreaming, streamingNodeId, streamingText.length, searchHighlight]);
 
   // Scroll smoothly to clicked search hit and highlight matching words via CSS Custom Highlight API
@@ -539,7 +670,9 @@ export function ChatPanel({
     }
 
     const frame = window.requestAnimationFrame(() => {
-      const targetEl = document.querySelector<HTMLElement>(
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const targetEl = container.querySelector<HTMLElement>(
         `[data-chat-node-id="${CSS.escape(searchHighlight.nodeId)}"]`
       );
       if (!targetEl) return;
@@ -607,8 +740,12 @@ export function ChatPanel({
         .replace(/\[[^\]]*\]\(#folio-prompt:[^)]*\)/g, '')
         .trim();
       await navigator.clipboard.writeText(cleaned || node.content);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
       setCopiedId(node.id);
-      window.setTimeout(() => {
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
         setCopiedId((prev) => (prev === node.id ? null : prev));
       }, 1500);
     } catch {
@@ -712,9 +849,17 @@ export function ChatPanel({
         onScroll={(e) => handleScrollContainerScroll(e.currentTarget)}
         onWheel={(e) => {
           // Immediately detach auto-scroll the instant the user scrolls upward!
-          if (e.deltaY < 0 && isPinnedToBottomRef.current) {
-            isPinnedToBottomRef.current = false;
-            setIsDetachedFromBottom(true);
+          if (e.deltaY < 0) {
+            cancelSmoothScrollToBottom();
+            if (isPinnedToBottomRef.current) {
+              isPinnedToBottomRef.current = false;
+              setIsDetachedFromBottom(true);
+            }
+          }
+        }}
+        onTouchStart={() => {
+          if (isSmoothScrollingToBottomRef.current) {
+            cancelSmoothScrollToBottom();
           }
         }}
         onTouchMove={() => {
@@ -915,8 +1060,15 @@ export function ChatPanel({
                           >
                             <textarea
                               rows={3}
+                              autoFocus
                               value={editDraft}
                               onChange={(e) => setEditDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingUserNodeId(null);
+                                }
+                              }}
                               aria-label="Prompt bearbeiten"
                               className="w-full resize-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
                             />
@@ -1106,14 +1258,7 @@ export function ChatPanel({
                             branchHighlights={
                               isStreamingThis
                                 ? undefined
-                                : buildNodeTextBranchHighlights(conversation, node.id, {
-                                    queuedBranches,
-                                    draftQuote:
-                                      branchParentId === node.id ? branchQuote : null,
-                                    openBranchIds: activePathNodeIds,
-                                    visibility: highlightVisibility,
-                                    noteHighlights: conversation.notes?.highlights,
-                                  })
+                                : branchHighlightsByNodeId.get(node.id)
                             }
                             viewMode={viewMode}
                             onBranchHighlightClick={handleBranchHighlightClick}
@@ -1200,7 +1345,7 @@ export function ChatPanel({
                             </button>
                           )}
 
-                          <div className="relative inline-flex items-center">
+                          <div data-chat-action-menu className="relative inline-flex items-center">
                             <button
                               type="button"
                               onClick={() => {
@@ -1215,15 +1360,18 @@ export function ChatPanel({
                               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Wiederholen</span>
                             </button>
-                            {onFeedbackNode && (
+                            {(isExtensionMode || Boolean(onFeedbackNode)) && (
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  setOpenMoreMenuNodeId(null);
                                   setOpenRetryMenuNodeId((prev) =>
                                     prev === node.id ? null : node.id
-                                  )
-                                }
+                                  );
+                                }}
                                 disabled={isStreaming}
+                                aria-haspopup="menu"
+                                aria-expanded={openRetryMenuNodeId === node.id}
                                 aria-label="Weitere Wiederholen-Optionen (Länger / Kürzer)"
                                 title="Antwort anpassen: Länger / Kürzer / Wiederholen"
                                 className="inline-flex items-center justify-center rounded-r-md px-1 py-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100 disabled:opacity-40 transition-colors"
@@ -1330,7 +1478,7 @@ export function ChatPanel({
                           )}
 
                           {onResponseActionNode && (
-                            <div className="relative inline-flex items-center">
+                            <div data-chat-action-menu className="relative inline-flex items-center">
                               <button
                                 type="button"
                                 onClick={() => {

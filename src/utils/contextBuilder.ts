@@ -124,7 +124,7 @@ export function buildSmartBranchContext(
       (options?.nextUserMessage?.length ?? 0);
     return {
       history,
-      estimatedTokens: estimateTokens('x'.repeat(totalChars)),
+      estimatedTokens: totalChars <= 0 ? 0 : Math.max(1, Math.ceil(totalChars / 4)),
       isBranched,
       mode: 'full',
       omittedMessagesCount: 0,

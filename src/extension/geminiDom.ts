@@ -124,6 +124,20 @@ export async function getCapturedHtmlFromMainWorld(titleHint?: string): Promise<
   return '';
 }
 
+export function clearCapturedHtmlInMainWorld(): void {
+  if (typeof window === 'undefined' || typeof CustomEvent !== 'function') {
+    return;
+  }
+  try {
+    const reqId = `mw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    window.dispatchEvent(
+      new CustomEvent('folio-main-req', { detail: { action: 'CLEAR_CAPTURED_HTML', reqId } })
+    );
+  } catch {
+    // Ignore detached/restricted window
+  }
+}
+
 function isVisible(el: Element | null): el is HTMLElement {
   if (!el) return false;
   if (typeof HTMLElement !== 'undefined' && !(el instanceof HTMLElement)) return false;
@@ -1127,16 +1141,21 @@ function isMiniAppElement(el: Element): boolean {
   return false;
 }
 
-function queryAllDeep<T extends Element = Element>(root: ParentNode, selector: string): T[] {
+function queryAllDeep<T extends Element = Element>(root: ParentNode | null | undefined, selector: string): T[] {
   const results: T[] = [];
+  if (!root) return results;
   const visit = (node: ParentNode) => {
-    for (const found of Array.from(node.querySelectorAll<T>(selector))) {
-      results.push(found);
-    }
-    for (const child of Array.from(node.querySelectorAll('*'))) {
-      if (child.shadowRoot) {
-        visit(child.shadowRoot);
+    try {
+      for (const found of Array.from(node.querySelectorAll<T>(selector))) {
+        results.push(found);
       }
+      for (const child of Array.from(node.querySelectorAll('*'))) {
+        if (child.shadowRoot) {
+          visit(child.shadowRoot);
+        }
+      }
+    } catch {
+      // Ignore invalid selectors or transient detached/null DOM nodes
     }
   };
   const rootShadow = (root as { shadowRoot?: ShadowRoot | null }).shadowRoot;
@@ -1249,12 +1268,16 @@ const capturedScfHtmlByOrigin = new Map<string, ScfCapturedHtmlEntry>();
 const capturedScfHtmlByHostname = new Map<string, ScfCapturedHtmlEntry>();
 
 /**
- * Normalizes an `https://*.scf.usercontent.goog/...` or `blob:https://*.scf.usercontent.goog/<uuid>`
- * URL to its deterministic `{ origin, hostname }` correlation key.
+ * Normalizes an `https://*.scf.usercontent.goog/...`, `blob:https://*.scf.usercontent.goog/<uuid>`,
+ * or synthetic `srcdoc:...` key to its deterministic `{ origin, hostname }` correlation key.
  */
 export function normalizeScfOriginKey(rawUrl: string): { origin: string; hostname: string } | null {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed) return null;
+  if (/^srcdoc:/i.test(trimmed)) {
+    const normalized = trimmed.toLowerCase();
+    return { origin: normalized, hostname: normalized };
+  }
   try {
     const cleaned = trimmed.replace(/^blob:/i, '');
     const parsed = new URL(cleaned);
@@ -1276,6 +1299,76 @@ export function getCapturedScfHtmlForUrl(rawUrl: string): ScfCapturedHtmlEntry |
     capturedScfHtmlByHostname.get(key.hostname) ??
     null
   );
+}
+
+const GENERIC_MINI_APP_TITLES = new Set([
+  '',
+  'interaktive visualisierung',
+  'interaktive canvas-app',
+  'interactive visualization',
+  'gemini-preview',
+]);
+
+function extractScfEntryHeading(entry: ScfCapturedHtmlEntry): string {
+  const explicit = (entry.title ?? '').trim().toLowerCase();
+  if (explicit && !GENERIC_MINI_APP_TITLES.has(explicit)) return explicit;
+  const match =
+    entry.html.match(/<title[^>]*>([^<]{1,140})<\/title>/i) ||
+    entry.html.match(/<h1[^>]*>([^<]{1,140})<\/h1>/i) ||
+    entry.html.match(/<h2[^>]*>([^<]{1,140})<\/h2>/i);
+  const heading = (match?.[1] ?? '').trim().toLowerCase();
+  return heading && !GENERIC_MINI_APP_TITLES.has(heading) ? heading : '';
+}
+
+/**
+ * Fallback lookup against `capturedScfHtmlByOrigin` when an inline mini-app wrapper
+ * does not yet expose a matching `https://*.scf.usercontent.goog` iframe `src`.
+ * Matches by `titleHint` first, or falls back to a single unclaimed entry ONLY when
+ * there is a single unhydrated app and unambiguous match (never cross-contaminating).
+ */
+export function findCapturedScfHtmlFallback(options: {
+  titleHint?: string;
+  unhydratedAppCount: number;
+  alreadyClaimedHtmls?: Set<string>;
+}): ScfCapturedHtmlEntry | null {
+  if (capturedScfHtmlByOrigin.size === 0) return null;
+
+  const entries = Array.from(capturedScfHtmlByOrigin.values());
+  const available = options.alreadyClaimedHtmls
+    ? entries.filter((e) => !options.alreadyClaimedHtmls!.has(e.html))
+    : entries;
+  if (available.length === 0) return null;
+
+  const hint = (options.titleHint ?? '').trim().toLowerCase();
+  const hasSpecificHint = Boolean(hint && hint.length >= 3 && !GENERIC_MINI_APP_TITLES.has(hint));
+
+  if (hasSpecificHint) {
+    for (let i = available.length - 1; i >= 0; i--) {
+      const entry = available[i];
+      const entryTitle = extractScfEntryHeading(entry);
+      if (entryTitle && (entryTitle.includes(hint) || hint.includes(entryTitle))) {
+        return entry;
+      }
+    }
+  }
+
+  if (options.unhydratedAppCount === 1 && available.length === 1) {
+    const onlyEntry = available[0];
+    if (hasSpecificHint) {
+      const entryTitle = extractScfEntryHeading(onlyEntry);
+      if (entryTitle && !entryTitle.includes(hint) && !hint.includes(entryTitle)) {
+        return null;
+      }
+    }
+    return onlyEntry;
+  }
+
+  return null;
+}
+
+export function clearCapturedScfHtmlCache(): void {
+  capturedScfHtmlByOrigin.clear();
+  capturedScfHtmlByHostname.clear();
 }
 
 /**
@@ -1345,6 +1438,40 @@ export function registerCapturedScfHtml(input: {
         }
       }
     }
+
+    // Fallback: if no app exposed a matching SCF iframe src yet, stamp unambiguous unhydrated inline app(s)
+    if (!stampedAny && apps.length > 0) {
+      const claimedHtmls = new Set<string>();
+      const unhydratedApps: HTMLElement[] = [];
+      for (const app of apps) {
+        const prev = app.getAttribute('data-folio-extracted-code')?.trim();
+        if (prev && (isCompleteStandaloneMiniAppHtml(prev) || isLikelyJsxOrFrameworkSource(prev))) {
+          claimedHtmls.add(prev);
+          continue;
+        }
+        const appSrc = extractMiniAppIframeSrc(app) || extractMiniAppBlobSrc(app);
+        const appKey = appSrc ? normalizeScfOriginKey(appSrc) : null;
+        if (appKey && appKey.origin !== key.origin && appKey.hostname !== key.hostname) {
+          continue;
+        }
+        unhydratedApps.push(app);
+      }
+      for (const app of unhydratedApps) {
+        const fallbackHit = findCapturedScfHtmlFallback({
+          titleHint: extractMiniAppTitle(app),
+          unhydratedAppCount: unhydratedApps.length,
+          alreadyClaimedHtmls: claimedHtmls,
+        });
+        if (fallbackHit && fallbackHit.html === html) {
+          app.setAttribute('data-folio-extracted-code', html);
+          if (entry.title && !app.getAttribute('data-folio-captured-title')) {
+            app.setAttribute('data-folio-captured-title', entry.title);
+          }
+          claimedHtmls.add(html);
+          stampedAny = true;
+        }
+      }
+    }
   }
 
   return isUpgrade || stampedAny;
@@ -1395,7 +1522,14 @@ function extractMiniAppHtmlFromElement(el: Element): string {
           const payload = src.slice(commaIdx + 1);
           const decoded = /;base64/i.test(meta)
             ? typeof atob === 'function'
-              ? atob(payload)
+              ? (() => {
+                  const bin = atob(payload);
+                  if (typeof TextDecoder === 'function') {
+                    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+                    return new TextDecoder('utf-8').decode(bytes);
+                  }
+                  return bin;
+                })()
               : Buffer.from(payload, 'base64').toString('utf8')
             : decodeURIComponent(payload);
           if (looksLikeMiniAppHtml(decoded)) return decoded;
@@ -1562,18 +1696,74 @@ function isCompleteStandaloneMiniAppHtml(code: string): boolean {
   return true;
 }
 
+function hasActiveGeneratingSpinner(el: Element): boolean {
+  return (
+    queryAllDeep(
+      el,
+      '.opt-in-luminous-spinner, .opt-in-luminous-container, mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading, .shimmer, .generating'
+    ).length > 0
+  );
+}
+
+function hasMountedPreviewIframe(el: Element): boolean {
+  const iframes =
+    el.tagName.toLowerCase() === 'iframe'
+      ? [el as HTMLIFrameElement]
+      : queryAllDeep<HTMLIFrameElement>(el, 'iframe');
+  return iframes.some((frame) => {
+    if (isInsideFolioUi(frame)) return false;
+    if (isPreviewContentIframe(frame)) return true;
+    const src = (frame.getAttribute('src') ?? '').trim().toLowerCase();
+    const srcdoc = (frame.getAttribute('srcdoc') ?? '').trim();
+    return (
+      srcdoc.length > 0 ||
+      src === 'about:srcdoc' ||
+      src.startsWith('blob:') ||
+      /scf\.usercontent\.goog/i.test(src)
+    );
+  });
+}
+
+function isControlDisabled(el: Element): boolean {
+  return (
+    el.hasAttribute('disabled') ||
+    (el.getAttribute('aria-disabled') ?? '').toLowerCase() === 'true'
+  );
+}
+
+function hasInteractivePreviewControls(el: Element): boolean {
+  const { codeBtn, previewBtn } = findCodeAndPreviewButtons(el);
+  if ((codeBtn && !isControlDisabled(codeBtn)) || (previewBtn && !isControlDisabled(previewBtn))) {
+    return true;
+  }
+  const controls = queryAllDeep<HTMLElement>(
+    el,
+    'button, [role="button"], [role="tab"], [role="radio"], mat-button-toggle, gem-button'
+  ).filter((b) => !isInsideFolioUi(b) && !isControlDisabled(b));
+  return controls.some((b) => {
+    const txt = getCleanControlText(b);
+    const aria = (b.getAttribute('aria-label') ?? '').toLowerCase();
+    const title = (b.getAttribute('title') ?? '').toLowerCase();
+    const combined = `${txt} ${aria} ${title}`;
+    return /\b(code|quellcode|vorschau|preview|exportieren|export|vollbild|fullscreen|full screen|teilen|share)\b/i.test(
+      combined
+    );
+  });
+}
+
 export function isMiniAppGenerating(el: Element): boolean {
   if (extractMiniAppHtmlFromElement(el) || extractMiniAppIframeSrc(el) || extractMiniAppBlobSrc(el)) {
     return false;
   }
-  const spinnerOrPlaceholder = queryAllDeep(
-    el,
-    '.opt-in-luminous-spinner, .opt-in-luminous-container, mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading, .shimmer, .generating'
-  );
-  if (spinnerOrPlaceholder.length > 0) {
+  if (hasActiveGeneratingSpinner(el)) {
     return true;
   }
-  // Empty/initializing <mini-app> or <web-preview> shell with no iframe or code yet
+  // If interactive preview UI controls (Code/Vorschau/Exportieren/Vollbild) or any preview <iframe>
+  // are already mounted, do NOT classify as "still generating" just because light DOM text is short.
+  if (hasMountedPreviewIframe(el) || hasInteractivePreviewControls(el)) {
+    return false;
+  }
+  // Empty/initializing <mini-app> or <web-preview> shell with no iframe, controls, or code yet
   const tag = el.tagName.toLowerCase();
   if (tag === 'mini-app' || tag === 'web-preview' || tag === 'genui-sandbox') {
     const text = (el.textContent ?? '').toLowerCase();
@@ -1620,11 +1810,16 @@ function serializeMiniAppToMarkdown(el: Element): string {
     const secondaryText = (queryAllDeep(el, '.secondary-text')[0]?.textContent ?? '')
       .replace(/\s+/g, ' ')
       .trim();
-    return `\n\n\`\`\`folio-app-loading\n${JSON.stringify({
+    const payload: { title: string; subtitle: string; canvasTitle?: string } = {
       title: mainText || title || 'Interaktives visuelles Element wird geladen…',
       subtitle:
         secondaryText || 'Interaktive Anwendung wird aus Gemini synchronisiert…',
-    })}\n\`\`\`\n\n`;
+    };
+    const normalizedTitle = title.toLowerCase();
+    if (title && !GENERIC_MINI_APP_TITLES.has(normalizedTitle)) {
+      payload.canvasTitle = title;
+    }
+    return `\n\n\`\`\`folio-app-loading\n${JSON.stringify(payload)}\n\`\`\`\n\n`;
   }
 
   return '';
@@ -1772,14 +1967,46 @@ export function hasGeneratingMiniAppInDocument(): boolean {
   return panels.some((p) => isMiniAppGenerating(p));
 }
 
+function isContainedInDeep(ancestor: Node, node: Node | null): boolean {
+  let curr: Node | null = node;
+  while (curr) {
+    if (curr === ancestor) return true;
+    if (curr.parentNode) {
+      curr = curr.parentNode;
+    } else {
+      const root = curr.getRootNode?.();
+      const host = root && 'host' in root ? (root as ShadowRoot).host : null;
+      if (host && host !== curr) {
+        curr = host;
+      } else {
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+function getParentElementCrossingShadow(el: Element): Element | null {
+  if (el.parentElement) return el.parentElement;
+  const root = el.getRootNode?.();
+  const host = root && 'host' in root ? (root as ShadowRoot).host : null;
+  if (host && host !== el) {
+    return host;
+  }
+  return null;
+}
+
 function collectTopLevelMiniApps(container: Element): HTMLElement[] {
   const rawApps = queryAllDeep<HTMLElement>(container, MINI_APP_SELECTOR).filter(
     (el) => !isInsideFolioUi(el)
   );
+  if (isMiniAppElement(container) && !isInsideFolioUi(container)) {
+    rawApps.unshift(container as HTMLElement);
+  }
   // Also include standalone content iframes not already covered by rawApps
   const iframes = queryAllDeep<HTMLIFrameElement>(container, 'iframe').filter((f) => {
     if (!isMiniAppElement(f)) return false;
-    return !rawApps.some((app) => app.contains(f));
+    return !rawApps.some((app) => isContainedInDeep(app, f));
   });
   const extraPanels =
     typeof document !== 'undefined' && container === document.body
@@ -1792,7 +2019,7 @@ function collectTopLevelMiniApps(container: Element): HTMLElement[] {
     }
   }
   return combined.filter(
-    (app) => !combined.some((other) => other !== app && other.contains(app))
+    (app) => !combined.some((other) => other !== app && isContainedInDeep(other, app))
   );
 }
 
@@ -1801,7 +2028,7 @@ function collectTopLevelMiniApps(container: Element): HTMLElement[] {
  * whose complete HTML code has not yet been extracted onto `data-folio-extracted-code`.
  */
 export function hasUnhydratedMiniAppInDocument(): boolean {
-  if (typeof document === 'undefined') return false;
+  if (typeof document === 'undefined' || !document.body) return false;
   const apps = collectTopLevelMiniApps(document.body);
   return apps.some((app) => {
     if (isMiniAppGenerating(app)) return false;
@@ -1895,22 +2122,24 @@ function findCodeAndPreviewButtons(scope: Element): {
 }
 
 /**
- * Walks up from `app` (at most 10 levels, staying strictly within a single card/panel wrapper
- * and stopping before `<model-response>` or any ancestor enclosing multiple mini-apps)
- * to find where Gemini mounts the `[Code | Preview]` segmented toggle and code view.
+ * Walks up from `app` (at most 10 levels, crossing ShadowRoot boundaries while staying strictly
+ * within a single card/panel wrapper and stopping before `<model-response>` or any ancestor
+ * enclosing multiple mini-apps) to find where Gemini mounts the `[Code | Preview]` segmented toggle.
  */
-function findMiniAppControlScope(app: HTMLElement, allTopApps: HTMLElement[]): Element {
+export function findMiniAppControlScope(app: HTMLElement, allTopApps: HTMLElement[]): Element {
   let curr: Element | null = app;
   for (let depth = 0; depth <= 10 && curr; depth++) {
     if (depth > 0) {
       const tag = curr.tagName.toLowerCase();
       if (MINI_APP_SCOPE_STOP_TAGS.has(tag) || isInsideFolioUi(curr)) break;
-      const containsOtherApp = allTopApps.some((other) => other !== app && curr!.contains(other));
+      const containsOtherApp = allTopApps.some(
+        (other) => other !== app && isContainedInDeep(curr!, other)
+      );
       if (containsOtherApp) break;
     }
     const { codeBtn } = findCodeAndPreviewButtons(curr);
     if (codeBtn) return curr;
-    curr = curr.parentElement;
+    curr = getParentElementCrossingShadow(curr);
   }
   return app;
 }
@@ -1962,8 +2191,23 @@ export async function hydrateMiniAppCodesInTurn(
   const topApps = collectTopLevelMiniApps(container);
   let hydratedAny = false;
 
+  const claimedScfHtmls = new Set<string>();
+  let unhydratedAppCount = 0;
   for (const app of topApps) {
-    if (isMiniAppGenerating(app)) continue;
+    const existing = app.getAttribute('data-folio-extracted-code')?.trim();
+    if (
+      existing &&
+      (isCompleteStandaloneMiniAppHtml(existing) || isLikelyJsxOrFrameworkSource(existing))
+    ) {
+      claimedScfHtmls.add(existing);
+    } else {
+      unhydratedAppCount += 1;
+    }
+  }
+
+  for (const app of topApps) {
+    if (hasActiveGeneratingSpinner(app)) continue;
+    if (!options?.force && isMiniAppGenerating(app)) continue;
 
     if (options?.force) {
       app.removeAttribute('data-folio-hydration-attempts');
@@ -1984,11 +2228,28 @@ export async function hydrateMiniAppCodesInTurn(
       continue;
     }
 
-    // Strategy 0: Deterministic lookup from MV3 `scf.usercontent.goog` subframe capture cache
+    // Strategy 0: Deterministic lookup from MV3 `scf.usercontent.goog` subframe capture cache,
+    // with title-hint / single-unclaimed-entry fallback ONLY when the wrapper does not expose a known origin.
     const blobSrc = extractMiniAppBlobSrc(app);
-    const scfCaptured = getCapturedScfHtmlForUrl(liveFrameSrc || blobSrc);
+    const candidateScfUrl = liveFrameSrc || blobSrc;
+    const scfDirect = getCapturedScfHtmlForUrl(candidateScfUrl);
+    const hasKnownOrigin = Boolean(normalizeScfOriginKey(candidateScfUrl));
+    const scfCaptured =
+      scfDirect ??
+      (!hasKnownOrigin
+        ? findCapturedScfHtmlFallback({
+            titleHint: extractMiniAppTitle(app),
+            unhydratedAppCount,
+            alreadyClaimedHtmls: claimedScfHtmls,
+          })
+        : null);
     if (scfCaptured?.html && looksLikeMiniAppHtml(scfCaptured.html)) {
       app.setAttribute('data-folio-extracted-code', scfCaptured.html);
+      if (scfCaptured.title && !app.getAttribute('data-folio-captured-title')) {
+        app.setAttribute('data-folio-captured-title', scfCaptured.title);
+      }
+      claimedScfHtmls.add(scfCaptured.html);
+      unhydratedAppCount = Math.max(0, unhydratedAppCount - 1);
       hydratedAny = true;
       continue;
     }
@@ -2074,8 +2335,12 @@ export async function hydrateMiniAppCodesInTurn(
         hydratedAny = true;
       }
     } finally {
-      if (previewBtn) {
-        const previewTarget = previewBtn.querySelector<HTMLElement>('button') ?? previewBtn;
+      const livePreviewBtn =
+        previewBtn && previewBtn.isConnected
+          ? previewBtn
+          : findCodeAndPreviewButtons(searchScope).previewBtn;
+      if (livePreviewBtn) {
+        const previewTarget = livePreviewBtn.querySelector<HTMLElement>('button') ?? livePreviewBtn;
         previewTarget.click();
         await sleep(80);
       }
@@ -2109,10 +2374,46 @@ export async function openCanvasEntryChip(titleHint?: string): Promise<boolean> 
         })
       : alreadyOpenPanels[0];
 
-    const targetPanel = matchingOpen ?? alreadyOpenPanels[0];
-    const hydratedOpen = await hydrateMiniAppCodesInTurn(targetPanel, { force: true });
-    if (hydratedOpen || extractMiniAppHtmlFromElement(targetPanel) || extractMiniAppIframeSrc(targetPanel)) {
-      return true;
+    const targetPanel = normalizedHint ? matchingOpen : alreadyOpenPanels[0];
+    if (targetPanel) {
+      const hydratedOpen = await hydrateMiniAppCodesInTurn(targetPanel, { force: true });
+      if (hydratedOpen || extractMiniAppHtmlFromElement(targetPanel) || extractMiniAppIframeSrc(targetPanel)) {
+        return true;
+      }
+    }
+  }
+
+  // 1b. If an inline interactive preview already exists in the document (e.g. inside <model-response>),
+  // hydrate it directly (SCF cache / MAIN-world / Code tab) rather than blindly clicking a chip button.
+  const inlineApps = collectTopLevelMiniApps(document.body).filter(
+    (app) => !alreadyOpenPanels.includes(app)
+  );
+  if (inlineApps.length > 0) {
+    const matchingInline = normalizedHint
+      ? inlineApps.find((app) => {
+          const title = extractMiniAppTitle(app).toLowerCase();
+          const capturedTitle = (app.getAttribute('data-folio-captured-title') ?? '').toLowerCase();
+          return (
+            (title &&
+              !GENERIC_MINI_APP_TITLES.has(title) &&
+              (title.includes(normalizedHint) || normalizedHint.includes(title))) ||
+            (capturedTitle &&
+              (capturedTitle.includes(normalizedHint) || normalizedHint.includes(capturedTitle))) ||
+            (app.textContent ?? '').toLowerCase().includes(normalizedHint)
+          );
+        })
+      : inlineApps[inlineApps.length - 1];
+
+    const targetInline = normalizedHint ? matchingInline : inlineApps[inlineApps.length - 1];
+    if (targetInline) {
+      const hydratedInline = await hydrateMiniAppCodesInTurn(targetInline, { force: true });
+      if (
+        hydratedInline ||
+        extractMiniAppHtmlFromElement(targetInline) ||
+        extractMiniAppIframeSrc(targetInline)
+      ) {
+        return true;
+      }
     }
   }
 
@@ -2163,8 +2464,19 @@ export async function openCanvasEntryChip(titleHint?: string): Promise<boolean> 
 export async function hydrateMiniAppCodesInDocument(options?: {
   force?: boolean;
 }): Promise<boolean> {
-  if (typeof document === 'undefined') return false;
+  if (typeof document === 'undefined' || !document.body) return false;
   return hydrateMiniAppCodesInTurn(document.body, options);
+}
+
+function makeSafeCodeFence(content: string): string {
+  let maxRun = 0;
+  const matches = content.match(/`{3,}/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) maxRun = m.length;
+    }
+  }
+  return '`'.repeat(Math.max(3, maxRun + 1));
 }
 
 /**
@@ -2413,7 +2725,9 @@ export function elementToMarkdown(root: Element, sources: ScrapedSourceMeta[] = 
           lang = headerLang;
         }
       }
-      return `\n\n\`\`\`${lang}\n${rawCode.replace(/\n$/, '')}\n\`\`\`\n\n`;
+      const body = rawCode.replace(/\n$/, '');
+      const fence = makeSafeCodeFence(body);
+      return `\n\n${fence}${lang}\n${body}\n${fence}\n\n`;
     }
 
     if (tag === 'pre') {
@@ -2425,7 +2739,9 @@ export function elementToMarkdown(root: Element, sources: ScrapedSourceMeta[] = 
         const m = cls.match(/language-([a-zA-Z0-9_+-]+)/);
         if (m) lang = m[1];
       }
-      return `\n\n\`\`\`${lang}\n${rawCode.replace(/\n$/, '')}\n\`\`\`\n\n`;
+      const body = rawCode.replace(/\n$/, '');
+      const fence = makeSafeCodeFence(body);
+      return `\n\n${fence}${lang}\n${body}\n${fence}\n\n`;
     }
 
     if (tag === 'code') {
@@ -2661,32 +2977,31 @@ export function extractTextFromTurn(
       .replace(/\n{3,}/g, '\n\n')
       .trim();
     if (thoughtsText.length >= 16) {
-      const thoughtsBlock = `\`\`\`folio-thoughts\n${thoughtsText}\n\`\`\``;
+      const fence = makeSafeCodeFence(thoughtsText);
+      const thoughtsBlock = `${fence}folio-thoughts\n${thoughtsText}\n${fence}`;
       md = md ? `${thoughtsBlock}\n\n${md}` : thoughtsBlock;
     }
   }
 
-  // Catch any images, interactive mini-apps, or prompt chips rendered outside .markdown-main-panel
-  if (mdRoot !== el) {
-    // 1. Interactive <mini-app> / <web-preview> rendered inside <model-response> outside .markdown-main-panel
-    const rawExtraApps = Array.from(el.querySelectorAll(MINI_APP_SELECTOR)).filter(
-      (app) => !mdRoot.contains(app)
-    );
-    const extraApps = rawExtraApps.filter(
-      (app) => !rawExtraApps.some((other) => other !== app && other.contains(app))
-    );
-    if (extraApps.length > 0) {
-      const appMd = extraApps
-        .map(serializeMiniAppToMarkdown)
-        .map((s) => s.trim())
-        .filter((snippet) => snippet && !md.includes(snippet))
-        .join('\n\n')
-        .trim();
-      if (appMd) {
-        md = md ? `${appMd}\n\n${md}` : appMd;
-      }
+  // Catch any inline interactive mini-apps / preview iframes in light DOM or Shadow DOM inside <model-response>
+  // (unified with `collectTopLevelMiniApps` so extraction matches hydration 1-to-1)
+  const turnApps = collectTopLevelMiniApps(el).filter(
+    (app) => !(mdRoot !== el && mdRoot.contains(app))
+  );
+  if (turnApps.length > 0) {
+    const appMd = turnApps
+      .map(serializeMiniAppToMarkdown)
+      .map((s) => s.trim())
+      .filter((snippet) => snippet && !md.includes(snippet))
+      .join('\n\n')
+      .trim();
+    if (appMd) {
+      md = md ? `${appMd}\n\n${md}` : appMd;
     }
+  }
 
+  // Catch any images, videos, audio, or prompt chips rendered outside .markdown-main-panel
+  if (mdRoot !== el) {
     // 3. Extra generated images, videos, YouTube embeds, and audio rendered outside .markdown-main-panel
     const extraImgs = Array.from(el.querySelectorAll('img')).filter(
       (img) => !mdRoot.contains(img) && isContentImage(img)
@@ -3220,7 +3535,8 @@ function writeTextIntoGeminiEditor(input: HTMLElement, text: string): void {
   }
 
   // Contenteditable / Quill editor used by Gemini (both main composer and inline Edit box)
-  input.innerHTML = '';
+  // Avoid innerHTML assignment because gemini.google.com enforces Trusted Types (TrustedHTML).
+  input.replaceChildren();
   const lines = text.split('\n');
   for (const line of lines) {
     const p = document.createElement('p');
@@ -3789,7 +4105,13 @@ export async function typeAndSendGeminiPrompt(
 
   // Attach any files/images BEFORE typing text so Gemini processes them cleanly
   if (attachments && attachments.length > 0) {
-    await attachFilesToGemini(input, attachments);
+    const attached = await attachFilesToGemini(input, attachments);
+    if (!attached && !promptText.trim()) {
+      return {
+        ok: false,
+        error: 'Dateianhang konnte nicht in Gemini eingefügt werden.',
+      };
+    }
   }
 
   input.focus();
@@ -3835,6 +4157,7 @@ export interface ResponseObserverCallbacks {
   onChunk: (markdownText: string, geminiChatId: string | null) => void;
   onDone: (finalText: string, geminiChatId: string | null, geminiChatUrl: string) => void;
   onError: (error: string, partialText?: string) => void;
+  onBeforeFinalHydrate?: () => Promise<void>;
 }
 
 export interface ObserveGeminiOptions {
@@ -3860,6 +4183,7 @@ export function observeGeminiResponse(
 ): () => void {
   const inPlace = options?.inPlace;
   let stopped = false;
+  let cancelled = false;
   let lastText = '';
   let lastChangeAt = Date.now();
   let sawStreaming = false;
@@ -3893,117 +4217,138 @@ export function observeGeminiResponse(
   };
 
   const finish = async (initialFinalText: string, latestEl: Element | null) => {
-    if (stopped) return;
+    if (stopped || cancelled) return;
     stopped = true;
     clearInterval(timer);
 
     let finalText = initialFinalText;
     // Hydrate completed <mini-app> / external Canvas side panels AND persist any short-lived blob: AI images/GIFs
-    if (latestEl) {
+    if (latestEl && !cancelled) {
       try {
+        if (callbacks.onBeforeFinalHydrate) {
+          await callbacks.onBeforeFinalHydrate();
+        }
+        if (cancelled) return;
         await Promise.all([
           hydrateMiniAppCodesInDocument({ force: true }),
           hydrateBlobMediaInTurn(latestEl),
         ]);
-        const refreshed = extractTextFromTurn('model', latestEl, { isLatestModelTurn: true });
-        if (refreshed) finalText = refreshed;
+        if (cancelled) return;
+        const liveEl = latestEl.isConnected ? latestEl : getLatestResponseEl();
+        if (liveEl) {
+          const refreshed = extractTextFromTurn('model', liveEl, { isLatestModelTurn: true });
+          if (refreshed) finalText = refreshed;
+        }
       } catch {
         // Keep initialFinalText if hydration fails
       }
     }
 
+    if (cancelled) return;
+
     // Wait briefly if this was a brand-new chat and Gemini hasn't pushed /app/<id> to the URL yet
     let chatId = extractGeminiChatId(window.location.href);
     if (!chatId) {
       const idDeadline = Date.now() + 3000;
-      while (!chatId && Date.now() < idDeadline) {
+      while (!chatId && !cancelled && Date.now() < idDeadline) {
         await sleep(150);
         chatId = extractGeminiChatId(window.location.href);
       }
     }
 
-    callbacks.onDone(finalText, chatId, window.location.href);
+    if (cancelled) return;
+
+    try {
+      callbacks.onDone(finalText, chatId, window.location.href);
+    } catch {
+      // Ignore callback errors during stream finalization
+    }
   };
 
   const timer = window.setInterval(() => {
-    if (stopped) return;
+    try {
+      if (stopped) return;
 
-    const elapsed = Date.now() - startedAt;
-    const stopBtn = findGeminiStopButton();
-    if (stopBtn) {
-      sawStopButton = true;
-      if (inPlace) {
-        sawInPlaceChange = true;
-      }
-    }
-
-    const latestEl = getLatestResponseEl();
-    if (latestEl) {
-      const miniAppGenerating =
-        hasGeneratingMiniApp(latestEl) || hasGeneratingMiniAppInDocument();
-      const mediaGenerating = hasGeneratingMedia(latestEl);
-      if (miniAppGenerating || mediaGenerating) {
-        sawGeneratingMiniApp = true;
-        if (inPlace) sawInPlaceChange = true;
-      }
-
-      const currentText = extractTextFromTurn('model', latestEl, { isLatestModelTurn: true });
-
-      if (inPlace && !sawInPlaceChange) {
-        // Wait until Gemini either clears/replaces the stale response text or shows the Stop button
-        if (currentText !== inPlace.previousText) {
+      const elapsed = Date.now() - startedAt;
+      const stopBtn = findGeminiStopButton();
+      if (stopBtn) {
+        sawStopButton = true;
+        if (inPlace) {
           sawInPlaceChange = true;
-        } else {
-          // Still showing the previous response before regeneration starts
-          if (elapsed > 25_000) {
-            stopped = true;
-            clearInterval(timer);
-            callbacks.onError('Gemini hat die Antwort nicht neu generiert. Bitte erneut versuchen.');
+        }
+      }
+
+      const latestEl = getLatestResponseEl();
+      if (latestEl) {
+        const miniAppGenerating =
+          hasGeneratingMiniApp(latestEl) || hasGeneratingMiniAppInDocument();
+        const mediaGenerating = hasGeneratingMedia(latestEl);
+        if (miniAppGenerating || mediaGenerating) {
+          sawGeneratingMiniApp = true;
+          if (inPlace) sawInPlaceChange = true;
+        }
+
+        const currentText = extractTextFromTurn('model', latestEl, { isLatestModelTurn: true });
+
+        if (inPlace && !sawInPlaceChange) {
+          // Wait until Gemini either clears/replaces the stale response text or shows the Stop button
+          if (currentText !== inPlace.previousText) {
+            sawInPlaceChange = true;
+          } else {
+            // Still showing the previous response before regeneration starts
+            if (elapsed > 25_000) {
+              stopped = true;
+              clearInterval(timer);
+              callbacks.onError('Gemini hat die Antwort nicht neu generiert. Bitte erneut versuchen.');
+            }
+            return;
           }
+        }
+
+        if (currentText && currentText !== lastText) {
+          // In in-place mode, ignore the exact stale text if Stop button briefly appeared before Gemini cleared the old turn
+          if (inPlace && !sawStreaming && stopBtn && currentText === inPlace.previousText) {
+            return;
+          }
+          if (!sawStreaming) {
+            sawStreaming = true;
+            callbacks.onStatus('streaming');
+          }
+          lastText = currentText;
+          lastChangeAt = Date.now();
+          callbacks.onChunk(currentText, extractGeminiChatId(window.location.href));
+        }
+
+        const stableMs = Date.now() - lastChangeAt;
+        const doneViaStopGone = sawStopButton && !stopBtn && sawStreaming && stableMs >= 450;
+        const doneViaActions = sawStreaming && !stopBtn && hasFinishedActions(latestEl) && stableMs >= 500;
+        const doneViaQuiet = sawStreaming && !stopBtn && stableMs >= 2200;
+
+        // Never finish prematurely while Gemini is still generating an interactive <mini-app> or AI image/video
+        if (!miniAppGenerating && !mediaGenerating && (doneViaStopGone || doneViaActions || doneViaQuiet)) {
+          void finish(lastText, latestEl).catch(() => {});
           return;
         }
       }
 
-      if (currentText && currentText !== lastText) {
-        // In in-place mode, ignore the exact stale text if Stop button briefly appeared before Gemini cleared the old turn
-        if (inPlace && !sawStreaming && stopBtn && currentText === inPlace.previousText) {
-          return;
+      // Hard timeout safety (2.5 min standard, 3.5 min if an interactive mini-app is generating)
+      const hardTimeoutMs = sawGeneratingMiniApp ? 210_000 : 150_000;
+      if (elapsed > hardTimeoutMs) {
+        stopped = true;
+        clearInterval(timer);
+        if (lastText) {
+          callbacks.onDone(lastText, extractGeminiChatId(window.location.href), window.location.href);
+        } else {
+          callbacks.onError('Zeitüberschreitung beim Warten auf eine Antwort von Gemini.');
         }
-        if (!sawStreaming) {
-          sawStreaming = true;
-          callbacks.onStatus('streaming');
-        }
-        lastText = currentText;
-        lastChangeAt = Date.now();
-        callbacks.onChunk(currentText, extractGeminiChatId(window.location.href));
       }
-
-      const stableMs = Date.now() - lastChangeAt;
-      const doneViaStopGone = sawStopButton && !stopBtn && sawStreaming && stableMs >= 450;
-      const doneViaActions = sawStreaming && !stopBtn && hasFinishedActions(latestEl) && stableMs >= 500;
-      const doneViaQuiet = sawStreaming && !stopBtn && stableMs >= 2200;
-
-      // Never finish prematurely while Gemini is still generating an interactive <mini-app> or AI image/video
-      if (!miniAppGenerating && !mediaGenerating && (doneViaStopGone || doneViaActions || doneViaQuiet)) {
-        void finish(lastText, latestEl);
-        return;
-      }
-    }
-
-    // Hard timeout safety (2.5 min standard, 3.5 min if an interactive mini-app is generating)
-    const hardTimeoutMs = sawGeneratingMiniApp ? 210_000 : 150_000;
-    if (elapsed > hardTimeoutMs) {
-      stopped = true;
-      clearInterval(timer);
-      if (lastText) {
-        callbacks.onDone(lastText, extractGeminiChatId(window.location.href), window.location.href);
-      } else {
-        callbacks.onError('Zeitüberschreitung beim Warten auf eine Antwort von Gemini.');
-      }
+    } catch {
+      // Ignore transient DOM or invalidated context errors while polling Gemini response
     }
   }, 140);
 
   return () => {
+    cancelled = true;
     if (stopped) return;
     stopped = true;
     clearInterval(timer);
@@ -4694,7 +5039,9 @@ function clearGeminiInput(): void {
     }
     input.dispatchEvent(new Event('input', { bubbles: true }));
   } else {
-    input.innerHTML = '<p><br></p>';
+    const p = document.createElement('p');
+    p.appendChild(document.createElement('br'));
+    input.replaceChildren(p);
     input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
   }
 }
@@ -4770,7 +5117,7 @@ export function stopGeminiDictation(clickMicIfActive = true): void {
 
   if (clickMicIfActive) {
     const btn = findGeminiMicButton();
-    if (btn) {
+    if (btn && isGeminiMicButtonActive(btn)) {
       btn.click();
     }
   }
@@ -4784,16 +5131,20 @@ export function stopGeminiDictation(clickMicIfActive = true): void {
   let lastChangeAt = Date.now();
 
   const checkFinal = () => {
-    const currentText = readGeminiInputText();
-    if (currentText && currentText !== session.lastText) {
-      session.lastText = currentText;
-      lastChangeAt = Date.now();
-      session.onText(currentText);
-    }
+    try {
+      const currentText = readGeminiInputText();
+      if (currentText && currentText !== session.lastText) {
+        session.lastText = currentText;
+        lastChangeAt = Date.now();
+        session.onText(currentText);
+      }
 
-    const elapsed = Date.now() - stopStartedAt;
-    const stableMs = Date.now() - lastChangeAt;
-    if ((session.lastText && stableMs >= 450) || elapsed >= 1800) {
+      const elapsed = Date.now() - stopStartedAt;
+      const stableMs = Date.now() - lastChangeAt;
+      if ((session.lastText && stableMs >= 450) || elapsed >= 1800) {
+        finalizeDictationSession(session);
+      }
+    } catch {
       finalizeDictationSession(session);
     }
   };
@@ -4859,7 +5210,11 @@ export function startGeminiDictation(callbacks: {
     findGeminiInputAny();
   if (inputContainer) {
     const observer = new MutationObserver(() => {
-      syncText();
+      try {
+        syncText();
+      } catch {
+        // Ignore transient DOM or callback errors during dictation
+      }
     });
     observer.observe(inputContainer, {
       childList: true,
@@ -4870,17 +5225,21 @@ export function startGeminiDictation(callbacks: {
   }
 
   session.timerId = window.setInterval(() => {
-    if (activeDictationSession !== session || session.stopping) return;
+    try {
+      if (activeDictationSession !== session || session.stopping) return;
 
-    syncText();
+      syncText();
 
-    const currentBtn = findGeminiMicButton();
-    const isActive = isGeminiMicButtonActive(currentBtn);
-    if (isActive) {
-      sawActiveState = true;
-    } else if (sawActiveState && Date.now() - startedAt > 1400) {
-      // Gemini auto-stopped dictation after silence -> capture final committed text!
-      stopGeminiDictation(false);
+      const currentBtn = findGeminiMicButton();
+      const isActive = isGeminiMicButtonActive(currentBtn);
+      if (isActive) {
+        sawActiveState = true;
+      } else if (sawActiveState && Date.now() - startedAt > 1400) {
+        // Gemini auto-stopped dictation after silence -> capture final committed text!
+        stopGeminiDictation(false);
+      }
+    } catch {
+      // Ignore transient DOM or callback errors during dictation polling
     }
   }, 100);
 
@@ -5459,11 +5818,13 @@ function parseOverlayMenuEntry(item: HTMLElement): {
   if (!label || label.length > 60) return null;
 
   const description = (descEl?.textContent ?? '').replace(/\s+/g, ' ').trim() || undefined;
+  const itemClass =
+    typeof item.className === 'string' ? item.className : (item.getAttribute('class') ?? '');
   const active =
     item.getAttribute('aria-checked') === 'true' ||
     item.getAttribute('aria-selected') === 'true' ||
     hasMaterialIcon(item, ['check', 'check_circle', 'done']) ||
-    item.className.toLowerCase().includes('selected');
+    itemClass.toLowerCase().includes('selected');
   const locked =
     item.hasAttribute('disabled') ||
     item.getAttribute('aria-disabled') === 'true' ||
@@ -5545,6 +5906,9 @@ export async function syncOrSelectGeminiModel(
     }
 
     // Discover or select inside nested "Thinking level" submenu (Low / Medium / High)
+    if (!thinkingLevelTrigger) {
+      cachedGeminiThinkingLevels = [];
+    }
     if (thinkingLevelTrigger && (!normTarget || normThinkingTarget)) {
       const parentSet = new Set(foundItems);
       thinkingLevelTrigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));

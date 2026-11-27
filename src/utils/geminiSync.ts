@@ -5,6 +5,7 @@ import { countMathExpressions } from './mathNormalize';
 import {
   addNode,
   createEmptyConversation,
+  getBranchStats,
   getChildren,
   getDeepestLeaf,
   getPathToNode,
@@ -138,8 +139,9 @@ export function pruneDeletedSubtreeGeminiChats(
   const beforeIds = collectLinkedGeminiChatIds(beforeConv);
   const survivingNodeChatIds = new Set<string>();
   for (const node of Object.values(afterConv.nodes)) {
-    if (node.geminiChatId) {
-      survivingNodeChatIds.add(node.geminiChatId);
+    const id = getNodeGeminiChatId(node);
+    if (id) {
+      survivingNodeChatIds.add(id);
     }
   }
 
@@ -199,25 +201,75 @@ export function attachGeminiChatIdToNodes(
   };
 }
 
+function getNodeGeminiChatId(node: ChatNode): string | null {
+  const direct = node.geminiChatId?.trim();
+  if (direct) return direct;
+  if (node.geminiChatUrl) {
+    return extractGeminiChatId(node.geminiChatUrl);
+  }
+  return null;
+}
+
+/**
+ * Returns true if `text` starts with a Folio-generated branch or merge context header
+ * (`[Folio-Branch Kontext...]` or `[Folio-Merge Kontext...]`).
+ */
+export function isFolioBranchContextPrompt(text: string): boolean {
+  return /^\[folio-(?:branch|merge)\s+kontext\b/i.test(text.trim());
+}
+
+/**
+ * Compares two conversations by structural richness so canonical multi-branch trees
+ * always outrank standalone linear imports. Returns > 0 if `a` is richer than `b`.
+ */
+function compareConversationRichness(a: Conversation, b: Conversation): number {
+  const aLinked = collectLinkedGeminiChatIds(a).length;
+  const bLinked = collectLinkedGeminiChatIds(b).length;
+  if (aLinked !== bLinked) return aLinked - bLinked;
+
+  const aStats = getBranchStats(a);
+  const bStats = getBranchStats(b);
+  if (aStats.branchCount !== bStats.branchCount) return aStats.branchCount - bStats.branchCount;
+  if (aStats.forkCount !== bStats.forkCount) return aStats.forkCount - bStats.forkCount;
+  if (aStats.totalNodes !== bStats.totalNodes) return aStats.totalNodes - bStats.totalNodes;
+
+  const aNotesCount = (a.notes?.highlights.length ?? 0) + (a.notes?.blocks.length ?? 0);
+  const bNotesCount = (b.notes?.highlights.length ?? 0) + (b.notes?.blocks.length ?? 0);
+  if (aNotesCount !== bNotesCount) return aNotesCount - bNotesCount;
+
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
+  if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt;
+  return b.id.localeCompare(a.id);
+}
+
 /**
  * Finds the Folio conversation and the deepest leaf node belonging to a given `geminiChatId`.
+ * Checks both `node.geminiChatId` and `extractGeminiChatId(node.geminiChatUrl)` as fallback,
+ * and prefers the richest owning conversation (multi-branch tree over standalone duplicate).
  */
 export function findConversationByGeminiChatId(
   conversations: Conversation[],
   geminiChatId: string
 ): { conversation: Conversation; targetNodeId: string | null } | null {
+  const candidates: Array<{
+    conversation: Conversation;
+    targetNodeId: string | null;
+    hasDirectNodeMatch: boolean;
+  }> = [];
+
   for (const conv of conversations) {
     const matchingNodes = Object.values(conv.nodes)
-      .filter((n) => n.geminiChatId === geminiChatId)
+      .filter((n) => getNodeGeminiChatId(n) === geminiChatId)
       .sort((a, b) => a.createdAt - b.createdAt);
 
     if (matchingNodes.length > 0) {
-      // Pick the latest node with this geminiChatId (usually the leaf of that branch)
       const latest = matchingNodes[matchingNodes.length - 1];
-      return {
+      candidates.push({
         conversation: conv,
         targetNodeId: latest.id,
-      };
+        hasDirectNodeMatch: true,
+      });
+      continue;
     }
 
     if (
@@ -227,10 +279,188 @@ export function findConversationByGeminiChatId(
       const targetNodeId = conv.rootIds[0]
         ? getDeepestLeaf(conv, conv.rootIds[0])
         : conv.activeNodeId;
-      return { conversation: conv, targetNodeId };
+      candidates.push({
+        conversation: conv,
+        targetNodeId,
+        hasDirectNodeMatch: false,
+      });
     }
   }
-  return null;
+
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    return {
+      conversation: candidates[0].conversation,
+      targetNodeId: candidates[0].targetNodeId,
+    };
+  }
+
+  candidates.sort((a, b) => {
+    const richness = compareConversationRichness(b.conversation, a.conversation);
+    if (richness !== 0) return richness;
+    if (a.hasDirectNodeMatch !== b.hasDirectNodeMatch) {
+      return a.hasDirectNodeMatch ? -1 : 1;
+    }
+    return 0;
+  });
+
+  return {
+    conversation: candidates[0].conversation,
+    targetNodeId: candidates[0].targetNodeId,
+  };
+}
+
+export interface ReconcileDuplicatesResult {
+  conversations: Conversation[];
+  removedConversationIds: string[];
+  changed: boolean;
+}
+
+/**
+ * Reconciles duplicate conversations that share `geminiChatId`s (for example, a standalone
+ * single-branch import of a sub-branch chat colliding with the real multi-branch tree from
+ * another device). Folds any extra continuation turns from the duplicate into the canonical
+ * owner's matching branch before removing the duplicate. Never removes conversations that
+ * have no `geminiChatId`s.
+ */
+export function reconcileDuplicateGeminiConversations(
+  conversations: Conversation[]
+): ReconcileDuplicatesResult {
+  if (conversations.length <= 1) {
+    return { conversations, removedConversationIds: [], changed: false };
+  }
+
+  const ownedIdsByConvId = new Map<string, string[]>();
+  const ownedIdSetByConvId = new Map<string, Set<string>>();
+  for (const conv of conversations) {
+    const ids = collectLinkedGeminiChatIds(conv);
+    ownedIdsByConvId.set(conv.id, ids);
+    ownedIdSetByConvId.set(conv.id, new Set(ids));
+  }
+
+  // Rank richest conversations first so canonical multi-branch trees absorb standalone duplicates
+  const ranked = [...conversations].sort((a, b) => compareConversationRichness(b, a));
+  const canonicalOwners: Conversation[] = [];
+  const updatedOwnerById = new Map<string, Conversation>();
+  const removedIdSet = new Set<string>();
+  const removedConversationIds: string[] = [];
+  let anyOwnerModified = false;
+
+  for (const candidate of ranked) {
+    const candidateIds = ownedIdsByConvId.get(candidate.id) ?? [];
+    if (candidateIds.length === 0) {
+      canonicalOwners.push(candidate);
+      continue;
+    }
+
+    // Find the richest already-accepted owner that owns ALL of candidate's geminiChatIds
+    const owner = canonicalOwners.find((existing) => {
+      const ownerIdSet = ownedIdSetByConvId.get(existing.id);
+      if (!ownerIdSet || ownerIdSet.size === 0) return false;
+      return candidateIds.every((id) => ownerIdSet.has(id));
+    });
+
+    if (!owner) {
+      canonicalOwners.push(candidate);
+      continue;
+    }
+
+    // Safely fold any extra continuation turns from `candidate` into `owner` per shared geminiChatId
+    let workingOwner = updatedOwnerById.get(owner.id) ?? owner;
+    const originalActiveNodeId = workingOwner.activeNodeId;
+    let ownerChanged = false;
+
+    for (const chatId of candidateIds) {
+      const dupBranchNodes = Object.values(candidate.nodes)
+        .filter((n) => getNodeGeminiChatId(n) === chatId)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const ownerBranchNodes = Object.values(workingOwner.nodes)
+        .filter((n) => getNodeGeminiChatId(n) === chatId)
+        .sort((a, b) => a.createdAt - b.createdAt);
+
+      if (dupBranchNodes.length === 0) {
+        continue;
+      }
+      if (ownerBranchNodes.length > 0 && dupBranchNodes.length <= ownerBranchNodes.length) {
+        continue;
+      }
+
+      const lastKnown =
+        ownerBranchNodes.length > 0 ? ownerBranchNodes[ownerBranchNodes.length - 1] : null;
+      const lastNorm = lastKnown ? normalizeForCompare(lastKnown.content) : '';
+
+      let startIdx = ownerBranchNodes.length;
+      if (lastKnown) {
+        for (let i = dupBranchNodes.length - 1; i >= 0; i--) {
+          if (
+            dupBranchNodes[i].role === lastKnown.role &&
+            normalizeForCompare(dupBranchNodes[i].content) === lastNorm
+          ) {
+            startIdx = i + 1;
+            break;
+          }
+        }
+      }
+
+      let parentId: string | null =
+        lastKnown?.id ??
+        (workingOwner.rootIds[0]
+          ? getDeepestLeaf(workingOwner, workingOwner.rootIds[0])
+          : workingOwner.activeNodeId);
+      const baseTime = lastKnown ? lastKnown.createdAt : Date.now();
+      for (let i = startIdx; i < dupBranchNodes.length; i++) {
+        const extraNode = dupBranchNodes[i];
+        if (!extraNode.content.trim()) continue;
+        const step = addNode(workingOwner, {
+          parentId,
+          role: extraNode.role,
+          content: extraNode.content,
+          tokenCount: extraNode.tokenCount,
+          geminiModelLabel: extraNode.geminiModelLabel,
+          attachments: extraNode.attachments,
+          createdAt: Math.max(extraNode.createdAt, baseTime + i + 1),
+        });
+        workingOwner = attachGeminiChatIdToNodes(
+          step.conversation,
+          [step.node.id],
+          chatId,
+          extraNode.geminiChatUrl
+        );
+        parentId = step.node.id;
+        ownerChanged = true;
+      }
+    }
+
+    if (ownerChanged) {
+      if (originalActiveNodeId && workingOwner.nodes[originalActiveNodeId]) {
+        workingOwner = {
+          ...workingOwner,
+          activeNodeId: originalActiveNodeId,
+        };
+      }
+      updatedOwnerById.set(owner.id, workingOwner);
+      anyOwnerModified = true;
+    }
+
+    removedIdSet.add(candidate.id);
+    removedConversationIds.push(candidate.id);
+  }
+
+  if (removedConversationIds.length === 0 && !anyOwnerModified) {
+    return { conversations, removedConversationIds: [], changed: false };
+  }
+
+  const nextConversations: Conversation[] = [];
+  for (const conv of conversations) {
+    if (removedIdSet.has(conv.id)) continue;
+    nextConversations.push(updatedOwnerById.get(conv.id) ?? conv);
+  }
+
+  return {
+    conversations: nextConversations,
+    removedConversationIds,
+    changed: true,
+  };
 }
 
 function normalizeForCompare(text: string): string {
@@ -325,7 +555,7 @@ export function syncScrapedGeminiChat(
 
     // Gather existing nodes belonging to this specific Gemini chat
     const branchNodes = Object.values(updatedConv.nodes)
-      .filter((n) => n.geminiChatId === scraped.chatId)
+      .filter((n) => getNodeGeminiChatId(n) === scraped.chatId)
       .sort((a, b) => a.createdAt - b.createdAt);
 
     // Backfill images, citation links/pills, clean KaTeX math, or prompt suggestion chips from live Gemini DOM
@@ -408,9 +638,30 @@ export function syncScrapedGeminiChat(
           /^(?:you said|du hast gesagt)\b/i.test(existingNode.content.trim()) &&
           !/^(?:you said|du hast gesagt)\b/i.test(scrapedMsg.content.trim());
 
+        const existingImgUrls = extractMarkdownImageUrls(existingNode.content);
+        const scrapedImgUrls = extractMarkdownImageUrls(scrapedMsg.content);
+        const existingDataImgCount = existingImgUrls.filter((u) =>
+          u.startsWith('data:image/')
+        ).length;
+        const scrapedDataImgCount = scrapedImgUrls.filter((u) =>
+          u.startsWith('data:image/')
+        ).length;
+        const wouldDowngradePersistedMedia =
+          existingDataImgCount > 0 && scrapedDataImgCount < existingDataImgCount;
+
+        const existingHasCompleteApp =
+          existingNode.content.includes('```folio-app\n') &&
+          existingNode.content.includes('</html>');
+        const scrapedHasCompleteApp =
+          scrapedMsg.content.includes('```folio-app\n') &&
+          scrapedMsg.content.includes('</html>');
+        const wouldDowngradeCompleteApp = existingHasCompleteApp && !scrapedHasCompleteApp;
+
         if (
           existingNode.role === scrapedMsg.role &&
           scrapedMsg.content !== existingNode.content &&
+          !wouldDowngradePersistedMedia &&
+          !wouldDowngradeCompleteApp &&
           (hasNewImages ||
             replacesDeadBlobMedia ||
             refreshesExpiredGoogleMedia ||
@@ -459,6 +710,7 @@ export function syncScrapedGeminiChat(
       }
 
       let parentId: string | null = focusNodeId;
+      const appendBaseTime = Math.max(Date.now(), lastKnown.createdAt + 1);
       for (let i = startIdx; i < scraped.messages.length; i++) {
         const msg = scraped.messages[i];
         if (!msg.content.trim()) continue;
@@ -466,7 +718,7 @@ export function syncScrapedGeminiChat(
           parentId,
           role: msg.role,
           content: msg.content,
-          createdAt: Date.now() + i,
+          createdAt: appendBaseTime + (i - startIdx),
         });
         updatedConv = attachGeminiChatIdToNodes(
           step.conversation,
@@ -498,8 +750,18 @@ export function syncScrapedGeminiChat(
     };
   }
 
-  // Not yet tracked: import if it has messages
+  // Not yet tracked: import if it has messages and is NOT a Folio-created branch/merge chat
   if (scraped.messages.length === 0) {
+    return {
+      conversations,
+      activeConversationId: null,
+      activeNodeId: null,
+      status: 'noop',
+    };
+  }
+
+  const firstUserMsg = scraped.messages.find((m) => m.role === 'user');
+  if (firstUserMsg && isFolioBranchContextPrompt(firstUserMsg.content)) {
     return {
       conversations,
       activeConversationId: null,

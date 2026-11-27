@@ -92,12 +92,11 @@ export function computeTreeLayout(
   // When hideUserNodes is true, skip 'user' tiles that have children and connect
   // their 'model' replies directly to the nearest visible ancestor tile.
   const collectVisibleNodes = (rawList: ChatNode[], visited = new Set<string>()): ChatNode[] => {
-    if (!hideUserNodes) return rawList;
     const out: ChatNode[] = [];
     for (const item of rawList) {
       if (visited.has(item.id)) continue;
       visited.add(item.id);
-      if (item.role === 'user') {
+      if (hideUserNodes && item.role === 'user') {
         const kids = getChildren(conv, item.id);
         if (kids.length > 0) {
           out.push(...collectVisibleNodes(kids, visited));
@@ -111,8 +110,17 @@ export function computeTreeLayout(
     return out;
   };
 
-  const roots = collectVisibleNodes(getChildren(conv, null));
-  if (roots.length === 0) {
+  // Collect declared roots plus any orphan nodes (parentId === null not in rootIds, or missing parent)
+  const rawRoots: ChatNode[] = [...getChildren(conv, null)];
+  const rawRootSet = new Set(rawRoots.map((n) => n.id));
+  const orphanNodes = Object.values(conv.nodes)
+    .filter((n) => !rawRootSet.has(n.id) && (n.parentId === null || !conv.nodes[n.parentId]))
+    .sort((a, b) => a.createdAt - b.createdAt);
+  rawRoots.push(...orphanNodes);
+
+  const roots = collectVisibleNodes(rawRoots);
+  const allNodesList = Object.values(conv.nodes);
+  if (roots.length === 0 && allNodesList.length === 0) {
     return {
       nodes: [],
       edges: [],
@@ -130,23 +138,53 @@ export function computeTreeLayout(
   const abandonedMap = new Map<string, boolean>();
   const depthMap = new Map<string, number>();
 
-  const traverseMeta = (node: ChatNode, depth: number, parentAbandoned: boolean, visited: Set<string>) => {
-    if (visited.has(node.id)) return;
-    visited.add(node.id);
+  const visitedMeta = new Set<string>();
+  const traverseMeta = (node: ChatNode, depth: number, parentAbandoned: boolean) => {
+    if (visitedMeta.has(node.id)) return;
+    visitedMeta.add(node.id);
     depthMap.set(node.id, depth);
     const isAbandoned = parentAbandoned || node.status === 'abandoned';
     abandonedMap.set(node.id, isAbandoned);
 
-    const children = collectVisibleNodes(getChildren(conv, node.id));
-    childrenMap.set(node.id, children);
-    for (const child of children) {
+    const rawChildren = collectVisibleNodes(getChildren(conv, node.id));
+    const children: ChatNode[] = [];
+    for (const child of rawChildren) {
+      if (visitedMeta.has(child.id)) continue;
+      children.push(child);
       visibleParentMap.set(child.id, node.id);
-      traverseMeta(child, depth + 1, isAbandoned, visited);
+      traverseMeta(child, depth + 1, isAbandoned);
     }
+    childrenMap.set(node.id, children);
   };
 
+  const finalRoots: ChatNode[] = [];
   for (const root of roots) {
-    traverseMeta(root, 0, false, new Set());
+    if (visitedMeta.has(root.id)) continue;
+    finalRoots.push(root);
+    traverseMeta(root, 0, false);
+  }
+
+  // Recover any nodes stuck in disconnected cycles (no root and no missing parent)
+  const sortedRemaining = allNodesList
+    .filter((n) => !visitedMeta.has(n.id))
+    .sort((a, b) => a.createdAt - b.createdAt);
+  for (const candidate of sortedRemaining) {
+    if (visitedMeta.has(candidate.id)) continue;
+    const visibleCandidates = collectVisibleNodes([candidate]).filter((n) => !visitedMeta.has(n.id));
+    for (const vRoot of visibleCandidates) {
+      if (visitedMeta.has(vRoot.id)) continue;
+      finalRoots.push(vRoot);
+      traverseMeta(vRoot, 0, false);
+    }
+  }
+
+  if (finalRoots.length === 0) {
+    return {
+      nodes: [],
+      edges: [],
+      threadGroups: [],
+      bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 },
+    };
   }
 
   // Helper: determine whether a visible child starts a NEW branch vs. continues the parent's branch
@@ -260,8 +298,9 @@ export function computeTreeLayout(
     return { left: L, right: R };
   };
 
-  for (const root of roots) {
-    measureExtents(root.id, new Set());
+  const visitedExtents = new Set<string>();
+  for (const root of finalRoots) {
+    measureExtents(root.id, visitedExtents);
   }
 
   // Step 2: Pre-order coordinate placement with continuation locked to parent's center axis
@@ -334,11 +373,12 @@ export function computeTreeLayout(
   const startDepthCoord =
     CANVAS_PADDING + (isColumnStyle && orientation === 'vertical' ? THREAD_GROUP_PAD_TOP : 0);
   let rootCursor = CANVAS_PADDING + (isColumnStyle ? THREAD_GROUP_PAD_X : 0);
-  roots.forEach((root, idx) => {
+  const visitedPlace = new Set<string>();
+  finalRoots.forEach((root, idx) => {
     const lExt = leftExtent.get(root.id) ?? halfBreadth;
     const rExt = rightExtent.get(root.id) ?? halfBreadth;
     const rootCenter = rootCursor + lExt;
-    placeSubtree(root, rootCenter, startDepthCoord, idx, roots.length, new Set());
+    placeSubtree(root, rootCenter, startDepthCoord, idx, finalRoots.length, visitedPlace);
     rootCursor = rootCenter + rExt + siblingGap;
   });
 
@@ -390,7 +430,9 @@ export function computeTreeLayout(
       ? NODE_HEIGHT + LEVEL_GAP_VERTICAL
       : NODE_WIDTH + LEVEL_GAP_HORIZONTAL;
 
-  for (const pNode of nodes) {
+  // Process merge nodes in ascending depth order so chained merge nodes use updated parent coordinates
+  const nodesByDepth = [...nodes].sort((a, b) => a.depth - b.depth);
+  for (const pNode of nodesByDepth) {
     const mergeParents = resolveVisibleMergeParents(pNode);
     if (mergeParents.length < 2) continue;
 
@@ -424,10 +466,36 @@ export function computeTreeLayout(
     }
   }
 
+  // Helper: check if `ancestorId` is an ancestor of `descendantId` in the visible tree
+  const isVisibleAncestor = (ancestorId: string, descendantId: string): boolean => {
+    let curr: string | undefined = descendantId;
+    const seen = new Set<string>();
+    while (curr && !seen.has(curr)) {
+      if (curr === ancestorId) return true;
+      seen.add(curr);
+      curr = visibleParentMap.get(curr);
+    }
+    return false;
+  };
+
+  // Helper: in 'column' style, find the chain head of a continuation column so shifts keep columns aligned
+  const getColumnChainHead = (nodeId: string): string => {
+    let curr = nodeId;
+    const seen = new Set<string>([curr]);
+    while (true) {
+      const parentId = visibleParentMap.get(curr);
+      if (!parentId || seen.has(parentId)) break;
+      if (continuationChildMap.get(parentId)?.id !== curr) break;
+      seen.add(parentId);
+      curr = parentId;
+    }
+    return curr;
+  };
+
   // Collision-free guarantee pass: ensure no two tiles overlap anywhere on the 2D canvas
   const minGapX = orientation === 'vertical' ? siblingGap : continuationLevelGap;
   const minGapY = orientation === 'vertical' ? continuationLevelGap : siblingGap;
-  for (let pass = 0; pass < 6; pass++) {
+  for (let pass = 0; pass < 8; pass++) {
     let movedAny = false;
     const sorted = [...nodes].sort((a, b) =>
       orientation === 'vertical' ? a.y - b.y || a.x - b.x : a.x - b.x || a.y - b.y
@@ -444,15 +512,33 @@ export function computeTreeLayout(
 
         if (overlapX > 0 && overlapY > 0) {
           if (orientation === 'vertical') {
-            const pushX = a.x + a.width + siblingGap - b.x;
+            // Always push the rightmost node (preserving relative left-to-right order)
+            const [leftNode, rightNode] = a.x <= b.x ? [a, b] : [b, a];
+            const pushX = leftNode.x + leftNode.width + siblingGap - rightNode.x;
             if (pushX > 0) {
-              shiftSubtree(b.node.id, pushX, 0);
+              let shiftTargetId = rightNode.node.id;
+              if (isColumnStyle) {
+                const headId = getColumnChainHead(rightNode.node.id);
+                if (!isVisibleAncestor(headId, leftNode.node.id)) {
+                  shiftTargetId = headId;
+                }
+              }
+              shiftSubtree(shiftTargetId, pushX, 0);
               movedAny = true;
             }
           } else {
-            const pushY = a.y + a.height + siblingGap - b.y;
+            // Always push the bottommost node (preserving relative top-to-bottom order)
+            const [topNode, bottomNode] = a.y <= b.y ? [a, b] : [b, a];
+            const pushY = topNode.y + topNode.height + siblingGap - bottomNode.y;
             if (pushY > 0) {
-              shiftSubtree(b.node.id, 0, pushY);
+              let shiftTargetId = bottomNode.node.id;
+              if (isColumnStyle) {
+                const headId = getColumnChainHead(bottomNode.node.id);
+                if (!isVisibleAncestor(headId, topNode.node.id)) {
+                  shiftTargetId = headId;
+                }
+              }
+              shiftSubtree(shiftTargetId, 0, pushY);
               movedAny = true;
             }
           }

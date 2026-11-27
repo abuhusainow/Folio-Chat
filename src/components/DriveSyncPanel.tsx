@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -52,6 +52,14 @@ function formatExactTimeDe(timestamp: number | undefined): string | undefined {
 function getHelpfulErrorHintDe(errorMessage: string): string {
   const lower = errorMessage.toLowerCase();
   if (
+    lower.includes('interaction_required') ||
+    lower.includes('login_required') ||
+    lower.includes('consent_required') ||
+    lower.includes('account_selection_required')
+  ) {
+    return 'Tipp: Deine Google-Sitzung muss kurz erneut bestätigt werden. Klicke auf „Jetzt synchronisieren“, um die Anmeldung zu erneuern.';
+  }
+  if (
     lower.includes('client_id') ||
     lower.includes('oauth') ||
     lower.includes('manifest') ||
@@ -63,11 +71,36 @@ function getHelpfulErrorHintDe(errorMessage: string): string {
   if (lower.includes('401') || lower.includes('token') || lower.includes('anmeldung') || lower.includes('auth')) {
     return 'Tipp: Deine Google-Sitzung ist abgelaufen. Klicke auf „Jetzt synchronisieren“ oder verbinde dein Konto erneut.';
   }
-  if (lower.includes('access_denied') || lower.includes('test') || lower.includes('403')) {
+  if (
+    lower.includes('access_denied') ||
+    lower.includes('test user') ||
+    lower.includes('org_internal') ||
+    lower.includes('403')
+  ) {
     return 'Tipp: Prüfe im Google Cloud OAuth Consent Screen, ob deine Google-E-Mail als „Test User“ eingetragen ist.';
+  }
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+    return 'Tipp: Google Drive hat vorübergehend zu viele Anfragen gemeldet. Warte kurz und klicke dann erneut auf „Jetzt synchronisieren“.';
+  }
+  if (
+    lower.includes('500') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504')
+  ) {
+    return 'Tipp: Google Drive ist vorübergehend nicht erreichbar. Versuche es in einem Moment erneut.';
+  }
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('network') ||
+    lower.includes('offline')
+  ) {
+    return 'Tipp: Keine Verbindung zu Google Drive. Prüfe deine Internetverbindung und versuche es erneut.';
   }
   return 'Tipp: Prüfe deine Internetverbindung und die OAuth-Einrichtung in DRIVE_SYNC_SETUP.md.';
 }
+
+type ActiveSyncAction = 'connect' | 'disconnect' | 'sync' | null;
 
 export function DriveSyncPanel({
   syncState,
@@ -80,15 +113,36 @@ export function DriveSyncPanel({
   const [isOpen, setIsOpen] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [customClientId, setCustomClientId] = useState(syncState.customClientId ?? '');
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [activeAction, setActiveAction] = useState<ActiveSyncAction>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [copiedRedirect, setCopiedRedirect] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  const isMountedRef = useRef(true);
+  const lastPropClientIdRef = useRef<string | undefined>(syncState.customClientId);
+  const copyTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
-    if (syncState.customClientId && !customClientId) {
-      setCustomClientId(syncState.customClientId);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (syncState.customClientId !== lastPropClientIdRef.current) {
+      lastPropClientIdRef.current = syncState.customClientId;
+      setCustomClientId(syncState.customClientId ?? '');
     }
-  }, [syncState.customClientId, customClientId]);
+  }, [syncState.customClientId]);
+
+  useEffect(() => {
+    setActionError(null);
+  }, [syncState.status, syncState.lastError, syncState.lastSyncedAt]);
 
   // Keep relative timestamps fresh every 30s
   useEffect(() => {
@@ -107,13 +161,19 @@ export function DriveSyncPanel({
   }, [isOpen]);
 
   const isConnected = syncState.status !== 'disconnected';
-  const isSyncing = syncState.status === 'syncing' || isSubmitting;
-  const hasError = syncState.status === 'error' || Boolean(syncState.lastError);
+  const isConnecting = activeAction === 'connect';
+  const isDisconnecting = activeAction === 'disconnect';
+  const isSyncing = syncState.status === 'syncing' || activeAction === 'sync';
+  const isBusy = activeAction !== null || syncState.status === 'syncing';
+  const displayError = actionError || syncState.lastError;
+  const hasError = syncState.status === 'error' || Boolean(displayError);
 
   const compactStatusLabel = useMemo(() => {
     if (!isExtensionMode) return 'Nur als Extension';
+    if (isDisconnecting) return 'Trennt…';
+    if (isConnecting) return 'Verbindet…';
     if (isSyncing) return 'Synchronisiert…';
-    if (syncState.status === 'error') return 'Sync-Fehler';
+    if (syncState.status === 'error' || Boolean(actionError)) return 'Sync-Fehler';
     if (syncState.status === 'idle') {
       if (syncState.lastSyncedAt) {
         return `Synchronisiert · ${formatRelativeTimeDe(syncState.lastSyncedAt, nowMs)}`;
@@ -121,45 +181,86 @@ export function DriveSyncPanel({
       return 'Verbunden';
     }
     return 'Nicht verbunden';
-  }, [isExtensionMode, isSyncing, syncState.status, syncState.lastSyncedAt, nowMs]);
+  }, [
+    isExtensionMode,
+    isDisconnecting,
+    isConnecting,
+    isSyncing,
+    syncState.status,
+    syncState.lastSyncedAt,
+    actionError,
+    nowMs,
+  ]);
 
   const statusDotClass = useMemo(() => {
-    if (!isExtensionMode || syncState.status === 'disconnected') {
+    if (!isExtensionMode || (syncState.status === 'disconnected' && !isConnecting)) {
       return 'bg-slate-300 dark:bg-slate-600';
     }
-    if (isSyncing) return 'bg-blue-500 animate-pulse';
-    if (syncState.status === 'error') return 'bg-red-500';
+    if (isDisconnecting || isConnecting || isSyncing) return 'bg-blue-500 animate-pulse';
+    if (syncState.status === 'error' || Boolean(actionError)) return 'bg-red-500';
     return 'bg-emerald-500';
-  }, [isExtensionMode, isSyncing, syncState.status]);
+  }, [
+    isExtensionMode,
+    isDisconnecting,
+    isConnecting,
+    isSyncing,
+    syncState.status,
+    actionError,
+  ]);
 
   const handleConnect = async () => {
-    if (isSubmitting) return;
-    setIsSubmitting(true);
+    if (isBusy) return;
+    setActionError(null);
+    setActiveAction('connect');
     try {
       await onConnect(customClientId.trim() || undefined);
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error && err.message ? err.message : 'Verbindung fehlgeschlagen.'
+        );
+      }
     } finally {
-      setIsSubmitting(false);
+      if (isMountedRef.current) {
+        setActiveAction(null);
+      }
     }
   };
 
   const handleDisconnect = async () => {
-    if (isSubmitting) return;
-    setIsSubmitting(true);
+    if (isBusy) return;
+    setActionError(null);
+    setActiveAction('disconnect');
     try {
       await onDisconnect();
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(err instanceof Error && err.message ? err.message : 'Trennen fehlgeschlagen.');
+      }
     } finally {
-      setIsSubmitting(false);
+      if (isMountedRef.current) {
+        setActiveAction(null);
+      }
     }
   };
 
   const handleSyncNow = async () => {
-    if (isSubmitting || syncState.status === 'syncing') return;
-    setIsSubmitting(true);
+    if (isBusy) return;
+    setActionError(null);
+    setActiveAction('sync');
     try {
       // Interactive fallback when recovering from an error state
-      await onSyncNow(syncState.status === 'error');
+      await onSyncNow(syncState.status === 'error' || Boolean(syncState.lastError) || Boolean(actionError));
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error && err.message ? err.message : 'Synchronisierung fehlgeschlagen.'
+        );
+      }
     } finally {
-      setIsSubmitting(false);
+      if (isMountedRef.current) {
+        setActiveAction(null);
+      }
     }
   };
 
@@ -167,8 +268,17 @@ export function DriveSyncPanel({
     if (!redirectUrl) return;
     try {
       await navigator.clipboard.writeText(redirectUrl);
+      if (!isMountedRef.current) return;
       setCopiedRedirect(true);
-      window.setTimeout(() => setCopiedRedirect(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (isMountedRef.current) {
+          setCopiedRedirect(false);
+        }
+      }, 2000);
     } catch {
       // Clipboard API may be blocked in some contexts
     }
@@ -187,12 +297,12 @@ export function DriveSyncPanel({
         className="w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
       >
         <span className="flex items-center gap-2 min-w-0">
-          {isSyncing ? (
+          {isBusy ? (
             <RefreshCw
               className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400 animate-spin"
               aria-hidden="true"
             />
-          ) : syncState.status === 'error' ? (
+          ) : syncState.status === 'error' || Boolean(actionError) ? (
             <AlertCircle
               className="h-3.5 w-3.5 shrink-0 text-red-500 dark:text-red-400"
               aria-hidden="true"
@@ -214,7 +324,7 @@ export function DriveSyncPanel({
             </span>
             <span
               className={`truncate text-[10.5px] font-normal ${
-                syncState.status === 'error'
+                syncState.status === 'error' || Boolean(actionError)
                   ? 'text-red-600 dark:text-red-400'
                   : 'text-slate-400 dark:text-slate-500'
               }`}
@@ -289,10 +399,22 @@ export function DriveSyncPanel({
                   <div className="rounded-xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3.5 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <CheckCircle2
-                          className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
-                          aria-hidden="true"
-                        />
+                        {isSyncing || isDisconnecting ? (
+                          <RefreshCw
+                            className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400 animate-spin"
+                            aria-hidden="true"
+                          />
+                        ) : hasError ? (
+                          <AlertCircle
+                            className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <CheckCircle2
+                            className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                            aria-hidden="true"
+                          />
+                        )}
                         <div className="min-w-0">
                           <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
                             {syncState.connectedEmail || 'Google-Konto verbunden'}
@@ -304,9 +426,23 @@ export function DriveSyncPanel({
                           )}
                         </div>
                       </div>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100/80 dark:bg-emerald-950/60 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300 shrink-0">
-                        Aktiv
-                      </span>
+                      {isDisconnecting ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-slate-200/80 dark:bg-slate-800 px-2 py-0.5 text-[10.5px] font-medium text-slate-700 dark:text-slate-300 shrink-0">
+                          Trennt…
+                        </span>
+                      ) : isSyncing ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-blue-100/80 dark:bg-blue-950/60 px-2 py-0.5 text-[10.5px] font-medium text-blue-700 dark:text-blue-300 shrink-0">
+                          Synchronisiert…
+                        </span>
+                      ) : hasError ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-red-100/80 dark:bg-red-950/60 px-2 py-0.5 text-[10.5px] font-medium text-red-700 dark:text-red-300 shrink-0">
+                          Fehler
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100/80 dark:bg-emerald-950/60 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300 shrink-0">
+                          Aktiv
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-200/70 dark:border-slate-800/80">
@@ -323,14 +459,14 @@ export function DriveSyncPanel({
                   </div>
 
                   {/* Error alert if present */}
-                  {hasError && syncState.lastError && (
+                  {hasError && displayError && (
                     <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/35 p-3 text-xs text-red-800 dark:text-red-200 space-y-1">
                       <div className="flex items-start gap-2 font-medium">
                         <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-                        <span className="break-words">{syncState.lastError}</span>
+                        <span className="break-words">{displayError}</span>
                       </div>
                       <p className="pl-6 text-[11px] text-red-700/90 dark:text-red-300/80 leading-relaxed">
-                        {getHelpfulErrorHintDe(syncState.lastError)}
+                        {getHelpfulErrorHintDe(displayError)}
                       </p>
                     </div>
                   )}
@@ -340,7 +476,7 @@ export function DriveSyncPanel({
                     <button
                       type="button"
                       onClick={() => void handleSyncNow()}
-                      disabled={isSyncing}
+                      disabled={isBusy}
                       className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 active:bg-blue-800 disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
                     >
                       <RefreshCw
@@ -353,11 +489,15 @@ export function DriveSyncPanel({
                     <button
                       type="button"
                       onClick={() => void handleDisconnect()}
-                      disabled={isSubmitting}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600 hover:border-red-200 dark:hover:bg-red-950/40 dark:hover:text-red-400 dark:hover:border-red-900/60 disabled:opacity-60 transition-colors cursor-pointer"
+                      disabled={isBusy}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600 hover:border-red-200 dark:hover:bg-red-950/40 dark:hover:text-red-400 dark:hover:border-red-900/60 disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
                     >
-                      <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Trennen</span>
+                      {isDisconnecting ? (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{isDisconnecting ? 'Trennt…' : 'Trennen'}</span>
                     </button>
                   </div>
                 </>
@@ -382,14 +522,14 @@ export function DriveSyncPanel({
                   </div>
 
                   {/* Error alert if previous connect failed */}
-                  {hasError && syncState.lastError && (
+                  {hasError && displayError && (
                     <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/35 p-3 text-xs text-red-800 dark:text-red-200 space-y-1">
                       <div className="flex items-start gap-2 font-medium">
                         <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-                        <span className="break-words">{syncState.lastError}</span>
+                        <span className="break-words">{displayError}</span>
                       </div>
                       <p className="pl-6 text-[11px] text-red-700/90 dark:text-red-300/80 leading-relaxed">
-                        {getHelpfulErrorHintDe(syncState.lastError)}
+                        {getHelpfulErrorHintDe(displayError)}
                       </p>
                     </div>
                   )}
@@ -462,15 +602,15 @@ export function DriveSyncPanel({
                   <button
                     type="button"
                     onClick={() => void handleConnect()}
-                    disabled={isSyncing}
+                    disabled={isBusy}
                     className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-xs font-medium text-white hover:bg-blue-700 active:bg-blue-800 disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
                   >
-                    {isSyncing ? (
+                    {isConnecting || isSyncing ? (
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                     ) : (
                       <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
                     )}
-                    <span>{isSyncing ? 'Verbindet…' : 'Mit Google verbinden'}</span>
+                    <span>{isConnecting || isSyncing ? 'Verbindet…' : 'Mit Google verbinden'}</span>
                   </button>
                 </>
               )}

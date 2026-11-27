@@ -364,12 +364,18 @@
   border-bottom-color: rgba(147, 197, 253, 0.92);
 }
 
-.folio-branch-mark--branch.folio-branch-mark--custom {
+.folio-branch-mark--branch.folio-branch-mark--custom,
+.folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--custom,
+.dark .folio-branch-mark--branch.folio-branch-mark--custom,
+.dark .folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--custom {
   background-color: var(--branch-mark-bg, rgba(59, 130, 246, 0.15));
   border-bottom-color: var(--branch-mark-border, rgba(37, 99, 235, 0.65));
 }
 
-.folio-branch-mark--branch.folio-branch-mark--custom:hover {
+.folio-branch-mark--branch.folio-branch-mark--custom:hover,
+.folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--custom:hover,
+.dark .folio-branch-mark--branch.folio-branch-mark--custom:hover,
+.dark .folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--custom:hover {
   background-color: var(--branch-mark-bg-hover, rgba(59, 130, 246, 0.28));
 }
 
@@ -403,7 +409,9 @@
   border-bottom-color: rgba(125, 211, 252, 0.85);
 }
 
-.folio-branch-mark--multi {
+.folio-branch-mark.folio-branch-mark--multi,
+.folio-branch-mark.folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--multi,
+.dark .folio-branch-mark.folio-branch-mark--branch.folio-branch-mark--open.folio-branch-mark--multi {
   border-bottom-style: double;
   border-bottom-width: 3px;
 }
@@ -514,8 +522,8 @@
 
 /* Inline blinking cursor attached to the active trailing Markdown block while streaming */
 .chat-markdown-streaming > p:last-child::after,
-.chat-markdown-streaming > ul:last-child > li:last-child::after,
-.chat-markdown-streaming > ol:last-child > li:last-child::after,
+.chat-markdown-streaming > ul:last-child > li:last-child:not(:has(> p:last-child))::after,
+.chat-markdown-streaming > ol:last-child > li:last-child:not(:has(> p:last-child))::after,
 .chat-markdown-streaming > ul:last-child > li:last-child > p:last-child::after,
 .chat-markdown-streaming > ol:last-child > li:last-child > p:last-child::after,
 .chat-markdown-streaming > h1:last-child::after,
@@ -535,8 +543,8 @@
 }
 
 .dark .chat-markdown-streaming > p:last-child::after,
-.dark .chat-markdown-streaming > ul:last-child > li:last-child::after,
-.dark .chat-markdown-streaming > ol:last-child > li:last-child::after,
+.dark .chat-markdown-streaming > ul:last-child > li:last-child:not(:has(> p:last-child))::after,
+.dark .chat-markdown-streaming > ol:last-child > li:last-child:not(:has(> p:last-child))::after,
 .dark .chat-markdown-streaming > ul:last-child > li:last-child > p:last-child::after,
 .dark .chat-markdown-streaming > ol:last-child > li:last-child > p:last-child::after,
 .dark .chat-markdown-streaming > h1:last-child::after,

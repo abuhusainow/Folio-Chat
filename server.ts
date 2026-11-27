@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
@@ -166,13 +166,17 @@ async function startServer() {
     const userParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
     for (const att of rawAttachments) {
       if (!att?.dataUrl || typeof att.dataUrl !== 'string') continue;
-      const commaIdx = att.dataUrl.indexOf(',');
-      if (commaIdx === -1) continue;
-      const base64 = att.dataUrl.slice(commaIdx + 1);
+      const dataUrlMatch = /^data:([^;,]+)?;base64,(.+)$/is.exec(att.dataUrl.trim());
+      if (!dataUrlMatch) continue;
+      const base64 = dataUrlMatch[2].trim();
       if (!base64) continue;
+      const headerMime = dataUrlMatch[1]?.trim();
       userParts.push({
         inlineData: {
-          mimeType: att.mimeType || 'application/octet-stream',
+          mimeType:
+            (typeof att.mimeType === 'string' && att.mimeType.trim()) ||
+            headerMime ||
+            'application/octet-stream',
           data: base64,
         },
       });
@@ -181,6 +185,11 @@ async function startServer() {
       userParts.push({ text: message });
     } else if (userParts.length > 0) {
       userParts.push({ text: 'Analysiere bitte die angehängte Datei.' });
+    }
+
+    if (userParts.length === 0) {
+      res.status(400).json({ error: 'Bitte gib eine Nachricht ein oder hänge eine gültige Datei an.' });
+      return;
     }
 
     const contents = [
@@ -221,13 +230,21 @@ async function startServer() {
     );
 
     let clientClosed = false;
-    // In Node 18+/22+, req emits 'close' as soon as the POST body is consumed by express.json().
-    // Track true client disconnect on the response stream instead.
-    res.on('close', () => {
+    const abortController = new AbortController();
+    const markClientClosed = () => {
       if (!res.writableEnded) {
         clientClosed = true;
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
       }
-    });
+    };
+    // In Node 18+/22+, req emits 'close' as soon as the POST body is consumed by express.json().
+    // Track true client disconnect/socket errors on the response stream instead.
+    res.on('close', markClientClosed);
+    res.on('error', markClientClosed);
+
+    let emittedText = false;
 
     const streamModel = async (activeModel: string, activeThinking: ThinkingLevel) => {
       const stream = await ai.models.generateContentStream({
@@ -235,6 +252,7 @@ async function startServer() {
         contents,
         config: {
           systemInstruction,
+          abortSignal: abortController.signal,
           thinkingConfig: {
             thinkingLevel: activeThinking,
           },
@@ -242,7 +260,6 @@ async function startServer() {
       });
 
       let usage: { promptTokens?: number; outputTokens?: number } | undefined;
-      let emittedText = false;
 
       for await (const chunk of stream) {
         if (clientClosed || res.writableEnded || res.destroyed) {
@@ -261,13 +278,13 @@ async function startServer() {
         }
       }
 
-      return { usage, emittedText };
+      return { usage };
     };
 
     try {
       let activeModel = requestedModel;
       let activeThinking = thinkingLevel;
-      let result: { usage?: { promptTokens?: number; outputTokens?: number }; emittedText: boolean };
+      let result: { usage?: { promptTokens?: number; outputTokens?: number } };
 
       try {
         result = await streamModel(activeModel, activeThinking);
@@ -276,6 +293,7 @@ async function startServer() {
         // automatically fail over to fast gemini-3.1-flash-lite so the user still gets a live reply.
         if (
           activeModel === 'gemini-4-hydrogen' &&
+          !emittedText &&
           isTransientUnavailable(primaryErr) &&
           !clientClosed &&
           !res.writableEnded &&
@@ -308,15 +326,42 @@ async function startServer() {
         );
       }
     } catch (err) {
-      const formatted = formatGeminiError(err);
       if (!clientClosed && !res.writableEnded && !res.destroyed) {
+        const formatted = formatGeminiError(err);
         res.write(`data: ${JSON.stringify({ error: formatted.message, status: formatted.status })}\n\n`);
       }
     } finally {
+      res.off('close', markClientClosed);
+      res.off('error', markClientClosed);
       if (!res.writableEnded && !res.destroyed) {
         res.end();
       }
     }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API-Endpunkt nicht gefunden.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj = err as { type?: string; status?: number; statusCode?: number } | null;
+    if (req.path.startsWith('/api')) {
+      if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+        res.status(413).json({ error: 'Anfrage zu groß (Limit: 24 MB).' });
+        return;
+      }
+      if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+        res.status(400).json({ error: 'Ungültiges JSON-Format in der Anfrage.' });
+        return;
+      }
+      res.status(500).json({ error: 'Interner Serverfehler.' });
+      return;
+    }
+    next(err);
   });
 
   if (process.env.NODE_ENV !== 'production') {

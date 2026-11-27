@@ -578,4 +578,247 @@ describe('branchHighlights utilities & HAST rehype plugin', () => {
     assert.ok(plainMarkMatch[0].includes('folio-branch-mark--note'));
     assert.equal(plainMarkMatch[0].includes('data-has-note-comment'), false);
   });
+
+  it('highlights an entire large (>600 char) multi-element selection across nested lists, inline code, and bold text without cutting off', () => {
+    const markdown = [
+      'Unmarkierter Einleitungssatz davor.',
+      '',
+      '- **Schnittstellen & Abstraktion:** Eine abstrakte Klasse definiert gemeinsame Verträge und kann sowohl konkrete Hilfsmethoden als auch abstrakte Methoden enthalten.',
+      '  - Unterklassen erben diese Struktur mit `extends` und überschreiben (`override`) diese Methoden gezielt, um spezialisiertes Verhalten bereitzustellen.',
+      '  - Bei Verwendung von `interface` und `implements` werden mehrere Fähigkeiten sauber kombiniert, ohne starre Vererbungshierarchien aufzubauen.',
+      '- **Polymorphie zur Laufzeit:** Aufrufer arbeiten gegen den Basistyp `Shape` oder `Renderer` und rufen einheitlich `render()` auf, während die konkrete Implementierung dynamisch aufgelöst wird.',
+      '  - Dadurch bleiben neue Varianten wie `VectorRenderer` oder `CanvasRenderer` erweiterbar, ohne bestehenden Client-Code anfassen zu müssen.',
+      '',
+      'Unmarkierter Abschlusssatz danach.',
+    ].join('\n');
+
+    const fullSelectedQuote = [
+      'Schnittstellen & Abstraktion: Eine abstrakte Klasse definiert gemeinsame Verträge und kann sowohl konkrete Hilfsmethoden als auch abstrakte Methoden enthalten.',
+      'Unterklassen erben diese Struktur mit extends und überschreiben (override) diese Methoden gezielt, um spezialisiertes Verhalten bereitzustellen.',
+      'Bei Verwendung von interface und implements werden mehrere Fähigkeiten sauber kombiniert, ohne starre Vererbungshierarchien aufzubauen.',
+      'Polymorphie zur Laufzeit: Aufrufer arbeiten gegen den Basistyp Shape oder Renderer und rufen einheitlich render() auf, während die konkrete Implementierung dynamisch aufgelöst wird.',
+      'Dadurch bleiben neue Varianten wie VectorRenderer oder CanvasRenderer erweiterbar, ohne bestehenden Client-Code anfassen zu müssen.',
+    ].join(' ');
+
+    assert.ok(fullSelectedQuote.length > 600, `Expected >600 chars, got ${fullSelectedQuote.length}`);
+
+    const html = renderToStaticMarkup(
+      createElement(
+        ReactMarkdown,
+        {
+          rehypePlugins: [
+            () =>
+              rehypeBranchHighlights([
+                {
+                  id: 'q_long_multi',
+                  kind: 'queued',
+                  quote: fullSelectedQuote,
+                  label: 'OOP Konzepte',
+                  queuedItemId: 'q_long_multi',
+                },
+              ]),
+          ],
+        },
+        markdown
+      )
+    );
+
+    // No nested <mark>
+    assert.equal(/<mark[^>]*>[^<]*<mark/.test(html), false);
+
+    // Surrounding unselected prose must remain unmarked
+    assert.ok(html.includes('<p>Unmarkierter Einleitungssatz davor.</p>'));
+    assert.ok(html.includes('<p>Unmarkierter Abschlusssatz danach.</p>'));
+
+    // Extract all highlighted text from <mark ...>...</mark> and verify it covers the ENTIRE selection
+    const markMatches = Array.from(
+      html.matchAll(/<mark[^>]*data-branch-highlight-ids="q_long_multi"[^>]*>([\s\S]*?)<\/mark>/g)
+    );
+    assert.ok(markMatches.length >= 10, 'Expected marks across all nested list, bold, and code elements');
+    const markedText = markMatches
+      .map((m) => m[1].replace(/&amp;/g, '&'))
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    assert.ok(markedText.startsWith('Schnittstellen & Abstraktion:'));
+    assert.ok(markedText.includes('überschreiben ( override ) diese Methoden'));
+    assert.ok(markedText.includes('CanvasRenderer'));
+    assert.ok(markedText.endsWith('anfassen zu müssen.'));
+  });
+
+  it('highlights the full span across skipped nodes (KaTeX / pre) via prefix-to-suffix fallback', () => {
+    const tree = {
+      type: 'root' as const,
+      children: [
+        {
+          type: 'element' as const,
+          tagName: 'p',
+          properties: {},
+          children: [
+            {
+              type: 'text' as const,
+              value:
+                'Die Zeitkomplexität eines ausgeglichenen Suchbaums bleibt selbst bei sehr großen Datenmengen zuverlässig logarithmisch, dargestellt als ',
+            },
+            {
+              type: 'element' as const,
+              tagName: 'span',
+              properties: { className: ['katex'] },
+              children: [{ type: 'text' as const, value: 'O(log n)' }],
+            },
+            {
+              type: 'text' as const,
+              value:
+                ' pro Such- oder Einfügeoperation, wodurch sowohl Lese- als auch Schreibzugriffe in produktiven Systemen vorhersagbar schnell bleiben.',
+            },
+          ],
+        },
+        {
+          type: 'element' as const,
+          tagName: 'pre',
+          properties: {},
+          children: [
+            {
+              type: 'element' as const,
+              tagName: 'code',
+              properties: {},
+              children: [{ type: 'text' as const, value: 'function search(node, key) { return node; }' }],
+            },
+          ],
+        },
+        {
+          type: 'element' as const,
+          tagName: 'p',
+          properties: {},
+          children: [
+            {
+              type: 'text' as const,
+              value:
+                'Zusätzlich verhindert die Rotation nach dem Einfügen degenerierte Ketten und sichert das vollständige Ende dieser langen Markierung zuverlässig ab.',
+            },
+          ],
+        },
+      ],
+    };
+
+    const quoteWithSkippedText = [
+      'Die Zeitkomplexität eines ausgeglichenen Suchbaums bleibt selbst bei sehr großen Datenmengen zuverlässig logarithmisch, dargestellt als',
+      'O(log n) O(\\log n)',
+      'pro Such- oder Einfügeoperation, wodurch sowohl Lese- als auch Schreibzugriffe in produktiven Systemen vorhersagbar schnell bleiben.',
+      'function search(node, key) { return node; }',
+      'Zusätzlich verhindert die Rotation nach dem Einfügen degenerierte Ketten und sichert das vollständige Ende dieser langen Markierung zuverlässig ab.',
+    ].join(' ');
+
+    applyBranchHighlightsToHast(tree, [
+      {
+        id: 'q_across_skipped',
+        kind: 'queued',
+        quote: quoteWithSkippedText,
+        label: 'Suchbaum Komplexität',
+        queuedItemId: 'q_across_skipped',
+      },
+    ]);
+
+    // KaTeX and <pre> remain untouched
+    const firstPChildren = tree.children[0].children;
+    const katexNode = firstPChildren[1] as { children: Array<{ type: string }> };
+    assert.equal(katexNode.children[0].type, 'text');
+    const preCode = (tree.children[1].children[0] as { children: Array<{ type: string }> }).children;
+    assert.equal(preCode[0].type, 'text');
+
+    // Both the leading prose before KaTeX AND the trailing prose after KaTeX & <pre> are highlighted
+    const firstPMarks = firstPChildren.filter(
+      (child) => child.type === 'element' && (child as { tagName?: string }).tagName === 'mark'
+    );
+    assert.equal(firstPMarks.length, 2);
+    const lastPMarks = tree.children[2].children.filter(
+      (child) => child.type === 'element' && (child as { tagName?: string }).tagName === 'mark'
+    );
+    assert.equal(lastPMarks.length, 1);
+  });
+
+  it('keeps highlight offsets aligned after Unicode .toLowerCase() length expansion (İ) and emoji surrogate pairs', () => {
+    const markdown = 'İstanbul 🚀 zeigt **Zielwort** und danach noch ein zweites Ziel.';
+    const highlights: TextBranchHighlight[] = [
+      {
+        id: 'b_unicode_after',
+        kind: 'branch',
+        quote: 'Zielwort',
+        label: 'Nach İ und Emoji',
+        branchNodeId: 'b_unicode_after',
+      },
+      {
+        id: 'b_unicode_self',
+        kind: 'queued',
+        quote: 'İstanbul 🚀',
+        label: 'İ + Emoji',
+        queuedItemId: 'b_unicode_self',
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      createElement(
+        ReactMarkdown,
+        {
+          rehypePlugins: [() => rehypeBranchHighlights(highlights)],
+        },
+        markdown
+      )
+    );
+
+    assert.ok(html.includes('>İstanbul 🚀</mark>'), `Expected exact İ + emoji mark, got: ${html}`);
+    assert.ok(html.includes('<strong><mark'), `Expected <strong><mark for Zielwort, got: ${html}`);
+    assert.ok(html.includes('>Zielwort</mark></strong>'), `Expected exact Zielwort mark without offset shift, got: ${html}`);
+  });
+
+  it('matches 61-83 char quotes across skipped nodes using shorter prefix+suffix before prefix-only fallback', () => {
+    // 75-char quote (61-83 chars): prefixLen=60 spans the skipped token, so Fallback 2 must use prefixLen=36 + suffixLen=36
+    const before = 'Alpha beta gamma delta epsilon zetax'; // 36 chars
+    const after = 'theta iota kappa lambda mu nu omegax'; // 36 chars
+    const normalized = normalizeQuoteForMatch(`${before} ${after}`);
+    const quoteWithSkipped = `${before} X ${after}`; // 75 chars
+    assert.ok(quoteWithSkipped.length > 60 && quoteWithSkipped.length <= 83);
+
+    const range = findQuoteRange(normalized, quoteWithSkipped);
+    assert.ok(range, 'Expected Fallback 2 to find a full prefix-to-suffix range');
+    assert.equal(normalized.slice(range.start, range.end), normalized);
+  });
+
+  it('falls back safely on corrupt localStorage JSON and ignores empty/unmatched quotes', () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: () => '{not-valid-json',
+        setItem: () => {},
+      },
+    };
+    try {
+      assert.deepEqual(loadBranchHighlightVisibility(), DEFAULT_BRANCH_HIGHLIGHT_VISIBILITY);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+
+    const tree = {
+      type: 'root' as const,
+      children: [
+        {
+          type: 'element' as const,
+          tagName: 'p',
+          properties: {},
+          children: [{ type: 'text' as const, value: 'Unveränderter Absatz.' }],
+        },
+      ],
+    };
+    applyBranchHighlightsToHast(tree, [
+      { id: 'empty', kind: 'branch', quote: '   ', label: 'Empty', branchNodeId: 'empty' },
+      { id: 'miss', kind: 'branch', quote: 'nicht vorhanden', label: 'Miss', branchNodeId: 'miss' },
+    ]);
+    assert.equal(tree.children[0].children.length, 1);
+    assert.equal(tree.children[0].children[0].type, 'text');
+  });
 });

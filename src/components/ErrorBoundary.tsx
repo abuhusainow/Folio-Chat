@@ -36,11 +36,47 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     this.setState({ hasError: false, errorMessage: '' });
   };
 
-  private handleHardReset = () => {
+  private handleHardReset = async () => {
     try {
       window.localStorage.removeItem('folio_chat_conversations_v1');
     } catch {
       // Ignore storage restrictions
+    }
+    try {
+      const chromeGlobal = (
+        globalThis as unknown as {
+          chrome?: {
+            storage?: {
+              local?: {
+                remove?: (keys: string | string[], cb?: () => void) => Promise<void> | void;
+              };
+            };
+          };
+        }
+      ).chrome;
+      const localStore = chromeGlobal?.storage?.local;
+      if (localStore && typeof localStore.remove === 'function') {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(fallbackTimer);
+            resolve();
+          };
+          const fallbackTimer = window.setTimeout(done, 1000);
+          try {
+            const maybePromise = localStore.remove!('folio_chat_conversations_v1', done);
+            if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+              (maybePromise as Promise<void>).then(done, done);
+            }
+          } catch {
+            done();
+          }
+        });
+      }
+    } catch {
+      // Ignore extension storage restrictions
     }
     window.location.reload();
   };

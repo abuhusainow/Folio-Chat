@@ -337,6 +337,12 @@ export function FolioColumnsView({
   });
 
   const prevConvIdRef = useRef<string>(conversation.id);
+  const conversationRef = useRef<Conversation>(conversation);
+  conversationRef.current = conversation;
+  const openWindowRootIdsRef = useRef<string[]>(openWindowRootIds);
+  openWindowRootIdsRef.current = openWindowRootIds;
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const smoothScrollTimersRef = useRef<Record<string, number>>({});
   const windowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const columnScrollRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const pinnedColumnsRef = useRef<Record<string, boolean>>({});
@@ -347,6 +353,40 @@ export function FolioColumnsView({
   const draftPaneRef = useRef<HTMLElement | null>(null);
   const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Clean up any active column resize listeners & smooth-scroll timers on unmount
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      for (const timerId of Object.values(smoothScrollTimersRef.current)) {
+        window.clearTimeout(timerId);
+      }
+      smoothScrollTimersRef.current = {};
+    };
+  }, []);
+
+  // Dismiss retry / more action dropdown menus on outside click or Escape
+  useEffect(() => {
+    if (!openRetryMenuNodeId && !openMoreMenuNodeId) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target && target.closest('[data-column-action-menu="true"]')) return;
+      setOpenRetryMenuNodeId(null);
+      setOpenMoreMenuNodeId(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenRetryMenuNodeId(null);
+        setOpenMoreMenuNodeId(null);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [openRetryMenuNodeId, openMoreMenuNodeId]);
 
   // Re-engage auto-follow once when a brand-new stream starts in a column
   useEffect(() => {
@@ -410,7 +450,9 @@ export function FolioColumnsView({
   // window for an in-branch continuation), unless `forceNewWindow` was explicitly chosen via double-click menu.
   useEffect(() => {
     if (!consumeFreshJump('spalten', jumpTarget?.triggeredAt) || !jumpTarget) return;
-    const targetNode = conversation.nodes[jumpTarget.nodeId];
+    const conv = conversationRef.current;
+    const currentOpenIds = openWindowRootIdsRef.current;
+    const targetNode = conv.nodes[jumpTarget.nodeId];
     if (!targetNode) return;
 
     let targetBranchRoot: string | null = null;
@@ -420,25 +462,26 @@ export function FolioColumnsView({
       targetBranchRoot =
         targetNode.role === 'model' &&
         targetNode.parentId &&
-        conversation.nodes[targetNode.parentId]?.role === 'user'
+        conv.nodes[targetNode.parentId]?.role === 'user'
           ? targetNode.parentId
           : targetNode.id;
     } else {
       // Prefer any ALREADY-OPEN column window that contains this node!
-      const containingOpenRoot = openWindowRootIds.find((rootId) =>
-        getLinearBranchThread(conversation, rootId).some((n) => n.id === jumpTarget.nodeId)
+      const containingOpenRoot = currentOpenIds.find((rootId) =>
+        getLinearBranchThread(conv, rootId).some((n) => n.id === jumpTarget.nodeId)
       );
       targetBranchRoot =
-        containingOpenRoot ?? findBranchRootForNode(conversation, jumpTarget.nodeId);
+        containingOpenRoot ?? findBranchRootForNode(conv, jumpTarget.nodeId);
     }
 
-    if (!targetBranchRoot || !conversation.nodes[targetBranchRoot]) return;
+    if (!targetBranchRoot || !conv.nodes[targetBranchRoot]) return;
 
+    const wasAlreadyOpen = currentOpenIds.includes(targetBranchRoot);
     setOpenWindowRootIds((prev) => {
       if (prev.includes(targetBranchRoot!)) return prev;
-      const rootNode = conversation.nodes[targetBranchRoot!];
+      const rootNode = conv.nodes[targetBranchRoot!];
       const parentRoot = rootNode?.parentId
-        ? findBranchRootForNode(conversation, rootNode.parentId)
+        ? findBranchRootForNode(conv, rootNode.parentId)
         : null;
       const pIdx = parentRoot ? prev.indexOf(parentRoot) : -1;
       if (pIdx !== -1) {
@@ -450,8 +493,10 @@ export function FolioColumnsView({
 
     let pulseTimeout: number | undefined;
     let pulsedEls: HTMLElement[] = [];
+    let frame1 = 0;
+    let frame2 = 0;
 
-    const frame = window.requestAnimationFrame(() => {
+    const runScrollAndPulse = () => {
       const track = scrollContainerRef.current;
       const winEl = windowRefs.current[targetBranchRoot!];
       if (track && winEl) {
@@ -462,7 +507,7 @@ export function FolioColumnsView({
           track.scrollLeft + (winRect.left - trackRect.left) - (trackRect.width - winRect.width) / 2
         );
         track.scrollLeft = nextLeft;
-        saveScrollPosition(`columns-x:${conversation.id}`, nextLeft);
+        saveScrollPosition(`columns-x:${conv.id}`, nextLeft);
       }
 
       const colScroller = columnScrollRefs.current[targetBranchRoot!];
@@ -502,19 +547,28 @@ export function FolioColumnsView({
           const msgRect = msgEl.getBoundingClientRect();
           const nextTop = Math.max(0, colScroller.scrollTop + (msgRect.top - colRect.top) - 16);
           colScroller.scrollTop = nextTop;
-          saveScrollPosition(`column-y:${conversation.id}:${targetBranchRoot!}`, nextTop);
+          saveScrollPosition(`column-y:${conv.id}:${targetBranchRoot!}`, nextTop);
         }
       }
-    });
+    };
+
+    if (wasAlreadyOpen) {
+      frame1 = window.requestAnimationFrame(runScrollAndPulse);
+    } else {
+      frame1 = window.requestAnimationFrame(() => {
+        frame2 = window.requestAnimationFrame(runScrollAndPulse);
+      });
+    }
 
     return () => {
-      window.cancelAnimationFrame(frame);
+      if (frame1) window.cancelAnimationFrame(frame1);
+      if (frame2) window.cancelAnimationFrame(frame2);
       if (pulseTimeout !== undefined) window.clearTimeout(pulseTimeout);
       for (const el of pulsedEls) {
         el.classList.remove('folio-highlight-pulse');
       }
     };
-  }, [jumpTarget, conversation, openWindowRootIds]);
+  }, [jumpTarget]);
 
   // When user clicks "Zitieren" in Spalten, focus that exact window and its composer
   useEffect(() => {
@@ -550,11 +604,18 @@ export function FolioColumnsView({
     [conversation.id]
   );
 
-  // Restore saved open windows when switching to a different conversation
+  // Restore saved open windows and clear transient UI state when switching to a different conversation
   useEffect(() => {
     if (prevConvIdRef.current !== conversation.id) {
       prevConvIdRef.current = conversation.id;
       prevNodeCountRef.current = Object.keys(conversation.nodes).length;
+      setOpenRetryMenuNodeId(null);
+      setOpenMoreMenuNodeId(null);
+      setEditingUserNodeId(null);
+      setEditDraft('');
+      setRenamingWindowRootId(null);
+      setRenameDraft('');
+      setHighlightPopover(null);
       const saved = getOpenColumns(conversation.id)?.filter((id) => Boolean(conversation.nodes[id]));
       if (saved && saved.length > 0) {
         setOpenWindowRootIds(saved);
@@ -835,16 +896,15 @@ export function FolioColumnsView({
 
   const handleCloseWindow = useCallback(
     (rootId: string) => {
-      setOpenWindowRootIds((prev) => {
-        const idx = prev.indexOf(rootId);
-        if (idx === -1) return prev;
-        const next = prev.filter((id) => id !== rootId);
-        if (focusedWindowRootId === rootId) {
-          const fallback = next[Math.max(0, idx - 1)] ?? next[0] ?? null;
-          setFocusedWindowRootId(fallback);
-        }
-        return next;
-      });
+      const current = openWindowRootIdsRef.current;
+      const idx = current.indexOf(rootId);
+      if (idx === -1) return;
+      const next = current.filter((id) => id !== rootId);
+      setOpenWindowRootIds(next);
+      if (focusedWindowRootId === rootId) {
+        const fallback = next[Math.max(0, idx - 1)] ?? next[0] ?? null;
+        setFocusedWindowRootId(fallback);
+      }
     },
     [focusedWindowRootId]
   );
@@ -1055,7 +1115,7 @@ export function FolioColumnsView({
               <div className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
                 Markierte Zitierung (wird mitgegeben)
               </div>
-              <div className="flex items-start gap-2 rounded-lg border border-blue-200 dark:border-blue-900/70 bg-blue-50/60 dark:bg-blue-950/30 px-3 py-2.5 text-xs text-slate-800 dark:text-slate-200">
+              <div className="flex items-start gap-2 rounded-lg border border-blue-200 dark:border-blue-900/70 bg-blue-50/60 dark:bg-blue-950/30 px-3 py-2.5 text-xs text-slate-800 dark:text-slate-200 max-h-36 overflow-y-auto">
                 <Quote
                   className="h-3.5 w-3.5 mt-0.5 text-blue-600 dark:text-blue-400 shrink-0"
                   aria-hidden="true"
@@ -1365,27 +1425,41 @@ export function FolioColumnsView({
                     });
                   }}
                   onPointerDown={(e) => {
+                    if (e.button !== 0) return;
                     e.preventDefault();
                     e.stopPropagation();
                     const colEl = windowRefs.current[win.rootId];
                     if (!colEl) return;
+                    resizeCleanupRef.current?.();
+                    const pointerId = e.pointerId;
                     const startX = e.clientX;
                     const startWidth = colEl.getBoundingClientRect().width;
                     setResizingWindowId(win.rootId);
 
                     const onMove = (ev: PointerEvent) => {
+                      if (ev.pointerId !== pointerId) return;
                       const nextW = Math.max(240, Math.min(960, Math.round(startWidth + (ev.clientX - startX))));
                       setCustomWidths((prev) => ({ ...prev, [win.rootId]: nextW }));
                     };
-                    const onUp = () => {
+                    const cleanup = () => {
                       setResizingWindowId(null);
                       window.removeEventListener('pointermove', onMove);
                       window.removeEventListener('pointerup', onUp);
                       window.removeEventListener('pointercancel', onUp);
+                      window.removeEventListener('blur', cleanup);
+                      if (resizeCleanupRef.current === cleanup) {
+                        resizeCleanupRef.current = null;
+                      }
                     };
+                    const onUp = (ev: PointerEvent) => {
+                      if (ev.pointerId !== pointerId) return;
+                      cleanup();
+                    };
+                    resizeCleanupRef.current = cleanup;
                     window.addEventListener('pointermove', onMove);
                     window.addEventListener('pointerup', onUp);
                     window.addEventListener('pointercancel', onUp);
+                    window.addEventListener('blur', cleanup);
                   }}
                   className={`absolute top-0 right-0 bottom-0 w-1.5 z-20 cursor-col-resize transition-colors ${
                     resizingWindowId === win.rootId
@@ -1551,11 +1625,18 @@ export function FolioColumnsView({
                   onScroll={(e) => {
                     const el = e.currentTarget;
                     saveScrollPosition(`column-y:${conversation.id}:${win.rootId}`, el.scrollTop);
+                    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
                     if (programmaticColScrollRef.current[win.rootId]) {
-                      programmaticColScrollRef.current[win.rootId] = false;
+                      if (dist <= 36) {
+                        programmaticColScrollRef.current[win.rootId] = false;
+                        if (smoothScrollTimersRef.current[win.rootId] !== undefined) {
+                          window.clearTimeout(smoothScrollTimersRef.current[win.rootId]);
+                          delete smoothScrollTimersRef.current[win.rootId];
+                        }
+                      }
+                      scheduleEmitViewportMarkers();
                       return;
                     }
-                    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
                     if (dist <= 36) {
                       pinnedColumnsRef.current[win.rootId] = true;
                       setDetachedColumns((prev) =>
@@ -1570,12 +1651,18 @@ export function FolioColumnsView({
                     scheduleEmitViewportMarkers();
                   }}
                   onWheel={(e) => {
-                    if (e.deltaY < 0 && pinnedColumnsRef.current[win.rootId] !== false) {
-                      pinnedColumnsRef.current[win.rootId] = false;
-                      setDetachedColumns((prev) =>
-                        prev[win.rootId] ? prev : { ...prev, [win.rootId]: true }
-                      );
+                    if (e.deltaY < 0) {
+                      programmaticColScrollRef.current[win.rootId] = false;
+                      if (pinnedColumnsRef.current[win.rootId] !== false) {
+                        pinnedColumnsRef.current[win.rootId] = false;
+                        setDetachedColumns((prev) =>
+                          prev[win.rootId] ? prev : { ...prev, [win.rootId]: true }
+                        );
+                      }
                     }
+                  }}
+                  onTouchStart={() => {
+                    programmaticColScrollRef.current[win.rootId] = false;
                   }}
                   className="flex-1 overflow-y-auto px-4 py-4 space-y-4"
                 >
@@ -1919,7 +2006,7 @@ export function FolioColumnsView({
                               </button>
                             )}
 
-                            <div className="relative inline-flex items-center">
+                            <div data-column-action-menu="true" className="relative inline-flex items-center">
                               <button
                                 type="button"
                                 onClick={() => {
@@ -2047,7 +2134,7 @@ export function FolioColumnsView({
                             )}
 
                             {onResponseActionNode && (
-                              <div className="relative inline-flex items-center">
+                              <div data-column-action-menu="true" className="relative inline-flex items-center">
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -2146,6 +2233,13 @@ export function FolioColumnsView({
                           pinnedColumnsRef.current[win.rootId] = true;
                           setDetachedColumns((prev) => ({ ...prev, [win.rootId]: false }));
                           programmaticColScrollRef.current[win.rootId] = true;
+                          if (smoothScrollTimersRef.current[win.rootId] !== undefined) {
+                            window.clearTimeout(smoothScrollTimersRef.current[win.rootId]);
+                          }
+                          smoothScrollTimersRef.current[win.rootId] = window.setTimeout(() => {
+                            programmaticColScrollRef.current[win.rootId] = false;
+                            delete smoothScrollTimersRef.current[win.rootId];
+                          }, 700);
                           el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
                         }}
                         title="Nach unten zum Ende dieser Spalte scrollen"

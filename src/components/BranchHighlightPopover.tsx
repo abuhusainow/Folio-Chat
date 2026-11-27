@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bookmark,
@@ -59,8 +59,15 @@ export function BranchHighlightPopover({
   onOpenNoteInNotes,
 }: BranchHighlightPopoverProps) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   const [localColors, setLocalColors] = useState<Record<string, string>>({});
   const [localNotes, setLocalNotes] = useState<Record<string, string>>({});
+  const [measuredPos, setMeasuredPos] = useState<{ left: number; top: number } | null>(null);
 
   const effectiveColorPrefs = useMemo(
     () => colorPrefs ?? createDefaultColorPrefs(),
@@ -72,16 +79,21 @@ export function BranchHighlightPopover({
     return colors.length > 0 ? colors : [DEFAULT_HIGHLIGHT_COLOR];
   }, [effectiveColorPrefs]);
 
-  // Sync local color & note state whenever the opened popover target changes
+  const highlightIdsKey = state
+    ? `${state.left}:${state.top}:${state.highlights.map((h) => h.id).join('|')}`
+    : '';
+
+  // Sync local color & note state only when the opened popover target/highlights change
   useEffect(() => {
-    if (!state) {
+    const current = stateRef.current;
+    if (!current || !highlightIdsKey) {
       setLocalColors({});
       setLocalNotes({});
       return;
     }
     const nextColors: Record<string, string> = {};
     const nextNotes: Record<string, string> = {};
-    for (const item of state.highlights) {
+    for (const item of current.highlights) {
       if (item.kind === 'note') {
         const hlId = item.noteHighlightId ?? item.id;
         nextColors[hlId] = normalizeHexColor(item.color ?? DEFAULT_HIGHLIGHT_COLOR);
@@ -90,31 +102,76 @@ export function BranchHighlightPopover({
     }
     setLocalColors(nextColors);
     setLocalNotes(nextNotes);
-  }, [state]);
+  }, [highlightIdsKey]);
+
+  const isOpen = Boolean(state && state.highlights.length > 0);
 
   useEffect(() => {
-    if (!state) return;
+    if (!isOpen) return;
 
     const onMouseDown = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        onClose();
+        onCloseRef.current();
       }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
 
-    window.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('keydown', onKeyDown, true);
+    const onScroll = (e: Event) => {
+      if (popoverRef.current && e.target instanceof Node && popoverRef.current.contains(e.target)) {
+        return;
+      }
+      onCloseRef.current();
     };
-  }, [state, onClose]);
+
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [isOpen]);
+
+  const updatePopoverPosition = useCallback(() => {
+    const current = stateRef.current;
+    const el = popoverRef.current;
+    if (!current || !el) return;
+
+    const pad = 12;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = el.getBoundingClientRect();
+    const width = rect.width;
+    const height = rect.height;
+
+    const rawLeft = current.left - width / 2;
+    const left = Math.min(Math.max(rawLeft, pad), Math.max(pad, vw - width - pad));
+
+    const aboveTop = current.top - 8 - height;
+    const belowTop = current.top + 28;
+    const preferredTop = aboveTop >= pad ? aboveTop : belowTop;
+    const top = Math.min(Math.max(preferredTop, pad), Math.max(pad, vh - height - pad));
+
+    setMeasuredPos((prev) => (prev && prev.left === left && prev.top === top ? prev : { left, top }));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setMeasuredPos(null);
+      return;
+    }
+    updatePopoverPosition();
+    window.addEventListener('resize', updatePopoverPosition);
+    return () => window.removeEventListener('resize', updatePopoverPosition);
+  }, [isOpen, highlightIdsKey, updatePopoverPosition]);
 
   if (!state || state.highlights.length === 0) return null;
 
@@ -131,16 +188,17 @@ export function BranchHighlightPopover({
     headerTitle = `Verknüpfte Branches (${state.highlights.length})`;
   }
 
-  const halfWidth = hasNotes ? 184 : 156;
-  const clampedLeft = Math.max(
-    halfWidth,
-    Math.min(window.innerWidth - halfWidth, state.left)
+  const fallbackWidth = Math.min(hasNotes ? 360 : 320, Math.max(0, window.innerWidth - 24));
+  const fallbackLeft = Math.min(
+    Math.max(state.left - fallbackWidth / 2, 12),
+    Math.max(12, window.innerWidth - fallbackWidth - 12)
   );
-  const openBelowThreshold = hasNotes ? 260 : 170;
-  const openBelow = state.top < openBelowThreshold;
-  const clampedTop = openBelow
-    ? Math.min(window.innerHeight - (hasNotes ? 240 : 160), state.top + 28)
-    : Math.max(64, state.top - 8);
+  const fallbackTop = Math.min(
+    Math.max(state.top + 28, 12),
+    Math.max(12, window.innerHeight - 160)
+  );
+  const renderedLeft = measuredPos?.left ?? fallbackLeft;
+  const renderedTop = measuredPos?.top ?? fallbackTop;
 
   return (
     <div
@@ -149,9 +207,8 @@ export function BranchHighlightPopover({
       aria-label={headerTitle}
       data-testid="branch-highlight-popover"
       style={{
-        top: `${clampedTop}px`,
-        left: `${clampedLeft}px`,
-        transform: openBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+        top: `${renderedTop}px`,
+        left: `${renderedLeft}px`,
       }}
       className={`fixed z-50 ${
         hasNotes ? 'w-[min(360px,calc(100vw-24px))]' : 'w-[min(320px,calc(100vw-24px))]'
@@ -266,31 +323,39 @@ export function BranchHighlightPopover({
                 </div>
 
                 {/* Actions */}
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenNoteInNotes?.(hlId);
-                      onClose();
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition-colors cursor-pointer"
-                  >
-                    <span>In Notes öffnen</span>
-                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                {(onOpenNoteInNotes || onDeleteNoteHighlight) && (
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    {onOpenNoteInNotes ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenNoteInNotes(hlId);
+                          onClose();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition-colors cursor-pointer"
+                      >
+                        <span>In Notes öffnen</span>
+                        <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <span />
+                    )}
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onDeleteNoteHighlight?.(hlId);
-                      onClose();
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="h-3 w-3" aria-hidden="true" />
-                    <span>Markierung entfernen</span>
-                  </button>
-                </div>
+                    {onDeleteNoteHighlight && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteNoteHighlight(hlId);
+                          onClose();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" aria-hidden="true" />
+                        <span>Markierung entfernen</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             );
           }

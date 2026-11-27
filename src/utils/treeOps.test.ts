@@ -8,6 +8,7 @@ import {
   findBranchRootForNode,
   getActiveBranchBreadcrumb,
   getBranchStats,
+  getChildren,
   getDeepestLeaf,
   getLinearBranchLeaf,
   getLinearBranchThread,
@@ -284,5 +285,101 @@ test('assigning a custom title (branchLabel) to an in-branch continuation tile n
     buildBranchOutline(titled).map((e) => e.rootNodeId).sort(),
     ['b1u1', 'sub1u', 'u1']
   );
+});
+
+test('guards addNode against self-parenting and duplicate rootIds, and deduplicates getChildren(conv, null)', () => {
+  let conv = createEmptyConversation('Guards');
+  // Self-parenting must be neutralized to a root (no self-cycle)
+  const selfRes = addNode(conv, { id: 'n1', parentId: 'n1', role: 'user', content: 'Self' });
+  conv = selfRes.conversation;
+  assert.equal(conv.nodes['n1'].parentId, null);
+  assert.deepEqual(conv.rootIds, ['n1']);
+
+  // Re-adding the same root ID must not duplicate rootIds
+  const dupRes = addNode(conv, { id: 'n1', parentId: null, role: 'user', content: 'Updated Root' });
+  conv = dupRes.conversation;
+  assert.deepEqual(conv.rootIds, ['n1']);
+
+  // Even if rootIds has duplicates externally, getChildren(conv, null) and getBranchStats deduplicate
+  const dirtyConv = {
+    ...conv,
+    rootIds: ['n1', 'n1', 'dangling_root'],
+  };
+  assert.deepEqual(
+    getChildren(dirtyConv, null).map((n) => n.id),
+    ['n1']
+  );
+  assert.equal(getBranchStats(dirtyConv).forkCount, 0);
+});
+
+test('deleteSubtree filters dangling rootIds and recovers activeNodeId safely including empty tree', () => {
+  let conv = createEmptyConversation('Delete Recovery');
+  conv = addNode(conv, { id: 'r1', parentId: null, role: 'user', content: 'R1', createdAt: 100 }).conversation;
+  conv = addNode(conv, { id: 'r2', parentId: null, role: 'user', content: 'R2', createdAt: 200 }).conversation;
+
+  // Corrupt state: dangling rootId + dangling activeNodeId
+  const corrupt = {
+    ...conv,
+    rootIds: ['r1', 'r2', 'ghost_root'],
+    activeNodeId: 'ghost_active',
+  };
+
+  const afterDelR2 = deleteSubtree(corrupt, 'r2');
+  assert.deepEqual(afterDelR2.rootIds, ['r1']);
+  assert.equal(afterDelR2.activeNodeId, 'r1');
+
+  // Deleting the last remaining root leaves rootIds empty and activeNodeId null
+  const afterDelAll = deleteSubtree(afterDelR2, 'r1');
+  assert.deepEqual(afterDelAll.rootIds, []);
+  assert.equal(afterDelAll.activeNodeId, null);
+});
+
+test('findBranchRootForNode preserves highest reachable node on broken or cyclic parent chains', () => {
+  let conv = createEmptyConversation('Broken Chain');
+  conv = addNode(conv, { id: 'r1', parentId: null, role: 'user', content: 'Root 1', createdAt: 100 }).conversation;
+  // Orphaned chain: orphanChild -> orphanTop -> missingParent (not connected to r1)
+  conv = {
+    ...conv,
+    nodes: {
+      ...conv.nodes,
+      orphanTop: {
+        id: 'orphanTop',
+        parentId: 'missingParent',
+        role: 'user',
+        content: 'Orphan Top',
+        createdAt: 200,
+      },
+      orphanChild: {
+        id: 'orphanChild',
+        parentId: 'orphanTop',
+        role: 'model',
+        content: 'Orphan Child',
+        createdAt: 201,
+      },
+      cyc1: {
+        id: 'cyc1',
+        parentId: 'cyc2',
+        role: 'user',
+        content: 'Cycle 1',
+        createdAt: 300,
+      },
+      cyc2: {
+        id: 'cyc2',
+        parentId: 'cyc1',
+        role: 'model',
+        content: 'Cycle 2',
+        createdAt: 301,
+      },
+    },
+  };
+
+  // Orphan chain returns its highest reachable valid node (orphanTop), NOT unrelated r1
+  assert.equal(findBranchRootForNode(conv, 'orphanChild'), 'orphanTop');
+  // Cycle terminates and stays inside the cycle
+  const cycRoot = findBranchRootForNode(conv, 'cyc1');
+  assert.ok(cycRoot === 'cyc1' || cycRoot === 'cyc2');
+  // Null or missing nodeId still falls back to conv.rootIds[0]
+  assert.equal(findBranchRootForNode(conv, null), 'r1');
+  assert.equal(findBranchRootForNode(conv, 'does_not_exist'), 'r1');
 });
 

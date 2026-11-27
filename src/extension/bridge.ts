@@ -35,7 +35,20 @@ export function isExtensionMode(): boolean {
   const params = new URLSearchParams(window.location.search);
   if (params.get('extension') === '1') return true;
   if (window.location.protocol === 'chrome-extension:') return true;
-  return Boolean(getChromeApi()?.runtime?.id && window.parent !== window);
+  try {
+    return Boolean(getChromeApi()?.runtime?.id && window.parent !== window);
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedContentMessageEvent(event: MessageEvent): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.parent === window || event.source !== window.parent) return false;
+  if (window.location.protocol === 'chrome-extension:') {
+    return event.origin === 'https://gemini.google.com';
+  }
+  return true;
 }
 
 /**
@@ -57,6 +70,7 @@ export function subscribeToGeminiContent(
   if (typeof window === 'undefined') return () => {};
 
   const listener = (event: MessageEvent) => {
+    if (!isTrustedContentMessageEvent(event)) return;
     const data = event.data as Partial<ContentToFolioMessage> | null;
     if (!data || typeof data !== 'object' || data.source !== 'folio-content') {
       return;
@@ -338,6 +352,64 @@ export function fetchMediaViaExtension(
     }
 
     // 3. Fetch via content script + MV3 background service worker
+    if (window.parent === window) {
+      // Standalone extension tab (no Gemini content.ts parent): route http(s) directly to background SW
+      if (!/^https?:\/\//i.test(url)) {
+        return null;
+      }
+      let sendMessage: ((message: unknown, callback?: (response: unknown) => void) => void) | undefined;
+      let runtimeObj: NonNullable<ReturnType<typeof getChromeApi>>['runtime'];
+      try {
+        runtimeObj = getChromeApi()?.runtime;
+        sendMessage = runtimeObj?.sendMessage;
+      } catch {
+        return null;
+      }
+      if (!sendMessage || !runtimeObj) {
+        return null;
+      }
+      return new Promise<MediaCacheEntry | null>((resolve) => {
+        let settled = false;
+        const finishDirect = (entry: MediaCacheEntry | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          if (entry) {
+            rememberInMemory(entry);
+            void setCachedMedia(url, entry);
+          }
+          resolve(entry);
+        };
+        const timeoutId = window.setTimeout(() => finishDirect(null), 15_000);
+        try {
+          sendMessage!.call(runtimeObj, { type: 'FOLIO_FETCH_MEDIA', url }, (rawResp: unknown) => {
+            try {
+              if (getChromeApi()?.runtime?.lastError) {
+                finishDirect(null);
+                return;
+              }
+            } catch {
+              finishDirect(null);
+              return;
+            }
+            const resp = rawResp as
+              | { ok?: boolean; dataUrl?: string; mimeType?: string }
+              | undefined;
+            if (resp?.ok && resp.dataUrl) {
+              finishDirect({
+                dataUrl: resp.dataUrl,
+                mimeType: resp.mimeType || 'application/octet-stream',
+              });
+            } else {
+              finishDirect(null);
+            }
+          });
+        } catch {
+          finishDirect(null);
+        }
+      });
+    }
+
     return new Promise<MediaCacheEntry | null>((resolve) => {
       const requestId = `media_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
       let settled = false;
@@ -360,6 +432,7 @@ export function fetchMediaViaExtension(
       };
 
       const onMessage = (event: MessageEvent) => {
+        if (!isTrustedContentMessageEvent(event)) return;
         const data = event.data as Partial<ContentToFolioMessage> | null;
         if (
           !data ||
@@ -425,15 +498,52 @@ function sendDriveSyncRequest(
   }
 
   // Direct extension-page fallback (e.g. if opened in its own chrome-extension:// tab)
-  const chromeApi = getChromeApi();
-  if (window.parent === window && chromeApi?.runtime?.sendMessage) {
+  let directRuntime: NonNullable<ReturnType<typeof getChromeApi>>['runtime'];
+  let directSendMessage:
+    | ((message: unknown, callback?: (response: unknown) => void) => void)
+    | undefined;
+  try {
+    directRuntime = getChromeApi()?.runtime;
+    directSendMessage = directRuntime?.sendMessage;
+  } catch {
+    directRuntime = undefined;
+    directSendMessage = undefined;
+  }
+
+  if (window.parent === window && directRuntime && directSendMessage) {
     return new Promise((resolve) => {
+      let settled = false;
+      const finishDirect = (response: DriveSyncStatusResponse) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        resolve(response);
+      };
+
+      const timeoutId = window.setTimeout(() => {
+        finishDirect({
+          state: {
+            ...DEFAULT_DRIVE_SYNC_STATE,
+            status: 'error',
+            lastError: 'Zeitüberschreitung bei der Google Drive Synchronisierung.',
+          },
+        });
+      }, timeoutMs);
+
       try {
-        chromeApi.runtime!.sendMessage!(request, (rawResp: unknown) => {
-          const lastErr = chromeApi.runtime?.lastError?.message;
+        directSendMessage!.call(directRuntime, request, (rawResp: unknown) => {
+          let lastErr: string | undefined;
+          try {
+            const errObj = getChromeApi()?.runtime?.lastError;
+            if (errObj) {
+              lastErr = errObj.message || 'Unbekannter Chrome-Fehler';
+            }
+          } catch {
+            lastErr = 'Extension context invalidated';
+          }
           const resp = rawResp as BackgroundDriveSyncResponse | undefined;
           if (lastErr || !resp?.state) {
-            resolve({
+            finishDirect({
               state: {
                 ...DEFAULT_DRIVE_SYNC_STATE,
                 status: 'error',
@@ -445,10 +555,10 @@ function sendDriveSyncRequest(
             });
             return;
           }
-          resolve({ state: resp.state, result: resp.result });
+          finishDirect({ state: resp.state, result: resp.result });
         });
       } catch (err) {
-        resolve({
+        finishDirect({
           state: {
             ...DEFAULT_DRIVE_SYNC_STATE,
             status: 'error',
@@ -477,6 +587,7 @@ function sendDriveSyncRequest(
     };
 
     const onMessage = (event: MessageEvent) => {
+      if (!isTrustedContentMessageEvent(event)) return;
       const data = event.data as Partial<ContentToFolioMessage> | null;
       if (
         !data ||
@@ -575,6 +686,7 @@ export function subscribeToDriveSyncUpdates(
   if (typeof window === 'undefined') return () => {};
 
   const messageListener = (event: MessageEvent) => {
+    if (!isTrustedContentMessageEvent(event)) return;
     const data = event.data as Partial<ContentToFolioMessage> | null;
     if (
       !data ||
@@ -596,18 +708,36 @@ export function subscribeToDriveSyncUpdates(
   window.addEventListener('message', messageListener);
 
   // If opened directly in a standalone extension tab (no content.ts parent), mirror storage changes
+  let storageListener:
+    | ((
+        changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+        areaName: string
+      ) => void)
+    | null = null;
   if (window.parent === window) {
-    const chromeApi = getChromeApi();
-    chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
+    storageListener = (changes, areaName) => {
       if (areaName !== 'local') return;
       const stateChange = changes[CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE];
       if (stateChange?.newValue && typeof stateChange.newValue === 'object') {
         handler({ state: stateChange.newValue as DriveSyncState });
       }
-    });
+    };
+    try {
+      getChromeApi()?.storage?.onChanged?.addListener(storageListener);
+    } catch {
+      storageListener = null;
+    }
   }
 
   return () => {
     window.removeEventListener('message', messageListener);
+    if (storageListener) {
+      try {
+        getChromeApi()?.storage?.onChanged?.removeListener?.(storageListener);
+      } catch {
+        // Ignore invalidated extension context
+      }
+      storageListener = null;
+    }
   };
 }

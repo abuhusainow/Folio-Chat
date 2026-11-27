@@ -29,13 +29,14 @@ import {
   updateNode,
 } from './utils/treeOps';
 import {
+  applyMultiNodeBranchColor,
+  applySingleNodeBranchColor,
   CLEAR_COLOR_SENTINEL,
   loadColorPrefsAsync,
   loadColorPrefsSync,
   recordUsedColor,
   recordUsedHighlightColor,
   removeSavedColor,
-  resolveNodeBranchColor,
   saveColorPrefs,
   type BranchColorPrefs,
 } from './utils/branchColors';
@@ -46,13 +47,14 @@ import {
   updateNoteHighlight,
 } from './utils/notesOps';
 import { buildSmartBranchContext, estimateTokens } from './utils/contextBuilder';
-import { buildMergedBranchContext } from './utils/mergeContext';
+import { buildMergedBranchContext, type MergeBranchOptions } from './utils/mergeContext';
 import {
   attachGeminiChatIdToNodes,
   collectLinkedGeminiChatIds,
   findBranchGeminiChatId,
   formatBranchPromptForGemini,
   pruneDeletedSubtreeGeminiChats,
+  reconcileDuplicateGeminiConversations,
   resolveGeminiBranchTarget,
   syncScrapedGeminiChat,
 } from './utils/geminiSync';
@@ -87,7 +89,14 @@ import {
   triggerGeminiResponseActionNative,
   triggerGoogleDriveSync,
 } from './extension/bridge';
-import { getChromeApi, hasChromeStorage, storageGet, storageSet } from './extension/chromeApi';
+import {
+  getChromeApi,
+  hasChromeStorage,
+  storageGet,
+  storageGetChecked,
+  storageSet,
+} from './extension/chromeApi';
+import { mergeConversations } from './utils/driveSync';
 import {
   CHROME_STORAGE_KEYS,
   type GeminiResponseAction,
@@ -116,6 +125,7 @@ import {
   loadBranchHighlightVisibility,
   saveBranchHighlightVisibility,
   type BranchHighlightVisibility,
+  type TextBranchHighlight,
 } from './utils/branchHighlights';
 import {
   formatShortcut,
@@ -220,6 +230,19 @@ function sanitizeConversations(rawList: unknown): Conversation[] | null {
           }
         : undefined;
 
+    let validDeletedNodeIds: Record<string, number> | undefined;
+    if (conv.deletedNodeIds && typeof conv.deletedNodeIds === 'object') {
+      const entries: Record<string, number> = {};
+      for (const [id, ts] of Object.entries(conv.deletedNodeIds)) {
+        if (typeof id === 'string' && id && typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+          entries[id] = ts;
+        }
+      }
+      if (Object.keys(entries).length > 0) {
+        validDeletedNodeIds = entries;
+      }
+    }
+
     cleaned.push({
       id: conv.id,
       title: typeof conv.title === 'string' && conv.title.trim() ? conv.title : 'Neuer Chat',
@@ -238,6 +261,7 @@ function sanitizeConversations(rawList: unknown): Conversation[] | null {
         : undefined,
       pinned: Boolean(conv.pinned) || undefined,
       ...(validNotes ? { notes: validNotes } : {}),
+      ...(validDeletedNodeIds ? { deletedNodeIds: validDeletedNodeIds } : {}),
     });
   }
 
@@ -265,7 +289,7 @@ function getInitialViewMode(): WorkspaceViewMode {
 export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>(loadInitialConversations);
   const [activeConversationId, setActiveConversationId] = useState<string>(
-    () => loadInitialConversations()[0]?.id ?? ''
+    () => conversations[0]?.id ?? ''
   );
   const [viewMode, setViewMode] = useState<WorkspaceViewMode>(getInitialViewMode);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -282,7 +306,10 @@ export default function App() {
   const [inlineQuote, setInlineQuote] = useState<{ nodeId: string; text: string } | null>(null);
   const [draftBranch, setDraftBranch] = useState<DraftBranchState | null>(null);
   const [queuedBranches, setQueuedBranches] = useState<QueuedBranchItem[]>([]);
+  const queuedBranchesRef = useRef<QueuedBranchItem[]>(queuedBranches);
+  queuedBranchesRef.current = queuedBranches;
   const [newestQueuedBranchId, setNewestQueuedBranchId] = useState<string | null>(null);
+  const newestQueuedTimerRef = useRef<number | null>(null);
   const [focusedQueuedBranchRequest, setFocusedQueuedBranchRequest] = useState<{
     itemId: string;
     triggeredAt: number;
@@ -358,6 +385,28 @@ export default function App() {
   });
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLElement | null>(null);
+  const splitResizeCleanupRef = useRef<(() => void) | null>(null);
+  const statusTimerRef = useRef<number | null>(null);
+
+  const showTransientStatus = useCallback((message: string | null, durationMs: number) => {
+    if (statusTimerRef.current !== null) {
+      window.clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    setGeminiStatusText(message);
+    if (message) {
+      statusTimerRef.current = window.setTimeout(() => {
+        statusTimerRef.current = null;
+        setGeminiStatusText((prev) => (prev === message ? null : prev));
+      }, durationMs);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (viewMode !== 'split') {
+      splitResizeCleanupRef.current?.();
+    }
+  }, [viewMode]);
 
   // Dedicated fast streaming state so incoming tokens render live at 60fps
   // without re-running localStorage serialization or 2D tree layout per token
@@ -393,6 +442,11 @@ export default function App() {
   );
   const hasLoadedExtStorageRef = useRef<boolean>(hasLoadedExtStorage);
   hasLoadedExtStorageRef.current = hasLoadedExtStorage;
+  const [hasCompletedInitialDrivePull, setHasCompletedInitialDrivePull] = useState<boolean>(
+    () => !extensionMode
+  );
+  const hasCompletedInitialDrivePullRef = useRef<boolean>(hasCompletedInitialDrivePull);
+  hasCompletedInitialDrivePullRef.current = hasCompletedInitialDrivePull;
   const pendingSyncChatRef = useRef<ScrapedGeminiChat | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -427,6 +481,63 @@ export default function App() {
   const skipNextConvStorageWriteRef = useRef<boolean>(false);
   const skipNextTombstoneStorageWriteRef = useRef<boolean>(false);
   const lastVisibilitySyncRef = useRef<number>(0);
+
+  // Centralized confirmation modal & 10s Undo buffer for ALL destructive deletions
+  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
+    kind: 'conversation' | 'subtree';
+    conversationId: string;
+    nodeId?: string;
+    title: string;
+    nodeCount: number;
+    geminiChatCount: number;
+    isRootDelete: boolean;
+  } | null>(null);
+  const [confirmAlsoDeleteInGemini, setConfirmAlsoDeleteInGemini] = useState<boolean>(false);
+  const [undoDeleteState, setUndoDeleteState] = useState<{
+    label: string;
+    nodeCount: number;
+    previousConversations: Conversation[];
+    previousActiveConversationId: string;
+    previousTombstones: ConversationTombstones;
+    scheduledGeminiChatIds: string[];
+  } | null>(null);
+  const undoDeleteTimerRef = useRef<number | null>(null);
+  const undoDeleteStateRef = useRef(undoDeleteState);
+  undoDeleteStateRef.current = undoDeleteState;
+
+  useEffect(() => {
+    return () => {
+      if (undoDeleteTimerRef.current !== null) {
+        window.clearTimeout(undoDeleteTimerRef.current);
+      }
+      if (statusTimerRef.current !== null) {
+        window.clearTimeout(statusTimerRef.current);
+      }
+      if (newestQueuedTimerRef.current !== null) {
+        window.clearTimeout(newestQueuedTimerRef.current);
+      }
+      splitResizeCleanupRef.current?.();
+      webSpeechRecRef.current?.stop();
+      webSpeechRecRef.current = null;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingDeleteConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingDeleteConfirm(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pendingDeleteConfirm]);
+
   const extensionRedirectUrl = useMemo(
     () => (extensionMode ? getExtensionRedirectUrl() : undefined),
     [extensionMode]
@@ -437,29 +548,44 @@ export default function App() {
     if (!extensionMode || !hasChromeStorage()) return;
     let cancelled = false;
     void Promise.all([
-      storageGet<unknown>(CHROME_STORAGE_KEYS.CONVERSATIONS),
-      storageGet<unknown>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+      storageGetChecked<unknown>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+      storageGetChecked<unknown>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
       storageGet<unknown>(CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE),
-    ]).then(([storedConvs, storedTombstones, storedDriveState]) => {
+    ]).then(([convRead, tombRead, storedDriveState]) => {
       if (cancelled) return;
+      // CRITICAL DATA-LOSS GUARD: if chrome.storage.local failed to read (e.g. invalidated context),
+      // NEVER mark extension storage as loaded — otherwise subsequent writes would overwrite
+      // chrome.storage.local with a stale/quota-truncated localStorage or seed snapshot!
+      if (!convRead.ok) {
+        return;
+      }
+      const storedConvs = convRead.value;
+      const storedTombstones = tombRead.ok ? tombRead.value : undefined;
       const valid = sanitizeConversations(storedConvs);
       let baseConvs = valid ?? conversationsRef.current;
       let nextActiveId: string | null = null;
-      let modifiedByPendingSync = false;
+      let modifiedByHydration = false;
 
-      // Apply any early GEMINI_CONTEXT_SYNC that arrived before chrome.storage finished hydrating
-      if (pendingSyncChatRef.current) {
+      const preReconcileUpdatedAtById = new Map(baseConvs.map((c) => [c.id, c.updatedAt]));
+      const reconciled = reconcileDuplicateGeminiConversations(baseConvs);
+      if (reconciled.changed) {
+        baseConvs = reconciled.conversations;
+        modifiedByHydration = true;
+      }
+
+      // Apply any early GEMINI_CONTEXT_SYNC only if initial Drive pull has already completed
+      if (pendingSyncChatRef.current && hasCompletedInitialDrivePullRef.current) {
         const synced = syncScrapedGeminiChat(baseConvs, pendingSyncChatRef.current);
         pendingSyncChatRef.current = null;
         if (synced.status === 'matched' || synced.status === 'imported') {
           baseConvs = synced.conversations;
           nextActiveId = synced.activeConversationId;
-          modifiedByPendingSync = true;
+          modifiedByHydration = true;
         }
       }
 
-      if (valid || nextActiveId) {
-        if (valid && !modifiedByPendingSync) {
+      if (valid || nextActiveId || modifiedByHydration) {
+        if (valid && !modifiedByHydration) {
           skipNextConvStorageWriteRef.current = true;
         }
         conversationsRef.current = baseConvs;
@@ -471,21 +597,33 @@ export default function App() {
       }
 
       const remoteTombstones = sanitizeTombstones(storedTombstones);
-      if (Object.keys(remoteTombstones).length > 0) {
-        const mergedTombstones: ConversationTombstones = { ...tombstonesRef.current };
-        let changed = false;
-        for (const [id, ts] of Object.entries(remoteTombstones)) {
-          if (!mergedTombstones[id] || ts > mergedTombstones[id]) {
-            mergedTombstones[id] = ts;
-            changed = true;
+      const mergedTombstones: ConversationTombstones = { ...tombstonesRef.current };
+      let tombstonesChanged = false;
+      for (const [id, ts] of Object.entries(remoteTombstones)) {
+        if (!mergedTombstones[id] || ts > mergedTombstones[id]) {
+          mergedTombstones[id] = ts;
+          tombstonesChanged = true;
+        }
+      }
+      let addedLocalDuplicateTombstones = false;
+      if (reconciled.removedConversationIds.length > 0) {
+        const deletedAt = Date.now();
+        for (const dupId of reconciled.removedConversationIds) {
+          const removedUpdatedAt = preReconcileUpdatedAtById.get(dupId) ?? 0;
+          const nextTs = Math.max(mergedTombstones[dupId] ?? 0, deletedAt, removedUpdatedAt + 1);
+          if (nextTs > (mergedTombstones[dupId] ?? 0)) {
+            mergedTombstones[dupId] = nextTs;
+            tombstonesChanged = true;
+            addedLocalDuplicateTombstones = true;
           }
         }
-        if (changed) {
-          skipNextTombstoneStorageWriteRef.current =
-            JSON.stringify(mergedTombstones) === JSON.stringify(remoteTombstones);
-          tombstonesRef.current = mergedTombstones;
-          setConversationTombstones(mergedTombstones);
-        }
+      }
+      if (tombstonesChanged) {
+        skipNextTombstoneStorageWriteRef.current =
+          !addedLocalDuplicateTombstones &&
+          JSON.stringify(mergedTombstones) === JSON.stringify(remoteTombstones);
+        tombstonesRef.current = mergedTombstones;
+        setConversationTombstones(mergedTombstones);
       }
 
       if (storedDriveState && typeof storedDriveState === 'object') {
@@ -591,13 +729,30 @@ export default function App() {
     if (!extensionMode) return;
     let cancelled = false;
 
-    const applyRemoteDriveUpdate = (remoteConvs?: unknown, remoteTombstones?: unknown) => {
+    const applyRemoteDriveUpdate = (
+      remoteConvs?: unknown,
+      remoteTombstones?: unknown,
+      options?: { mergeWithLocal?: boolean }
+    ) => {
+      if (!hasLoadedExtStorageRef.current) return;
+      let effectiveTombstones = tombstonesRef.current;
       if (remoteTombstones !== undefined) {
         const cleanedTombstones = sanitizeTombstones(remoteTombstones);
-        if (JSON.stringify(cleanedTombstones) !== JSON.stringify(tombstonesRef.current)) {
+        if (options?.mergeWithLocal) {
+          const mergedTombs: ConversationTombstones = { ...tombstonesRef.current };
+          for (const [id, ts] of Object.entries(cleanedTombstones)) {
+            if (!mergedTombs[id] || ts > mergedTombs[id]) {
+              mergedTombs[id] = ts;
+            }
+          }
+          effectiveTombstones = mergedTombs;
+        } else {
+          effectiveTombstones = cleanedTombstones;
+        }
+        if (JSON.stringify(effectiveTombstones) !== JSON.stringify(tombstonesRef.current)) {
           skipNextTombstoneStorageWriteRef.current = true;
-          tombstonesRef.current = cleanedTombstones;
-          setConversationTombstones(cleanedTombstones);
+          tombstonesRef.current = effectiveTombstones;
+          setConversationTombstones(effectiveTombstones);
         }
       }
 
@@ -607,16 +762,68 @@ export default function App() {
           return;
         }
         const sanitized = sanitizeConversations(remoteConvs);
-        const nextConvs =
+        let nextConvs =
           sanitized ??
           (Array.isArray(remoteConvs) && remoteConvs.length === 0
             ? [createEmptyConversation()]
             : null);
         if (!nextConvs) return;
+
+        // Multi-tab / cross-iframe safety: losslessly merge incoming storage snapshots with
+        // in-memory state (respecting tombstones) so a stale background Gemini tab can NEVER
+        // silently wipe out newer tiles created in the active tab!
+        if (options?.mergeWithLocal) {
+          const localById = new Map(conversationsRef.current.map((c) => [c.id, c]));
+          const remoteById = new Map(nextConvs.map((c) => [c.id, c]));
+          const allIds = new Set([...remoteById.keys(), ...localById.keys()]);
+          const mergedList: Conversation[] = [];
+          for (const id of allIds) {
+            const localConv = localById.get(id);
+            const remoteConv = remoteById.get(id);
+            const candidate =
+              localConv && remoteConv
+                ? mergeConversations(localConv, remoteConv)
+                : (remoteConv ?? localConv)!;
+            const deletedAt = effectiveTombstones[id];
+            if (deletedAt !== undefined && candidate.updatedAt <= deletedAt) {
+              continue;
+            }
+            mergedList.push(candidate);
+          }
+          mergedList.sort((a, b) => b.updatedAt - a.updatedAt);
+          nextConvs = mergedList.length > 0 ? mergedList : [createEmptyConversation()];
+        }
+
+        // Reconcile any duplicate conversations sharing the same geminiChatId (e.g. a
+        // standalone sub-branch import colliding with the real multi-branch tree)
+        const preReconcileUpdatedAtById = new Map(nextConvs.map((c) => [c.id, c.updatedAt]));
+        const reconciled = reconcileDuplicateGeminiConversations(nextConvs);
+        if (reconciled.changed) {
+          nextConvs =
+            reconciled.conversations.length > 0
+              ? reconciled.conversations
+              : [createEmptyConversation()];
+          if (reconciled.removedConversationIds.length > 0) {
+            const deletedAt = Date.now();
+            const nextTombs: ConversationTombstones = { ...effectiveTombstones };
+            for (const dupId of reconciled.removedConversationIds) {
+              const removedUpdatedAt = preReconcileUpdatedAtById.get(dupId) ?? 0;
+              const nextTs = Math.max(nextTombs[dupId] ?? 0, deletedAt, removedUpdatedAt + 1);
+              if (nextTs > (nextTombs[dupId] ?? 0)) {
+                nextTombs[dupId] = nextTs;
+              }
+            }
+            effectiveTombstones = nextTombs;
+            skipNextTombstoneStorageWriteRef.current = false;
+            tombstonesRef.current = effectiveTombstones;
+            setConversationTombstones(effectiveTombstones);
+          }
+        }
+
         if (JSON.stringify(nextConvs) === JSON.stringify(conversationsRef.current)) {
           return;
         }
-        skipNextConvStorageWriteRef.current = true;
+        skipNextConvStorageWriteRef.current = !reconciled.changed;
         conversationsRef.current = nextConvs;
         setConversations(nextConvs);
         setActiveConversationId((prev) =>
@@ -625,21 +832,54 @@ export default function App() {
       }
     };
 
-    void getGoogleDriveSyncStatus().then((resp) => {
-      if (!cancelled && resp?.state) {
-        setDriveSyncState(resp.state);
+    let startupDriveTimeoutId: number | null = null;
+    const markInitialDrivePullDone = () => {
+      if (startupDriveTimeoutId !== null) {
+        window.clearTimeout(startupDriveTimeoutId);
+        startupDriveTimeoutId = null;
       }
-    });
+      if (!cancelled && !hasCompletedInitialDrivePullRef.current) {
+        hasCompletedInitialDrivePullRef.current = true;
+        setHasCompletedInitialDrivePull(true);
+      }
+    };
+    // Safe fallback timeout so offline or slow networks never block FOLIO_READY / UI
+    startupDriveTimeoutId = window.setTimeout(markInitialDrivePullDone, 6000);
+
+    void getGoogleDriveSyncStatus()
+      .then((resp) => {
+        if (cancelled) return;
+        const state = resp?.state;
+        if (state) {
+          setDriveSyncState(state);
+        }
+        const shouldStartupPull =
+          Boolean(state) &&
+          (state.status === 'syncing' ||
+            (state.status === 'idle' && Boolean(state.connectedEmail)));
+        if (shouldStartupPull) {
+          return triggerGoogleDriveSync({ interactive: false })
+            .then((syncResp) => {
+              if (!cancelled && syncResp?.state) {
+                setDriveSyncState(syncResp.state);
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {})
+      .finally(markInitialDrivePullDone);
 
     const unsubscribe = subscribeToDriveSyncUpdates((update) => {
       if (cancelled) return;
       if (update.state) {
         setDriveSyncState(update.state);
       }
-      applyRemoteDriveUpdate(update.conversations, update.tombstones);
+      applyRemoteDriveUpdate(update.conversations, update.tombstones, { mergeWithLocal: true });
     });
 
-    // Standalone chrome-extension:// tab fallback: mirror storage.onChanged for conversations & tombstones
+    // Mirror chrome.storage.onChanged in ALL extension frames (including Gemini overlay iframes)
+    // so multiple open Gemini tabs stay losslessly synchronized instead of overwriting each other.
     const chromeApi = getChromeApi();
     const storageChangeListener = (
       changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
@@ -649,11 +889,15 @@ export default function App() {
       const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
       const tombChange = changes[CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES];
       if (convChange || tombChange) {
-        applyRemoteDriveUpdate(convChange?.newValue, tombChange?.newValue);
+        applyRemoteDriveUpdate(convChange?.newValue, tombChange?.newValue, {
+          mergeWithLocal: true,
+        });
       }
     };
-    if (typeof window !== 'undefined' && window.parent === window) {
+    try {
       chromeApi?.storage?.onChanged?.addListener(storageChangeListener);
+    } catch {
+      // Ignore invalidated extension context
     }
 
     const handleVisibilityChange = () => {
@@ -669,7 +913,16 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (startupDriveTimeoutId !== null) {
+        window.clearTimeout(startupDriveTimeoutId);
+        startupDriveTimeoutId = null;
+      }
       unsubscribe();
+      try {
+        chromeApi?.storage?.onChanged?.removeListener?.(storageChangeListener);
+      } catch {
+        // Ignore invalidated extension context
+      }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [extensionMode]);
@@ -726,6 +979,7 @@ export default function App() {
             requestId: msg.requestId,
           };
           accumulatedRef.current = '';
+          isStreamingRef.current = true;
           setActiveConversationId(msg.convId);
           setIsStreaming(true);
           setStreamingNodeId(msg.assistantNodeId);
@@ -745,10 +999,7 @@ export default function App() {
                   : msg.totalCount > 0
                     ? 'Gemini-Chat nicht in Sidebar gefunden'
                     : null;
-            setGeminiStatusText(statusMsg);
-            window.setTimeout(() => {
-              setGeminiStatusText((prev) => (prev === statusMsg ? null : prev));
-            }, 3200);
+            showTransientStatus(statusMsg, 3200);
           } else {
             setGeminiStatusText(
               `Lösche Gemini-Chats (${msg.deletedCount}/${msg.totalCount})…`
@@ -759,7 +1010,7 @@ export default function App() {
 
         case 'GEMINI_CONTEXT_SYNC': {
           if (activeStreamTargetRef.current) return;
-          if (!hasLoadedExtStorageRef.current) {
+          if (!hasLoadedExtStorageRef.current || !hasCompletedInitialDrivePullRef.current) {
             pendingSyncChatRef.current = msg.chat;
             return;
           }
@@ -770,10 +1021,10 @@ export default function App() {
             if (synced.activeConversationId) {
               setActiveConversationId(synced.activeConversationId);
             }
-            setGeminiStatusText(
-              synced.status === 'imported' ? 'Gemini-Chat importiert' : 'Mit Gemini synchronisiert'
+            showTransientStatus(
+              synced.status === 'imported' ? 'Gemini-Chat importiert' : 'Mit Gemini synchronisiert',
+              2600
             );
-            window.setTimeout(() => setGeminiStatusText(null), 2600);
           }
           break;
         }
@@ -864,6 +1115,7 @@ export default function App() {
 
           activeStreamTargetRef.current = null;
           accumulatedRef.current = '';
+          isStreamingRef.current = false;
           setStreamingText('');
           setIsStreaming(false);
           setStreamingNodeId(null);
@@ -889,6 +1141,7 @@ export default function App() {
           });
           activeStreamTargetRef.current = null;
           accumulatedRef.current = '';
+          isStreamingRef.current = false;
           setStreamingText('');
           setIsStreaming(false);
           setStreamingNodeId(null);
@@ -899,10 +1152,7 @@ export default function App() {
         case 'GEMINI_DICTATION_STATE': {
           setIsDictating(msg.active);
           if (msg.error) {
-            setGeminiStatusText(msg.error);
-            window.setTimeout(() => {
-              setGeminiStatusText((prev) => (prev === msg.error ? null : prev));
-            }, 4000);
+            showTransientStatus(msg.error, 4000);
           }
           break;
         }
@@ -942,33 +1192,43 @@ export default function App() {
           }
           setSpeakingNodeId(msg.playing ? msg.nodeId : null);
           if (msg.error) {
-            setGeminiStatusText(msg.error);
-            window.setTimeout(() => {
-              setGeminiStatusText((prev) => (prev === msg.error ? null : prev));
-            }, 3500);
+            showTransientStatus(msg.error, 3500);
           }
           break;
         }
 
         case 'GEMINI_ACTION_STATUS': {
-          setGeminiStatusText(msg.message);
-          window.setTimeout(() => {
-            setGeminiStatusText((prev) => (prev === msg.message ? null : prev));
-          }, 3400);
+          showTransientStatus(msg.message, 3400);
           break;
         }
       }
     });
 
     return unsubscribe;
-  }, [extensionMode, updateConversationById]);
+  }, [extensionMode, showTransientStatus, updateConversationById]);
 
-  // Signal FOLIO_READY only AFTER chrome.storage.local has hydrated so initial GEMINI_CONTEXT_SYNC
-  // merges on top of stored conversations and is never overwritten by a late storageGet resolve.
+  // Signal FOLIO_READY only AFTER chrome.storage.local has hydrated AND any startup Drive pull
+  // has settled (with a 6s fallback timeout) so initial GEMINI_CONTEXT_SYNC matches against
+  // synced multi-branch trees instead of importing sub-branches as duplicate top-level chats.
   useEffect(() => {
-    if (!extensionMode || !hasLoadedExtStorage) return;
+    if (!extensionMode || !hasLoadedExtStorage || !hasCompletedInitialDrivePull) return;
+    if (pendingSyncChatRef.current && !activeStreamTargetRef.current) {
+      const synced = syncScrapedGeminiChat(conversationsRef.current, pendingSyncChatRef.current);
+      pendingSyncChatRef.current = null;
+      if (synced.status === 'matched' || synced.status === 'imported') {
+        conversationsRef.current = synced.conversations;
+        setConversations(synced.conversations);
+        if (synced.activeConversationId) {
+          setActiveConversationId(synced.activeConversationId);
+        }
+        showTransientStatus(
+          synced.status === 'imported' ? 'Gemini-Chat importiert' : 'Mit Gemini synchronisiert',
+          2600
+        );
+      }
+    }
     notifyFolioReady();
-  }, [extensionMode, hasLoadedExtStorage]);
+  }, [extensionMode, hasLoadedExtStorage, hasCompletedInitialDrivePull, showTransientStatus]);
 
   const handleToggleDictation = useCallback(() => {
     if (extensionMode) {
@@ -1026,8 +1286,7 @@ export default function App() {
       ).webkitSpeechRecognition;
 
     if (!SpeechRec) {
-      setGeminiStatusText('Spracherkennung wird in diesem Browser nicht unterstützt.');
-      window.setTimeout(() => setGeminiStatusText(null), 3500);
+      showTransientStatus('Spracherkennung wird in diesem Browser nicht unterstützt.', 3500);
       return;
     }
 
@@ -1055,21 +1314,13 @@ export default function App() {
     };
     webSpeechRecRef.current = rec;
     setIsDictating(true);
-    rec.start();
-  }, [extensionMode, isDictating]);
-
-  // Allow Alt+F to toggle Folio Chat overlay (never close on Escape so menus/popovers/fullscreen stay safe)
-  useEffect(() => {
-    if (!extensionMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        requestCloseFolioOverlay();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [extensionMode]);
+    try {
+      rec.start();
+    } catch {
+      webSpeechRecRef.current = null;
+      setIsDictating(false);
+    }
+  }, [extensionMode, isDictating, showTransientStatus]);
 
   const stopStreaming = useCallback(() => {
     if (abortControllerRef.current) {
@@ -1091,6 +1342,7 @@ export default function App() {
       activeStreamTargetRef.current = null;
     }
     accumulatedRef.current = '';
+    isStreamingRef.current = false;
     setStreamingText('');
     setIsStreaming(false);
     setStreamingNodeId(null);
@@ -1112,6 +1364,7 @@ export default function App() {
       abortControllerRef.current = controller;
       activeStreamTargetRef.current = { convId, nodeId: assistantNodeId };
       accumulatedRef.current = '';
+      isStreamingRef.current = true;
 
       const preset = resolveIntelligencePreset(presetId);
 
@@ -1237,6 +1490,7 @@ export default function App() {
             updateConversationById(convId, (c) =>
               updateNode(c, assistantNodeId, {
                 content: finalContent,
+                tokenCount: estimateTokens(finalContent),
                 error: undefined,
                 ...(usedFallback
                   ? { model: 'gemini-3.1-flash-lite', presetId: 'flash-lite-smart' }
@@ -1247,13 +1501,15 @@ export default function App() {
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') {
-          const partial = accumulatedRef.current;
-          updateConversationById(convId, (c) =>
-            updateNode(c, assistantNodeId, {
-              content: partial || '*(Generierung vom Nutzer gestoppt)*',
-            })
-          );
-        } else {
+          if (activeStreamTargetRef.current?.nodeId === assistantNodeId) {
+            const partial = accumulatedRef.current;
+            updateConversationById(convId, (c) =>
+              updateNode(c, assistantNodeId, {
+                content: partial || '*(Generierung vom Nutzer gestoppt)*',
+              })
+            );
+          }
+        } else if (abortControllerRef.current === controller) {
           updateConversationById(convId, (c) =>
             updateNode(c, assistantNodeId, {
               content: accumulatedRef.current,
@@ -1265,12 +1521,13 @@ export default function App() {
       } finally {
         if (abortControllerRef.current === controller) {
           abortControllerRef.current = null;
+          activeStreamTargetRef.current = null;
+          accumulatedRef.current = '';
+          isStreamingRef.current = false;
+          setStreamingText('');
+          setIsStreaming(false);
+          setStreamingNodeId(null);
         }
-        activeStreamTargetRef.current = null;
-        accumulatedRef.current = '';
-        setStreamingText('');
-        setIsStreaming(false);
-        setStreamingNodeId(null);
       }
     },
     [updateConversationById]
@@ -1292,7 +1549,14 @@ export default function App() {
     ) => {
       const trimmed = content.trim();
       const attachments = options?.attachments ?? [];
-      if ((!trimmed && attachments.length === 0) || isStreaming) return;
+      if (
+        (!trimmed && attachments.length === 0) ||
+        isStreaming ||
+        isStreamingRef.current ||
+        activeStreamTargetRef.current
+      ) {
+        return;
+      }
 
       const currentConv = conversationsRef.current.find(
         (c) => c.id === activeConversation.id
@@ -1369,6 +1633,7 @@ export default function App() {
       const nextConversations = conversationsRef.current.map((c) =>
         c.id === currentConv.id ? nextConv : c
       );
+      conversationsRef.current = nextConversations;
       setConversations(nextConversations);
       setBranchParentId(null);
       setBranchQuote(undefined);
@@ -1404,6 +1669,7 @@ export default function App() {
           requestId,
         };
         accumulatedRef.current = '';
+        isStreamingRef.current = true;
         setIsStreaming(true);
         setStreamingNodeId(modelStep.node.id);
         setStreamingText('');
@@ -1441,8 +1707,8 @@ export default function App() {
 
       const apiMessage =
         (ctxMode === 'full' || !includeSummary) && options?.sourceQuote
-          ? `Bezug auf diese Textstelle:\n> "${options.sourceQuote}"\n\n${trimmed}`
-          : trimmed;
+          ? `Bezug auf diese Textstelle:\n> "${options.sourceQuote}"\n\n${effectiveUserText}`
+          : effectiveUserText;
 
       const effectiveHistory =
         branchTarget.isNewBranch && !includeSummary ? [] : smartContext.history;
@@ -1466,7 +1732,7 @@ export default function App() {
 
   const handleRetryNode = useCallback(
     (errorModelNodeId: string, mode: RegenerateMode = 'refresh') => {
-      if (isStreaming) return;
+      if (isStreaming || isStreamingRef.current || activeStreamTargetRef.current) return;
       const currentConv = conversationsRef.current.find(
         (c) => c.id === activeConversation.id
       );
@@ -1536,6 +1802,7 @@ export default function App() {
           requestId,
         };
         accumulatedRef.current = '';
+        isStreamingRef.current = true;
         setIsStreaming(true);
         setStreamingNodeId(errorModelNodeId);
         setStreamingText('');
@@ -1560,6 +1827,13 @@ export default function App() {
             targetGeminiChatId: null,
             isNewBranch: true,
             promptText,
+            attachments: userNode.attachments?.length
+              ? userNode.attachments.map((a) => ({
+                  name: a.name,
+                  mimeType: a.mimeType,
+                  dataUrl: a.dataUrl,
+                }))
+              : undefined,
             convId: currentConv.id,
             userNodeId: userNode.id,
             assistantNodeId: errorModelNodeId,
@@ -1574,7 +1848,8 @@ export default function App() {
         smartContext.branchContextSummary,
         userNode.content,
         errorModelNodeId,
-        preset.id
+        preset.id,
+        userNode.attachments?.length ? userNode.attachments : undefined
       );
     },
     [activeConversation.id, extensionMode, isStreaming, streamGeminiReply, updateConversationById]
@@ -1587,7 +1862,7 @@ export default function App() {
   const handleEditAndResendNode = useCallback(
     (userNodeId: string, newContent: string) => {
       const trimmed = newContent.trim();
-      if (!trimmed || isStreaming) return;
+      if (!trimmed || isStreaming || isStreamingRef.current || activeStreamTargetRef.current) return;
 
       const currentConv = conversationsRef.current.find(
         (c) => c.id === activeConversation.id
@@ -1605,7 +1880,10 @@ export default function App() {
         (child) => child.role === 'model'
       );
 
-      let updatedConv = updateNode(currentConv, userNodeId, { content: trimmed });
+      let updatedConv = updateNode(currentConv, userNodeId, {
+        content: trimmed,
+        tokenCount: estimateTokens(trimmed),
+      });
       let targetModelNodeId: string;
 
       if (existingModelChild) {
@@ -1638,6 +1916,7 @@ export default function App() {
       const nextConversations = conversationsRef.current.map((c) =>
         c.id === currentConv.id ? updatedConv : c
       );
+      conversationsRef.current = nextConversations;
       setConversations(nextConversations);
 
       const smartContext = buildSmartBranchContext(updatedConv, userNode.parentId, {
@@ -1675,6 +1954,7 @@ export default function App() {
           requestId,
         };
         accumulatedRef.current = '';
+        isStreamingRef.current = true;
         setIsStreaming(true);
         setStreamingNodeId(targetModelNodeId);
         setStreamingText('');
@@ -1700,6 +1980,13 @@ export default function App() {
               targetGeminiChatId: null,
               isNewBranch: true,
               promptText,
+              attachments: userNode.attachments?.length
+                ? userNode.attachments.map((a) => ({
+                    name: a.name,
+                    mimeType: a.mimeType,
+                    dataUrl: a.dataUrl,
+                  }))
+                : undefined,
               convId: currentConv.id,
               userNodeId,
               assistantNodeId: targetModelNodeId,
@@ -1723,7 +2010,8 @@ export default function App() {
         smartContext.branchContextSummary,
         trimmed,
         targetModelNodeId,
-        preset.id
+        preset.id,
+        userNode.attachments?.length ? userNode.attachments : undefined
       );
     },
     [activeConversation.id, extensionMode, isStreaming, streamGeminiReply]
@@ -1823,12 +2111,21 @@ export default function App() {
     stopStreaming();
     const preset = resolveIntelligencePreset(activeConversation.presetId, activeConversation.model);
     const fresh = createEmptyConversation('Neuer Chat', preset.model, preset.id);
-    setConversations((prev) => [fresh, ...prev]);
+    setConversations((prev) => {
+      const next = [fresh, ...prev];
+      conversationsRef.current = next;
+      return next;
+    });
     setActiveConversationId(fresh.id);
     setBranchParentId(null);
     setBranchQuote(undefined);
+    setInlineQuote(null);
+    setSearchHighlight(null);
     setDraftBranch(null);
     setInspectedNodeId(null);
+    setColumnJumpTarget(null);
+    setChatVisibleNodeId(null);
+    setColumnViewportMarkers([]);
     setUnreadNotesCount(0);
     setFocusNoteHighlightId(null);
     if (extensionMode) {
@@ -1849,7 +2146,7 @@ export default function App() {
   const handleTogglePinConversation = (id: string) => {
     const targetConv = conversationsRef.current.find((c) => c.id === id);
     if (!targetConv) return;
-    updateConversationById(id, (c) => ({ ...c, pinned: !c.pinned }));
+    updateConversationById(id, (c) => ({ ...c, pinned: !c.pinned, updatedAt: Date.now() }));
     if (extensionMode && targetConv.rootGeminiChatId) {
       pinGeminiChatNative(targetConv.rootGeminiChatId);
     }
@@ -1860,15 +2157,82 @@ export default function App() {
     setActiveConversationId(id);
     setBranchParentId(null);
     setBranchQuote(undefined);
+    setInlineQuote(null);
+    setSearchHighlight(null);
     setDraftBranch(null);
     setInspectedNodeId(null);
     setColumnJumpTarget(null);
+    setChatVisibleNodeId(null);
+    setColumnViewportMarkers([]);
     setUnreadNotesCount(0);
     setFocusNoteHighlightId(null);
   };
 
-  const handleDeleteConversation = (id: string) => {
+  const scheduleUndoableDeletion = (params: {
+    label: string;
+    nodeCount: number;
+    previousConversations: Conversation[];
+    previousActiveConversationId: string;
+    previousTombstones: ConversationTombstones;
+    geminiChatIdsToDelete: string[];
+  }) => {
+    // If a previous undoable deletion had pending Gemini deletions, flush them now before replacing
+    if (undoDeleteTimerRef.current !== null) {
+      window.clearTimeout(undoDeleteTimerRef.current);
+      undoDeleteTimerRef.current = null;
+      const prevPending = undoDeleteStateRef.current;
+      if (extensionMode && prevPending && prevPending.scheduledGeminiChatIds.length > 0) {
+        deleteGeminiChatsInBackground(prevPending.scheduledGeminiChatIds);
+      }
+    }
+
+    const nextUndo = {
+      label: params.label,
+      nodeCount: params.nodeCount,
+      previousConversations: params.previousConversations,
+      previousActiveConversationId: params.previousActiveConversationId,
+      previousTombstones: params.previousTombstones,
+      scheduledGeminiChatIds: params.geminiChatIdsToDelete,
+    };
+    setUndoDeleteState(nextUndo);
+    undoDeleteTimerRef.current = window.setTimeout(() => {
+      undoDeleteTimerRef.current = null;
+      const currentUndo = undoDeleteStateRef.current;
+      setUndoDeleteState(null);
+      if (extensionMode && currentUndo && currentUndo.scheduledGeminiChatIds.length > 0) {
+        deleteGeminiChatsInBackground(currentUndo.scheduledGeminiChatIds);
+      }
+    }, 10_000);
+  };
+
+  const handleUndoDelete = () => {
+    const snap = undoDeleteStateRef.current;
+    if (!snap) return;
+    if (undoDeleteTimerRef.current !== null) {
+      window.clearTimeout(undoDeleteTimerRef.current);
+      undoDeleteTimerRef.current = null;
+    }
+    setUndoDeleteState(null);
+    tombstonesRef.current = snap.previousTombstones;
+    setConversationTombstones(snap.previousTombstones);
+    conversationsRef.current = snap.previousConversations;
+    setConversations(snap.previousConversations);
+    setActiveConversationId(snap.previousActiveConversationId);
+  };
+
+  const executeDeleteConversation = (id: string, alsoDeleteInGemini: boolean) => {
+    const previousConversations = conversationsRef.current;
+    const previousActiveId = activeConversationId;
+    const previousTombstones = tombstonesRef.current;
+
     stopStreaming();
+    const targetConv = previousConversations.find((c) => c.id === id);
+    const nodeCount = targetConv ? Object.keys(targetConv.nodes).length : 0;
+    const allLinkedChatIds =
+      extensionMode && alsoDeleteInGemini && targetConv
+        ? collectLinkedGeminiChatIds(targetConv)
+        : [];
+
     const deletedAt = Date.now();
     setConversationTombstones((prev) => {
       const next = { ...prev, [id]: deletedAt };
@@ -1876,21 +2240,14 @@ export default function App() {
       return next;
     });
 
-    const targetConv = conversationsRef.current.find((c) => c.id === id);
-    if (extensionMode && targetConv) {
-      // Delete ALL native Gemini chats (root + every branch A..Z) belonging to this Folio conversation
-      const allLinkedChatIds = collectLinkedGeminiChatIds(targetConv);
-      if (allLinkedChatIds.length > 0) {
-        deleteGeminiChatsInBackground(allLinkedChatIds);
-      }
-    }
-
-    const remaining = conversationsRef.current.filter((c) => c.id !== id);
+    const remaining = previousConversations.filter((c) => c.id !== id);
     if (remaining.length === 0) {
       const fresh = createEmptyConversation();
+      conversationsRef.current = [fresh];
       setConversations([fresh]);
       setActiveConversationId(fresh.id);
     } else {
+      conversationsRef.current = remaining;
       setConversations(remaining);
       if (id === activeConversationId) {
         setActiveConversationId(remaining[0].id);
@@ -1905,6 +2262,38 @@ export default function App() {
     setInspectedNodeId(null);
     setUnreadNotesCount(0);
     setFocusNoteHighlightId(null);
+
+    if (targetConv) {
+      scheduleUndoableDeletion({
+        label: targetConv.title || 'Chat',
+        nodeCount,
+        previousConversations,
+        previousActiveConversationId: previousActiveId,
+        previousTombstones,
+        geminiChatIdsToDelete: allLinkedChatIds,
+      });
+    }
+  };
+
+  const handleDeleteConversation = (id: string) => {
+    const targetConv = conversationsRef.current.find((c) => c.id === id);
+    if (!targetConv) return;
+    const nodeCount = Object.keys(targetConv.nodes).length;
+    const geminiChatCount = extensionMode ? collectLinkedGeminiChatIds(targetConv).length : 0;
+    // Empty placeholder chats with 0 nodes can be removed directly without modal friction
+    if (nodeCount === 0 && geminiChatCount === 0) {
+      executeDeleteConversation(id, false);
+      return;
+    }
+    setConfirmAlsoDeleteInGemini(false);
+    setPendingDeleteConfirm({
+      kind: 'conversation',
+      conversationId: id,
+      title: targetConv.title || 'Hauptchat',
+      nodeCount,
+      geminiChatCount,
+      isRootDelete: true,
+    });
   };
 
   const handleSelectBranchNode = (nodeId: string, jumpToLeaf = false) => {
@@ -2062,26 +2451,47 @@ export default function App() {
     }
   };
 
+  const triggerQueuedHighlight = useCallback((itemId: string) => {
+    if (newestQueuedTimerRef.current !== null) {
+      window.clearTimeout(newestQueuedTimerRef.current);
+    }
+    setNewestQueuedBranchId(itemId);
+    newestQueuedTimerRef.current = window.setTimeout(() => {
+      newestQueuedTimerRef.current = null;
+      setNewestQueuedBranchId((curr) => (curr === itemId ? null : curr));
+    }, 1500);
+  }, []);
+
   const handleQueueBranchSelection = useCallback(
     (nodeId: string, quotedText: string) => {
       const cleaned = quotedText.trim();
       if (!cleaned) return;
       const convId = activeConversation.id;
-      const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
+      // Avoid accidental duplicate entries of the exact same highlight
+      const existing = queuedBranchesRef.current.find(
+        (item) =>
+          item.conversationId === convId &&
+          item.parentNodeId === nodeId &&
+          item.sourceQuote === cleaned
+      );
+      if (existing) {
+        triggerQueuedHighlight(existing.id);
+        return;
+      }
+
+      const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       setQueuedBranches((prev) => {
-        // Avoid accidental duplicate entries of the exact same highlight
-        const existing = prev.find(
-          (item) =>
-            item.conversationId === convId &&
-            item.parentNodeId === nodeId &&
-            item.sourceQuote === cleaned
-        );
-        if (existing) {
-          setNewestQueuedBranchId(existing.id);
+        if (
+          prev.some(
+            (item) =>
+              item.conversationId === convId &&
+              item.parentNodeId === nodeId &&
+              item.sourceQuote === cleaned
+          )
+        ) {
           return prev;
         }
-        setNewestQueuedBranchId(id);
         return [
           ...prev,
           {
@@ -2095,21 +2505,18 @@ export default function App() {
           },
         ];
       });
-
-      window.setTimeout(() => {
-        setNewestQueuedBranchId((curr) => (curr === id ? null : curr));
-      }, 1500);
+      triggerQueuedHighlight(id);
     },
-    [activeConversation.id]
+    [activeConversation.id, triggerQueuedHighlight]
   );
 
-  const handleFocusQueuedBranch = useCallback((itemId: string) => {
-    setNewestQueuedBranchId(itemId);
-    setFocusedQueuedBranchRequest({ itemId, triggeredAt: Date.now() });
-    window.setTimeout(() => {
-      setNewestQueuedBranchId((curr) => (curr === itemId ? null : curr));
-    }, 1500);
-  }, []);
+  const handleFocusQueuedBranch = useCallback(
+    (itemId: string) => {
+      setFocusedQueuedBranchRequest({ itemId, triggeredAt: Date.now() });
+      triggerQueuedHighlight(itemId);
+    },
+    [triggerQueuedHighlight]
+  );
 
   const resolveDefaultQueueParentNodeId = useCallback((): string | null => {
     const nodes = activeConversation.nodes;
@@ -2240,46 +2647,53 @@ export default function App() {
     (
       nodeId: string,
       color: string | undefined,
-      scope: BranchColorScope,
-      persistAsDefault = false
+      scope: BranchColorScope = 'subtree',
+      persistAsDefault = false,
+      pairedHiddenUserId?: string
     ) => {
       updateConversationById(activeConversation.id, (c) => {
-        if (!color) {
-          const existingNode = c.nodes[nodeId];
-          const hadOwnExplicitColor = Boolean(
-            existingNode?.branchColor && existingNode.branchColor !== CLEAR_COLOR_SENTINEL
-          );
-
-          // If this tile had its OWN color override, simply remove it so it cleanly
-          // falls back to inheriting the nearest above tile's 'subtree' color (or neutral).
-          if (hadOwnExplicitColor) {
-            return updateNode(c, nodeId, {
-              branchColor: undefined,
-              branchColorScope: undefined,
-            });
-          }
-
-          // If this tile did NOT have its own color (it was purely inheriting from above),
-          // explicitly mark it as neutral so re-clicking the inherited color resets it to default.
-          const inherited = resolveNodeBranchColor(c, nodeId);
-          if (inherited) {
-            return updateNode(c, nodeId, {
-              branchColor: CLEAR_COLOR_SENTINEL,
-              branchColorScope: scope,
-            });
-          }
-          return c;
-        }
-
-        return updateNode(c, nodeId, {
-          branchColor: color,
-          branchColorScope: scope,
-        });
+        const nextNodes = applySingleNodeBranchColor(
+          c.nodes,
+          nodeId,
+          color ?? null,
+          scope,
+          pairedHiddenUserId
+        );
+        if (nextNodes === c.nodes) return c;
+        return {
+          ...c,
+          nodes: nextNodes,
+          updatedAt: Date.now(),
+        };
       });
 
       if (color) {
         setColorPrefs((prev) => {
           const next = recordUsedColor({ ...prev, defaultScope: scope }, color, persistAsDefault);
+          saveColorPrefs(next);
+          return next;
+        });
+      }
+    },
+    [activeConversation.id, updateConversationById]
+  );
+
+  const handleSetMultiBranchColor = useCallback(
+    (nodeIds: string[], color: string | null, persistAsDefault = false) => {
+      if (nodeIds.length === 0) return;
+      updateConversationById(activeConversation.id, (c) => {
+        const nextNodes = applyMultiNodeBranchColor(c.nodes, nodeIds, color);
+        if (nextNodes === c.nodes) return c;
+        return {
+          ...c,
+          nodes: nextNodes,
+          updatedAt: Date.now(),
+        };
+      });
+
+      if (color) {
+        setColorPrefs((prev) => {
+          const next = recordUsedColor(prev, color, persistAsDefault);
           saveColorPrefs(next);
           return next;
         });
@@ -2297,7 +2711,7 @@ export default function App() {
       });
       if (nodeId) {
         const clickedNode = activeConversation.nodes[nodeId];
-        if (clickedNode?.branchColor) {
+        if (clickedNode?.branchColor && clickedNode.branchColor !== CLEAR_COLOR_SENTINEL) {
           updateConversationById(activeConversation.id, (c) =>
             updateNode(c, nodeId, { branchColorScope: scope })
           );
@@ -2474,10 +2888,18 @@ export default function App() {
     (
       selectedNodeIds: string[],
       prompt: string,
-      options?: { branchLabel?: string; includeSummary?: boolean }
+      options?: MergeBranchOptions
     ) => {
       const trimmed = prompt.trim();
-      if (!trimmed || isStreaming || selectedNodeIds.length === 0) return;
+      if (
+        !trimmed ||
+        isStreaming ||
+        isStreamingRef.current ||
+        activeStreamTargetRef.current ||
+        selectedNodeIds.length === 0
+      ) {
+        return;
+      }
 
       const currentConv = conversationsRef.current.find(
         (c) => c.id === activeConversation.id
@@ -2490,6 +2912,8 @@ export default function App() {
       const merged = buildMergedBranchContext(currentConv, selectedNodeIds, trimmed, {
         includeSummary,
         branchLabel: options?.branchLabel,
+        entryModes: options?.entryModes,
+        showUserTiles: options?.showUserTiles,
       });
 
       const primaryParentId =
@@ -2524,6 +2948,7 @@ export default function App() {
       const nextConversations = conversationsRef.current.map((c) =>
         c.id === currentConv.id ? modelStep.conversation : c
       );
+      conversationsRef.current = nextConversations;
       setConversations(nextConversations);
       setBranchParentId(null);
       setBranchQuote(undefined);
@@ -2548,6 +2973,7 @@ export default function App() {
           requestId,
         };
         accumulatedRef.current = '';
+        isStreamingRef.current = true;
         setIsStreaming(true);
         setStreamingNodeId(modelStep.node.id);
         setStreamingText('');
@@ -2577,7 +3003,7 @@ export default function App() {
       void streamGeminiReply(
         currentConv.id,
         [],
-        includeSummary ? merged.promptText : undefined,
+        includeSummary ? merged.contextBody : undefined,
         trimmed,
         modelStep.node.id,
         preset.id
@@ -2598,20 +3024,27 @@ export default function App() {
     );
   };
 
-  const handleDeleteSubtree = (nodeId: string) => {
-    const currentConv = conversationsRef.current.find(
-      (c) => c.id === activeConversation.id
-    );
-    if (!currentConv) return;
+  const executeDeleteSubtree = (
+    conversationId: string,
+    nodeId: string,
+    alsoDeleteInGemini: boolean
+  ) => {
+    const previousConversations = conversationsRef.current;
+    const previousActiveId = activeConversationId;
+    const previousTombstones = tombstonesRef.current;
 
-    // Only branch entry points ("Einstiegspunkte": Hauptbranch root or branch starts) are deletable
+    const currentConv = previousConversations.find((c) => c.id === conversationId);
+    if (!currentConv) return;
     if (!isBranchEntryNode(currentConv, nodeId)) return;
 
+    const targetNode = currentConv.nodes[nodeId];
+    const beforeCount = Object.keys(currentConv.nodes).length;
     const afterDelete = deleteSubtree(currentConv, nodeId);
+    const removedCount = Math.max(0, beforeCount - Object.keys(afterDelete.nodes).length);
 
-    // Deleting the Hauptbranch root deletes the entire conversation & ALL its linked Gemini chats
+    // Deleting the Hauptbranch root deletes the entire conversation
     if (Object.keys(afterDelete.nodes).length === 0) {
-      handleDeleteConversation(currentConv.id);
+      executeDeleteConversation(currentConv.id, alsoDeleteInGemini);
       return;
     }
 
@@ -2631,11 +3064,12 @@ export default function App() {
         }
       : prunedConv;
 
-    updateConversationById(activeConversation.id, () => finalConv);
+    const nextConversations = previousConversations.map((c) =>
+      c.id === conversationId ? finalConv : c
+    );
+    conversationsRef.current = nextConversations;
+    updateConversationById(conversationId, () => finalConv);
 
-    if (extensionMode && deletedChatIds.length > 0) {
-      deleteGeminiChatsInBackground(deletedChatIds);
-    }
     if (branchParentId && !afterDelete.nodes[branchParentId]) {
       setBranchParentId(null);
       setBranchQuote(undefined);
@@ -2657,6 +3091,53 @@ export default function App() {
         (q) => q.conversationId !== currentConv.id || Boolean(afterDelete.nodes[q.parentNodeId])
       )
     );
+
+    const label =
+      targetNode?.branchLabel ||
+      (targetNode ? deriveBranchLabel(targetNode.content, 28) : 'Branch');
+    scheduleUndoableDeletion({
+      label,
+      nodeCount: removedCount,
+      previousConversations,
+      previousActiveConversationId: previousActiveId,
+      previousTombstones,
+      geminiChatIdsToDelete: extensionMode && alsoDeleteInGemini ? deletedChatIds : [],
+    });
+  };
+
+  const handleDeleteSubtree = (nodeId: string) => {
+    const currentConv = conversationsRef.current.find(
+      (c) => c.id === activeConversation.id
+    );
+    if (!currentConv) return;
+
+    // Only branch entry points ("Einstiegspunkte": Hauptbranch root or branch starts) are deletable
+    if (!isBranchEntryNode(currentConv, nodeId)) return;
+
+    const targetNode = currentConv.nodes[nodeId];
+    const beforeCount = Object.keys(currentConv.nodes).length;
+    const afterDelete = deleteSubtree(currentConv, nodeId);
+    const removedCount = Math.max(0, beforeCount - Object.keys(afterDelete.nodes).length);
+    const isRootDelete = Object.keys(afterDelete.nodes).length === 0;
+    const geminiChatCount = extensionMode
+      ? isRootDelete
+        ? collectLinkedGeminiChatIds(currentConv).length
+        : pruneDeletedSubtreeGeminiChats(currentConv, afterDelete).deletedChatIds.length
+      : 0;
+
+    setConfirmAlsoDeleteInGemini(false);
+    setPendingDeleteConfirm({
+      kind: isRootDelete ? 'conversation' : 'subtree',
+      conversationId: currentConv.id,
+      nodeId,
+      title: isRootDelete
+        ? currentConv.title || 'Hauptchat'
+        : targetNode?.branchLabel ||
+          (targetNode ? deriveBranchLabel(targetNode.content, 32) : 'Branch'),
+      nodeCount: removedCount,
+      geminiChatCount,
+      isRootDelete,
+    });
   };
 
   const handleChangePreset = (presetId: IntelligencePresetId) => {
@@ -2665,6 +3146,7 @@ export default function App() {
       ...c,
       model: preset.model,
       presetId: preset.id,
+      updatedAt: Date.now(),
     }));
   };
 
@@ -2673,6 +3155,7 @@ export default function App() {
     updateConversationById(activeConversation.id, (c) => ({
       ...c,
       contextMode: nextMode,
+      updatedAt: Date.now(),
     }));
   };
 
@@ -2917,6 +3400,7 @@ export default function App() {
                 e.preventDefault();
                 const container = splitContainerRef.current;
                 if (!container) return;
+                splitResizeCleanupRef.current?.();
                 setIsResizingSplit(true);
                 const rect = container.getBoundingClientRect();
                 const onMove = (ev: PointerEvent) => {
@@ -2924,15 +3408,19 @@ export default function App() {
                   const pct = ((ev.clientX - rect.left) / rect.width) * 100;
                   setSplitRatio(Math.max(24, Math.min(76, pct)));
                 };
-                const onUp = () => {
+                const cleanup = () => {
                   setIsResizingSplit(false);
                   window.removeEventListener('pointermove', onMove);
-                  window.removeEventListener('pointerup', onUp);
-                  window.removeEventListener('pointercancel', onUp);
+                  window.removeEventListener('pointerup', cleanup);
+                  window.removeEventListener('pointercancel', cleanup);
+                  if (splitResizeCleanupRef.current === cleanup) {
+                    splitResizeCleanupRef.current = null;
+                  }
                 };
+                splitResizeCleanupRef.current = cleanup;
                 window.addEventListener('pointermove', onMove);
-                window.addEventListener('pointerup', onUp);
-                window.addEventListener('pointercancel', onUp);
+                window.addEventListener('pointerup', cleanup);
+                window.addEventListener('pointercancel', cleanup);
               }}
               className={`hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center border-x border-slate-200/80 dark:border-slate-800/90 transition-colors ${
                 isResizingSplit
@@ -2961,10 +3449,12 @@ export default function App() {
                 branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
                 viewportMarkers={activeViewportMarkers}
                 colorPrefs={colorPrefs}
+                isStreaming={isStreaming}
                 onSelectNode={handleSelectGraphNode}
                 onOpenNodeAsWindow={handleOpenNodeAsWindow}
                 onStartBranchFrom={handleStartBranchFrom}
                 onSetBranchColor={handleSetBranchColor}
+                onSetMultiBranchColor={handleSetMultiBranchColor}
                 onChangeDefaultColorScope={handleChangeDefaultColorScope}
                 onDeleteSavedColor={handleDeleteSavedColor}
                 onRenameBranch={handleRenameBranch}
@@ -3016,6 +3506,27 @@ export default function App() {
               focusHighlightId={focusNoteHighlightId}
               onClearFocusHighlight={() => setFocusNoteHighlightId(null)}
               highlightVisibility={highlightVisibility}
+              onBranchHighlightClick={(nodeId, highlights: TextBranchHighlight[]) => {
+                const branchHl = highlights.find((h) => h.kind === 'branch' && h.branchNodeId);
+                if (branchHl?.branchNodeId) {
+                  handleOpenBranchFromHighlight(
+                    branchHl.branchNodeId,
+                    lastChatViewModeRef.current || 'split'
+                  );
+                  return;
+                }
+                const queuedHl = highlights.find((h) => h.kind === 'queued' && h.queuedItemId);
+                if (queuedHl?.queuedItemId) {
+                  handleFocusQueuedBranch(queuedHl.queuedItemId);
+                  return;
+                }
+                const noteHl = highlights.find((h) => h.kind === 'note' && h.noteHighlightId);
+                if (noteHl?.noteHighlightId) {
+                  handleOpenNoteInNotes(noteHl.noteHighlightId);
+                  return;
+                }
+                handleOpenFromNotesInFullChat(nodeId);
+              }}
             />
           )}
         </main>
@@ -3076,6 +3587,7 @@ export default function App() {
           branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
           viewportMarkers={activeViewportMarkers}
           colorPrefs={colorPrefs}
+          isStreaming={isStreaming}
           onSelectNode={handleSelectGraphNode}
           onOpenNodeAsWindow={handleOpenNodeAsWindow}
           onStartBranchFrom={(nodeId) => {
@@ -3086,6 +3598,7 @@ export default function App() {
             }
           }}
           onSetBranchColor={handleSetBranchColor}
+          onSetMultiBranchColor={handleSetMultiBranchColor}
           onChangeDefaultColorScope={handleChangeDefaultColorScope}
           onDeleteSavedColor={handleDeleteSavedColor}
           onRenameBranch={handleRenameBranch}
@@ -3093,6 +3606,117 @@ export default function App() {
           onDeleteSubtree={handleDeleteSubtree}
           onClose={() => setIsFloatingGraphOpen(false)}
         />
+      )}
+
+      {/* Centralized Delete Confirmation Modal (prevents accidental 1-click deletion of Hauptchat / Branches) */}
+      {pendingDeleteConfirm && (
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="folio-delete-confirm-title"
+          onClick={() => setPendingDeleteConfirm(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#141a26] shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h2
+                id="folio-delete-confirm-title"
+                className="text-base font-semibold text-slate-900 dark:text-slate-100"
+              >
+                {pendingDeleteConfirm.isRootDelete
+                  ? 'Gesamten Hauptchat löschen?'
+                  : 'Branch inkl. Sub-Branches löschen?'}
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                {pendingDeleteConfirm.isRootDelete ? (
+                  <>
+                    Du bist dabei, <strong className="font-semibold text-slate-900 dark:text-white">„{pendingDeleteConfirm.title}“</strong> mit{' '}
+                    <strong className="font-semibold text-red-600 dark:text-red-400">
+                      {pendingDeleteConfirm.nodeCount}{' '}
+                      {pendingDeleteConfirm.nodeCount === 1 ? 'Kachel' : 'Kacheln'}
+                    </strong>{' '}
+                    aus Folio Chat zu entfernen.
+                  </>
+                ) : (
+                  <>
+                    Du bist dabei, den Branch <strong className="font-semibold text-slate-900 dark:text-white">„{pendingDeleteConfirm.title}“</strong> inkl.{' '}
+                    <strong className="font-semibold text-red-600 dark:text-red-400">
+                      {pendingDeleteConfirm.nodeCount}{' '}
+                      {pendingDeleteConfirm.nodeCount === 1 ? 'Kachel' : 'Kacheln'}
+                    </strong>{' '}
+                    zu löschen.
+                  </>
+                )}
+              </p>
+            </div>
+
+            {extensionMode && pendingDeleteConfirm.geminiChatCount > 0 && (
+              <label className="flex items-start gap-2.5 rounded-xl border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={confirmAlsoDeleteInGemini}
+                  onChange={(e) => setConfirmAlsoDeleteInGemini(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                />
+                <span className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                  Auch {pendingDeleteConfirm.geminiChatCount} verknüpfte
+                  {pendingDeleteConfirm.geminiChatCount === 1 ? 'n Gemini-Chat' : ' Gemini-Chats'}{' '}
+                  dauerhaft in Google Gemini löschen (standardmäßig aus, damit nichts verloren geht).
+                </span>
+              </label>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteConfirm(null)}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-modal-btn"
+                onClick={() => {
+                  const target = pendingDeleteConfirm;
+                  const alsoGemini = confirmAlsoDeleteInGemini;
+                  setPendingDeleteConfirm(null);
+                  if (target.kind === 'conversation' || target.isRootDelete) {
+                    executeDeleteConversation(target.conversationId, alsoGemini);
+                  } else if (target.nodeId) {
+                    executeDeleteSubtree(target.conversationId, target.nodeId, alsoGemini);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold text-white bg-red-600 hover:bg-red-700 transition-colors shadow-xs cursor-pointer"
+              >
+                Löschen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 10-Second Undo Toast after Deletion */}
+      {undoDeleteState && (
+        <div
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] flex items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/95 text-slate-100 px-4 py-2.5 shadow-2xl text-xs"
+          role="status"
+        >
+          <span>
+            „{undoDeleteState.label}“ gelöscht ({undoDeleteState.nodeCount}{' '}
+            {undoDeleteState.nodeCount === 1 ? 'Kachel' : 'Kacheln'})
+          </span>
+          <button
+            type="button"
+            onClick={handleUndoDelete}
+            className="rounded-md bg-blue-600 hover:bg-blue-500 px-2.5 py-1 font-semibold text-white transition-colors cursor-pointer"
+          >
+            Rückgängig
+          </button>
+        </div>
       )}
     </div>
   );

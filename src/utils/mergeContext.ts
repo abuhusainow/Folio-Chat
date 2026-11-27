@@ -17,7 +17,11 @@ export const CONTEXT_SUMMARY_THRESHOLD_TOKENS = Math.floor(
  * otherwise computes deterministically from `node.content`).
  */
 export function getNodeTokenCount(node: ChatNode): number {
-  if (typeof node.tokenCount === 'number' && node.tokenCount >= 0) {
+  if (
+    typeof node.tokenCount === 'number' &&
+    Number.isFinite(node.tokenCount) &&
+    (node.tokenCount > 0 || (node.tokenCount === 0 && !node.content.trim()))
+  ) {
     return node.tokenCount;
   }
   return estimateTokens(node.content);
@@ -215,6 +219,32 @@ export function getTileProvenance(conv: Conversation, nodeId: string): TileProve
   };
 }
 
+export type MergeContextMode = 'full' | 'summary';
+export type MergeSelectionKind = 'branch' | 'tile';
+
+export interface MergeBranchOptions {
+  branchLabel?: string;
+  entryModes?: Record<string, MergeContextMode>;
+  includeSummary?: boolean;
+  showUserTiles?: boolean;
+  contextWindowMaxTokens?: number;
+}
+
+export interface MergeContextEntry {
+  entryId: string;
+  kind: MergeSelectionKind;
+  branchRootId: string;
+  branchLabel: string;
+  nodeIds: string[];
+  displayTileCount: number;
+  messageCount: number;
+  previewText: string;
+  fullTokens: number;
+  summaryTokens: number;
+  effectiveMode: MergeContextMode;
+  effectiveTokens: number;
+}
+
 export interface MergedBranchContextResult {
   branchGroups: Array<{
     branchRootId: string;
@@ -222,12 +252,21 @@ export interface MergedBranchContextResult {
     nodes: ChatNode[];
     tokens: number;
   }>;
+  entries: MergeContextEntry[];
+  forceSummaryAll: boolean;
+  exceedsHalfContext: boolean;
+  rawTotalTokens: number;
+  rawContextUsagePercent: number;
+  effectiveTotalTokens: number;
+  effectiveContextUsagePercent: number;
   totalSelectedTokens: number;
   contextUsagePercent: number;
-  exceedsHalfContext: boolean;
   endpoints: string[];
+  contextBody: string;
   promptText: string;
 }
+
+export type MergedBranchContext = MergedBranchContextResult;
 
 function summarizeTextCompact(text: string, maxChars: number): string {
   const flat = text
@@ -240,27 +279,90 @@ function summarizeTextCompact(text: string, maxChars: number): string {
 }
 
 /**
+ * Counts how many visible tiles are represented by `selectedTileIds`.
+ * When `showUserTiles === false`, a selected `[parentUser, model]` Q&A pair
+ * where `model.parentId === parentUser.id` counts as 1 visible tile instead of 2.
+ */
+export function countVisibleSelectedTiles(
+  conversation: Conversation,
+  selectedTileIds: string[],
+  showUserTiles: boolean
+): number {
+  const validNodes = Array.from(new Set(selectedTileIds))
+    .map((id) => conversation.nodes[id])
+    .filter((n): n is ChatNode => Boolean(n));
+
+  if (showUserTiles || validNodes.length <= 1) {
+    return validNodes.length;
+  }
+
+  const nodeById = new Map<string, ChatNode>(validNodes.map((n) => [n.id, n]));
+  const pairedUserIds = new Set<string>();
+  let pairCount = 0;
+
+  for (const node of validNodes) {
+    if (node.role !== 'model' || !node.parentId) continue;
+    const parent = nodeById.get(node.parentId);
+    if (parent && parent.role === 'user' && !pairedUserIds.has(parent.id)) {
+      pairedUserIds.add(parent.id);
+      pairCount += 1;
+    }
+  }
+
+  return validNodes.length - pairCount;
+}
+
+interface RawEntryDraft {
+  entryId: string;
+  kind: MergeSelectionKind;
+  branchRootId: string;
+  branchLabel: string;
+  nodes: ChatNode[];
+  displayTileCount: number;
+  previewText: string;
+  fullTokens: number;
+}
+
+function buildEntrySummaryLines(
+  nodes: ChatNode[],
+  perEntryCharBudget: number
+): { lines: string[]; summaryTokens: number } {
+  const perMsgBudget = Math.min(
+    320,
+    Math.max(90, Math.floor(perEntryCharBudget / Math.max(1, nodes.length)))
+  );
+  const lines: string[] = [];
+  let summaryTokens = 0;
+
+  for (const n of nodes) {
+    const who = n.role === 'user' ? 'Nutzer' : 'Gemini';
+    const compact = summarizeTextCompact(n.content, perMsgBudget);
+    lines.push(`- ${who}: ${compact}`);
+    summaryTokens += Math.min(getNodeTokenCount(n), estimateTokens(compact));
+  }
+
+  return { lines, summaryTokens };
+}
+
+/**
  * Builds the merged context payload for starting a new Gemini chat from a collection
  * of selected tiles across one or more branches:
- * - Calculates exact token sum and % of context window.
- * - If total selected tokens > 50% of context window (or `forceSummarize` is true):
- *   automatically creates compressed per-branch summaries combined cleanly!
- * - Otherwise includes the selected tiles grouped by branch.
- * - If `includeSummary === false`, returns only the user's question (clean new chat).
+ * - Classifies each branch group as either a whole `'branch'` or individual `'tile'` entries.
+ * - Computes `rawTotalTokens` and enforces `forceSummaryAll = rawTotalTokens * 2 >= maxWindow`
+ *   (strict `>= 50%` rule based on raw tokens so toggling summary never flip-flops).
+ * - Supports per-entry `'full'` vs `'summary'` modes when below 50% of context window.
+ * - Exposes both `contextBody` (without trailing user question) and `promptText` (with question).
+ * - If `includeSummary === false`, returns empty `contextBody` and only the user's question in `promptText`.
  */
 export function buildMergedBranchContext(
   conv: Conversation,
   selectedIds: string[],
   userMessage: string,
-  options?: {
-    includeSummary?: boolean;
-    branchLabel?: string;
-    contextWindowMaxTokens?: number;
-  }
+  options?: MergeBranchOptions
 ): MergedBranchContextResult {
-  const maxWindow = options?.contextWindowMaxTokens ?? CONTEXT_WINDOW_MAX_TOKENS;
-  const threshold = Math.floor(maxWindow * CONTEXT_SUMMARY_THRESHOLD_RATIO);
+  const maxWindow = Math.max(1, options?.contextWindowMaxTokens ?? CONTEXT_WINDOW_MAX_TOKENS);
   const includeSummary = options?.includeSummary !== false;
+  const showUserTiles = options?.showUserTiles !== false;
 
   const validNodes = Array.from(new Set(selectedIds))
     .map((id) => conv.nodes[id])
@@ -291,18 +393,142 @@ export function buildMergedBranchContext(
     };
   });
 
-  const totalSelectedTokens = branchGroups.reduce((sum, g) => sum + g.tokens, 0);
-  const contextUsagePercent = Math.min(100, (totalSelectedTokens / maxWindow) * 100);
-  const exceedsHalfContext = totalSelectedTokens > threshold;
+  // Classify each branch group into either a whole 'branch' entry or individual 'tile' entries
+  const drafts: RawEntryDraft[] = [];
+
+  for (const group of branchGroups) {
+    const fullThread = getLinearBranchThread(conv, group.branchRootId).filter(
+      (n) => n.content.trim().length > 0
+    );
+    const selectedInBranch = new Set(group.nodes.map((n) => n.id));
+    const isWholeBranch =
+      fullThread.length > 0 && fullThread.every((n) => selectedInBranch.has(n.id));
+
+    if (isWholeBranch) {
+      const displayTileCount = countVisibleSelectedTiles(
+        conv,
+        group.nodes.map((n) => n.id),
+        showUserTiles
+      );
+      const previewSource =
+        group.nodes.find((n) => n.role === 'user')?.content ?? group.nodes[0]?.content ?? group.branchTitle;
+      drafts.push({
+        entryId: `branch:${group.branchRootId}`,
+        kind: 'branch',
+        branchRootId: group.branchRootId,
+        branchLabel: group.branchTitle,
+        nodes: group.nodes,
+        displayTileCount,
+        previewText: summarizeTextCompact(previewSource, 90),
+        fullTokens: group.tokens,
+      });
+      continue;
+    }
+
+    if (!showUserTiles) {
+      const nodeById = new Map<string, ChatNode>(group.nodes.map((n) => [n.id, n]));
+      const pairedUserByModelId = new Map<string, ChatNode>();
+      const pairedUserIds = new Set<string>();
+
+      for (const node of group.nodes) {
+        if (node.role !== 'model' || !node.parentId) continue;
+        const parent = nodeById.get(node.parentId);
+        if (parent && parent.role === 'user' && !pairedUserIds.has(parent.id)) {
+          pairedUserIds.add(parent.id);
+          pairedUserByModelId.set(node.id, parent);
+        }
+      }
+
+      for (const node of group.nodes) {
+        if (pairedUserIds.has(node.id)) {
+          // Will be emitted together with its paired model tile
+          continue;
+        }
+        const pairedUser = pairedUserByModelId.get(node.id);
+        const entryNodes = pairedUser ? [pairedUser, node] : [node];
+        const fullTokens = entryNodes.reduce((sum, n) => sum + getNodeTokenCount(n), 0);
+        drafts.push({
+          entryId: `tile:${node.id}`,
+          kind: 'tile',
+          branchRootId: group.branchRootId,
+          branchLabel: group.branchTitle,
+          nodes: entryNodes,
+          displayTileCount: 1,
+          previewText: summarizeTextCompact(node.content, 90),
+          fullTokens,
+        });
+      }
+    } else {
+      for (const node of group.nodes) {
+        drafts.push({
+          entryId: `tile:${node.id}`,
+          kind: 'tile',
+          branchRootId: group.branchRootId,
+          branchLabel: group.branchTitle,
+          nodes: [node],
+          displayTileCount: 1,
+          previewText: summarizeTextCompact(node.content, 90),
+          fullTokens: getNodeTokenCount(node),
+        });
+      }
+    }
+  }
+
+  const rawTotalTokens = drafts.reduce((sum, d) => sum + d.fullTokens, 0);
+  const rawContextUsagePercent = Math.min(100, (rawTotalTokens / maxWindow) * 100);
+  const forceSummaryAll = rawTotalTokens * 2 >= maxWindow;
+  const exceedsHalfContext = forceSummaryAll;
+
+  const perEntryCharBudget = Math.max(
+    260,
+    Math.min(1400, Math.floor((maxWindow * 0.25 * 4) / Math.max(1, drafts.length)))
+  );
+
+  const summaryDataByEntryId = new Map<string, { lines: string[]; summaryTokens: number }>();
+  const entries: MergeContextEntry[] = drafts.map((draft) => {
+    const summaryData = buildEntrySummaryLines(draft.nodes, perEntryCharBudget);
+    summaryDataByEntryId.set(draft.entryId, summaryData);
+
+    const effectiveMode: MergeContextMode = forceSummaryAll
+      ? 'summary'
+      : options?.entryModes?.[draft.entryId] ?? 'full';
+    const effectiveTokens =
+      effectiveMode === 'summary' ? summaryData.summaryTokens : draft.fullTokens;
+
+    return {
+      entryId: draft.entryId,
+      kind: draft.kind,
+      branchRootId: draft.branchRootId,
+      branchLabel: draft.branchLabel,
+      nodeIds: draft.nodes.map((n) => n.id),
+      displayTileCount: draft.displayTileCount,
+      messageCount: draft.nodes.length,
+      previewText: draft.previewText,
+      fullTokens: draft.fullTokens,
+      summaryTokens: summaryData.summaryTokens,
+      effectiveMode,
+      effectiveTokens,
+    };
+  });
+
+  const effectiveTotalTokens = entries.reduce((sum, e) => sum + e.effectiveTokens, 0);
+  const effectiveContextUsagePercent = Math.min(100, (effectiveTotalTokens / maxWindow) * 100);
 
   const trimmedQuestion = userMessage.trim();
-  if (!includeSummary || branchGroups.length === 0) {
+  if (!includeSummary || entries.length === 0) {
     return {
       branchGroups,
-      totalSelectedTokens,
-      contextUsagePercent,
+      entries,
+      forceSummaryAll,
       exceedsHalfContext,
+      rawTotalTokens,
+      rawContextUsagePercent,
+      effectiveTotalTokens,
+      effectiveContextUsagePercent,
+      totalSelectedTokens: rawTotalTokens,
+      contextUsagePercent: rawContextUsagePercent,
       endpoints,
+      contextBody: '',
       promptText: trimmedQuestion,
     };
   }
@@ -310,47 +536,61 @@ export function buildMergedBranchContext(
   const labelHint = options?.branchLabel?.trim() ? ` (${options.branchLabel.trim()})` : '';
   const sections: string[] = [];
 
-  if (exceedsHalfContext) {
-    // > 50% of context window: compress each branch into a compact structured summary
-    const perBranchCharBudget = Math.max(
-      260,
-      Math.min(1400, Math.floor((maxWindow * 0.25 * 4) / Math.max(1, branchGroups.length)))
-    );
-
-    for (const group of branchGroups) {
-      const perMsgBudget = Math.max(
-        90,
-        Math.floor(perBranchCharBudget / Math.max(1, group.nodes.length))
-      );
-      const lines = group.nodes.map((n) => {
-        const who = n.role === 'user' ? 'Nutzer' : 'Gemini';
-        return `- ${who}: ${summarizeTextCompact(n.content, perMsgBudget)}`;
-      });
-      sections.push(`### Zweig-Summary: ${group.branchTitle}\n${lines.join('\n')}`);
-    }
-  } else {
-    // <= 50% of context window: pass selected tiles cleanly grouped by branch
-    for (const group of branchGroups) {
-      const lines = group.nodes.map((n) => {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const draft = drafts[i];
+    if (entry.effectiveMode === 'summary') {
+      const summaryData = summaryDataByEntryId.get(entry.entryId)!;
+      const heading =
+        entry.kind === 'branch'
+          ? `### Zweig-Summary: ${entry.branchLabel}`
+          : `### Kachel-Summary (${entry.branchLabel})`;
+      sections.push(`${heading}\n${summaryData.lines.join('\n')}`);
+    } else {
+      const lines = draft.nodes.map((n) => {
         const who = n.role === 'user' ? 'Nutzer' : 'Gemini';
         return `${who}: ${n.content.trim()}`;
       });
-      sections.push(`### Zweig: ${group.branchTitle}\n${lines.join('\n\n')}`);
+      const heading =
+        entry.kind === 'branch'
+          ? `### Zweig (Gesamter Chat): ${entry.branchLabel}`
+          : `### Kachel (Gesamter Chat — ${entry.branchLabel})`;
+      sections.push(`${heading}\n${lines.join('\n\n')}`);
     }
   }
 
-  const header = exceedsHalfContext
-    ? `[Folio-Merge Kontext${labelHint} — automatisch zusammengefasste Zweig-Summaries (>50% Kontextfenster), bitte direkt auf meine Frage unten antworten]`
-    : `[Folio-Merge Kontext${labelHint} — vollständiger zusammengeführter Chat-Verlauf aus ${branchGroups.length} ${branchGroups.length === 1 ? 'Zweig' : 'Zweigen'} (≤50% Kontextfenster, ungekürzt), bitte direkt auf meine Frage unten antworten]`;
+  const hasFull = entries.some((e) => e.effectiveMode === 'full');
+  const hasSummary = entries.some((e) => e.effectiveMode === 'summary');
 
-  const promptText = [header, sections.join('\n\n'), '---', trimmedQuestion].join('\n\n');
+  let header: string;
+  if (forceSummaryAll) {
+    header = `[Folio-Merge Kontext${labelHint} — automatisch zusammengefasste Zweig-Summaries (≥ 50% Kontextfenster), bitte direkt auf meine Frage unten antworten]`;
+  } else if (hasFull && hasSummary) {
+    header = `[Folio-Merge Kontext${labelHint} — gemischter Kontext aus Gesamter Chat & Summary (< 50% Kontextfenster), bitte direkt auf meine Frage unten antworten]`;
+  } else if (hasSummary) {
+    header = `[Folio-Merge Kontext${labelHint} — ausgewählte Summaries (< 50% Kontextfenster), bitte direkt auf meine Frage unten antworten]`;
+  } else {
+    header = `[Folio-Merge Kontext${labelHint} — vollständiger zusammengeführter Chat-Verlauf aus ${branchGroups.length} ${branchGroups.length === 1 ? 'Zweig' : 'Zweigen'} (< 50% Kontextfenster, ungekürzt), bitte direkt auf meine Frage unten antworten]`;
+  }
+
+  const contextBody = [header, sections.join('\n\n')].join('\n\n');
+  const promptText = trimmedQuestion
+    ? [contextBody, '---', trimmedQuestion].join('\n\n')
+    : contextBody;
 
   return {
     branchGroups,
-    totalSelectedTokens,
-    contextUsagePercent,
+    entries,
+    forceSummaryAll,
     exceedsHalfContext,
+    rawTotalTokens,
+    rawContextUsagePercent,
+    effectiveTotalTokens,
+    effectiveContextUsagePercent,
+    totalSelectedTokens: rawTotalTokens,
+    contextUsagePercent: rawContextUsagePercent,
     endpoints,
+    contextBody,
     promptText,
   };
 }

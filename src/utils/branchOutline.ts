@@ -107,10 +107,12 @@ export function buildBranchOutline(conv: Conversation): BranchEntry[] {
 
     // Collect all outgoing child branches across every message in this linear branch
     const outgoingBranchRoots: ChatNode[] = [];
+    const seenOutgoing = new Set<string>();
     for (const n of threadNodes) {
       const children = getOutgoingBranchChildren(conv, n.id);
       for (const child of children) {
-        if (!visited.has(child.id)) {
+        if (!visited.has(child.id) && !seenOutgoing.has(child.id)) {
+          seenOutgoing.add(child.id);
           outgoingBranchRoots.push(child);
         }
       }
@@ -119,7 +121,13 @@ export function buildBranchOutline(conv: Conversation): BranchEntry[] {
     const leafNode = threadNodes[threadNodes.length - 1];
     const resolvedColor = resolveNodeBranchColor(conv, rootNodeId);
     const totalTokens = threadNodes.reduce(
-      (sum, n) => sum + (typeof n.tokenCount === 'number' ? n.tokenCount : estimateTokens(n.content)),
+      (sum, n) =>
+        sum +
+        (typeof n.tokenCount === 'number' &&
+        Number.isFinite(n.tokenCount) &&
+        (n.tokenCount > 0 || (n.tokenCount === 0 && !n.content.trim()))
+          ? n.tokenCount
+          : estimateTokens(n.content)),
       0
     );
     const mergeParentBranchRootIds = Array.from(
@@ -295,7 +303,9 @@ function scoreTextMatch(
 function buildMatchSnippet(text: string, matchIndex: number, maxLen = 96): string {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length <= maxLen) return clean;
-  const start = Math.max(0, matchIndex - 28);
+  const clampedRawIndex = Math.max(0, Math.min(text.length, matchIndex));
+  const mappedIndex = text.slice(0, clampedRawIndex).replace(/\s+/g, ' ').trimStart().length;
+  const start = Math.max(0, Math.min(mappedIndex - 28, clean.length - maxLen));
   const end = Math.min(clean.length, start + maxLen);
   const prefix = start > 0 ? '…' : '';
   const suffix = end < clean.length ? '…' : '';
@@ -400,10 +410,19 @@ export function computeEntryPointsLayout(
 
   for (const e of entries) {
     entryMap.set(e.rootNodeId, e);
-    childrenMap.set(e.rootNodeId, []);
+    if (!childrenMap.has(e.rootNodeId)) {
+      childrenMap.set(e.rootNodeId, []);
+    }
   }
+  const seenEntries = new Set<string>();
   for (const e of entries) {
-    if (e.parentBranchRootId && entryMap.has(e.parentBranchRootId)) {
+    if (seenEntries.has(e.rootNodeId)) continue;
+    seenEntries.add(e.rootNodeId);
+    if (
+      e.parentBranchRootId &&
+      e.parentBranchRootId !== e.rootNodeId &&
+      entryMap.has(e.parentBranchRootId)
+    ) {
       childrenMap.get(e.parentBranchRootId)!.push(e.rootNodeId);
     } else {
       roots.push(e.rootNodeId);
@@ -415,9 +434,17 @@ export function computeEntryPointsLayout(
 
   let nextLeafSlot = 0;
   const coords = new Map<string, { x: number; y: number }>();
+  const visiting = new Set<string>();
 
   const place = (id: string, level: number): number => {
-    const children = childrenMap.get(id) ?? [];
+    if (coords.has(id)) {
+      const existing = coords.get(id)!;
+      return orientation === 'vertical' ? existing.x : existing.y;
+    }
+    visiting.add(id);
+    const children = (childrenMap.get(id) ?? []).filter(
+      (cid) => !visiting.has(cid) && !coords.has(cid)
+    );
     let primary: number;
     if (children.length === 0) {
       primary = nextLeafSlot * slotStep;
@@ -430,11 +457,19 @@ export function computeEntryPointsLayout(
     const x = orientation === 'vertical' ? primary : level * levelStep;
     const y = orientation === 'vertical' ? level * levelStep : primary;
     coords.set(id, { x, y });
+    visiting.delete(id);
     return primary;
   };
 
   for (const r of roots) {
-    place(r, 0);
+    if (!coords.has(r)) {
+      place(r, 0);
+    }
+  }
+  for (const e of entries) {
+    if (!coords.has(e.rootNodeId)) {
+      place(e.rootNodeId, 0);
+    }
   }
 
   const nodes: PositionedEntryNode[] = [];

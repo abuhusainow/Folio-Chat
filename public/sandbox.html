@@ -29,7 +29,7 @@
     <iframe
       id="folio-app-frame"
       title="Folio Chat Interactive Preview"
-      allow="accelerometer; autoplay; clipboard-read; clipboard-write; fullscreen; gyroscope"
+      allow="accelerometer; autoplay; clipboard-write; fullscreen; gyroscope"
     ></iframe>
     <script>
       (function () {
@@ -37,7 +37,7 @@
         var currentAppId = null;
 
         function buildCompatShim(appId) {
-          var safeAppId = JSON.stringify(appId || '');
+          var safeAppId = JSON.stringify(appId || '').replace(/</g, '\\u003c');
           return (
             '<script data-folio-compat="1">' +
             '(function(){' +
@@ -101,7 +101,11 @@
           var data = event && event.data;
           if (!data || typeof data !== 'object') return;
 
-          if (data.type === 'FOLIO_SANDBOX_ERROR' && event.source === frame.contentWindow) {
+          if (
+            data.type === 'FOLIO_SANDBOX_ERROR' &&
+            frame &&
+            event.source === frame.contentWindow
+          ) {
             try {
               window.parent.postMessage(
                 {
@@ -117,16 +121,23 @@
             return;
           }
 
-          if (data.type === 'FOLIO_SANDBOX_RENDER' && typeof data.html === 'string') {
-            currentAppId = data.appId || null;
+          if (
+            data.type === 'FOLIO_SANDBOX_RENDER' &&
+            event.source === window.parent &&
+            typeof data.html === 'string'
+          ) {
+            currentAppId = typeof data.appId === 'string' && data.appId ? data.appId : null;
             var preparedHtml = injectCompatShim(data.html, currentAppId);
 
             // Replace inner iframe on every render so global JS state, timers & listeners reset cleanly
             var nextFrame = document.createElement('iframe');
             nextFrame.id = 'folio-app-frame';
-            nextFrame.title = data.title || 'Folio Chat Interactive Preview';
+            nextFrame.title =
+              typeof data.title === 'string' && data.title
+                ? data.title
+                : 'Folio Chat Interactive Preview';
             nextFrame.allow =
-              'accelerometer; autoplay; clipboard-read; clipboard-write; fullscreen; gyroscope';
+              'accelerometer; autoplay; clipboard-write; fullscreen; gyroscope';
             nextFrame.srcdoc = preparedHtml;
 
             if (frame && frame.parentNode) {

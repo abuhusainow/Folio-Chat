@@ -155,7 +155,7 @@ async function buildExtension() {
     platform: 'browser',
     target: ['chrome114'],
     outfile: path.resolve(distDir, 'content.js'),
-    minify: true,
+    minify: false,
   });
 
   // 1c. Bundle SCF preview MAIN-world capture hook (for *.scf.usercontent.goog / *.usercontent.goog subframes)
@@ -188,7 +188,7 @@ async function buildExtension() {
     platform: 'browser',
     target: ['chrome114'],
     outfile: path.resolve(distDir, 'background.js'),
-    minify: true,
+    minify: false,
   });
 
   // 3. Copy content script CSS

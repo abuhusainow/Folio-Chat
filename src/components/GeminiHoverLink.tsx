@@ -49,7 +49,13 @@ function parseLinkMeta(href: string, rawTitle: string | undefined, labelText: st
   try {
     const url = new URL(href);
     hostname = url.hostname.replace(/^www\./i, '');
-    const decodedPath = decodeURIComponent(url.pathname).replace(/\/+$/, '');
+    let decodedPath = url.pathname;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      // Keep raw pathname if percent-encoding is malformed
+    }
+    decodedPath = decodedPath.replace(/\/+$/, '');
     cleanPath = decodedPath && decodedPath !== '/' ? `${hostname}${decodedPath}` : hostname;
   } catch {
     hostname = href;
@@ -192,6 +198,7 @@ function GeminiExternalHoverLink({
   const [coords, setCoords] = useState<{
     left: number;
     top: number;
+    width: number;
     placement: 'bottom' | 'top';
     caretLeft: number;
   } | null>(null);
@@ -199,6 +206,11 @@ function GeminiExternalHoverLink({
   const anchorRef = useRef<HTMLAnchorElement | null>(null);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+
+  const isHttpHref = /^https?:\/\//i.test(href);
+  const isMailtoHref = /^mailto:/i.test(href);
+  const isHashHref = href.startsWith('#') && !href.startsWith(PROMPT_CHIP_PREFIX);
+  const safeHref = isHttpHref || isMailtoHref || isHashHref ? href : undefined;
 
   const labelText = useMemo(() => extractPlainText(children), [children]);
   const meta = useMemo(() => parseLinkMeta(href, title, labelText), [href, title, labelText]);
@@ -216,11 +228,15 @@ function GeminiExternalHoverLink({
 
   useEffect(() => clearTimers, [clearTimers]);
 
+  useEffect(() => {
+    setFaviconFailed(false);
+  }, [href]);
+
   const computePosition = useCallback(() => {
     const el = anchorRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const cardWidth = 310;
+    const cardWidth = Math.min(310, Math.max(180, window.innerWidth - 24));
     const estimatedCardHeight = 136;
 
     const centerX = rect.left + rect.width / 2;
@@ -234,16 +250,37 @@ function GeminiExternalHoverLink({
         : 'top';
 
     const top = placement === 'bottom' ? rect.bottom + 8 : rect.top - 8;
-    setCoords({ left: clampedLeft, top, placement, caretLeft });
+    setCoords({ left: clampedLeft, top, width: cardWidth, placement, caretLeft });
   }, []);
 
+  const closeImmediate = useCallback(() => {
+    clearTimers();
+    setIsOpen(false);
+  }, [clearTimers]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeImmediate();
+    };
+    window.addEventListener('scroll', closeImmediate, true);
+    window.addEventListener('resize', computePosition);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('scroll', closeImmediate, true);
+      window.removeEventListener('resize', computePosition);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isOpen, closeImmediate, computePosition]);
+
   const scheduleOpen = useCallback(() => {
+    if (!isHttpHref) return;
     clearTimers();
     openTimerRef.current = window.setTimeout(() => {
       computePosition();
       setIsOpen(true);
     }, 110);
-  }, [clearTimers, computePosition]);
+  }, [isHttpHref, clearTimers, computePosition]);
 
   const scheduleClose = useCallback(() => {
     clearTimers();
@@ -252,9 +289,8 @@ function GeminiExternalHoverLink({
     }, 170);
   }, [clearTimers]);
 
-  const safeHref = /^https?:\/\//i.test(href) ? href : undefined;
   const faviconUrl =
-    meta.hostname && !faviconFailed
+    isHttpHref && meta.hostname && !faviconFailed
       ? `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(meta.hostname)}`
       : null;
 
@@ -263,12 +299,12 @@ function GeminiExternalHoverLink({
       <a
         ref={anchorRef}
         href={safeHref}
-        target="_blank"
-        rel="noopener noreferrer"
-        onMouseEnter={scheduleOpen}
-        onMouseLeave={scheduleClose}
-        onFocus={scheduleOpen}
-        onBlur={scheduleClose}
+        target={isHttpHref ? '_blank' : undefined}
+        rel={isHttpHref ? 'noopener noreferrer' : undefined}
+        onMouseEnter={isHttpHref ? scheduleOpen : undefined}
+        onMouseLeave={isHttpHref ? scheduleClose : undefined}
+        onFocus={isHttpHref ? scheduleOpen : undefined}
+        onBlur={isHttpHref ? scheduleClose : undefined}
         data-gemini-link={meta.isPill ? 'pill' : 'inline'}
         className={
           meta.isPill
@@ -281,6 +317,7 @@ function GeminiExternalHoverLink({
 
       {isOpen &&
         coords &&
+        isHttpHref &&
         safeHref &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -294,7 +331,7 @@ function GeminiExternalHoverLink({
             style={{
               left: `${coords.left}px`,
               top: `${coords.top}px`,
-              width: '310px',
+              width: `${coords.width}px`,
               transform: coords.placement === 'top' ? 'translateY(-100%)' : undefined,
             }}
             className="fixed z-[9999] block rounded-2xl border border-slate-200/90 dark:border-slate-700/90 bg-white dark:bg-[#171D29] p-3.5 shadow-[0_10px_32px_rgba(15,23,42,0.16)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.5)] no-underline group transition-opacity"

@@ -96,6 +96,18 @@ export function getDefaultShortcuts(isWindows: boolean = isWindowsPlatform()): S
   };
 }
 
+const MODIFIER_ONLY_KEYS = new Set([
+  'Control',
+  'Alt',
+  'Shift',
+  'Meta',
+  'AltGraph',
+  'OS',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock',
+]);
+
 export function isValidShortcutBinding(value: unknown): value is ShortcutBinding {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Record<string, unknown>;
@@ -109,7 +121,7 @@ export function isValidShortcutBinding(value: unknown): value is ShortcutBinding
     return false;
   }
   const trimmed = candidate.key.trim();
-  if (!trimmed) return false;
+  if (!trimmed || MODIFIER_ONLY_KEYS.has(trimmed)) return false;
   const isFnKey = /^F([1-9]|1[0-2])$/i.test(trimmed);
   const hasPrimaryModifier = candidate.ctrl || candidate.alt || candidate.meta;
   return isFnKey || hasPrimaryModifier;
@@ -139,13 +151,14 @@ export function normalizeShortcuts(
 }
 
 function normalizeKeyName(key: string): string {
-  if (key.length === 1 && /^[a-z0-9]$/i.test(key)) {
-    return key.toLowerCase();
+  const trimmed = key.trim();
+  if (trimmed.length === 1 && /^[a-z0-9]$/i.test(trimmed)) {
+    return trimmed.toLowerCase();
   }
-  if (/^F([1-9]|1[0-2])$/i.test(key)) {
-    return key.toUpperCase();
+  if (/^F([1-9]|1[0-2])$/i.test(trimmed)) {
+    return trimmed.toUpperCase();
   }
-  return key;
+  return trimmed;
 }
 
 export function loadShortcutsFromLocalStorage(
@@ -221,18 +234,6 @@ export function matchesShortcut(
 
   return false;
 }
-
-const MODIFIER_ONLY_KEYS = new Set([
-  'Control',
-  'Alt',
-  'Shift',
-  'Meta',
-  'AltGraph',
-  'OS',
-  'CapsLock',
-  'NumLock',
-  'ScrollLock',
-]);
 
 const ALLOWED_SPECIAL_KEYS = new Set([
   'ArrowLeft',

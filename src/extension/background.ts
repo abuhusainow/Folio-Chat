@@ -11,6 +11,7 @@ import {
   mergeConversations,
   syncWithGoogleDrive,
 } from '../utils/driveSync';
+import { reconcileDuplicateGeminiConversations } from '../utils/geminiSync';
 import {
   getChromeApi,
   getDriveAuthToken,
@@ -19,6 +20,8 @@ import {
   launchDriveWebAuthFlow,
   removeDriveAuthToken,
   storageGet,
+  storageGetChecked,
+  storageRemove,
   storageSet,
 } from './chromeApi';
 import {
@@ -26,10 +29,16 @@ import {
   type BackgroundDriveSyncBroadcast,
   type BackgroundDriveSyncRequest,
   type BackgroundDriveSyncResponse,
+  type BackgroundFetchMediaRequest,
+  type BackgroundFetchMediaResponse,
+  type BackgroundRequestScfCaptureMessage,
+  type BackgroundScfHtmlCapturedMessage,
+  type BackgroundToggleOverlayMessage,
 } from './types';
 
 const chromeApi = getChromeApi();
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MB safety limit (covers AI images, GIFs, Veo clips)
+const MEDIA_FETCH_TIMEOUT_MS = 14_000;
 const AUTO_SYNC_DEBOUNCE_MS = 2500;
 const STORAGE_ECHO_SUPPRESS_MS = 2000;
 
@@ -86,64 +95,93 @@ function sniffMimeFromBytes(buffer: ArrayBuffer): string | null {
   return null;
 }
 
-async function fetchMediaAsDataUrl(
-  url: string
-): Promise<
-  | { ok: true; dataUrl: string; mimeType: string; status: number }
-  | { ok: false; error: string; status?: number }
-> {
+async function fetchMediaAsDataUrl(url: string): Promise<BackgroundFetchMediaResponse> {
   if (!/^https?:\/\//i.test(url)) {
     return { ok: false, error: 'Ungültige Medien-URL' };
   }
 
-  let response: Response | null = null;
-  let lastStatus: number | undefined;
-  // Try with Google session cookies first (required for authenticated lh3.googleusercontent.com/gg/* AI images/GIFs/videos)
-  for (const credentials of ['include', 'omit'] as const) {
-    try {
-      const res = await fetch(url, { credentials, redirect: 'follow' });
-      lastStatus = res.status;
-      const ct = (res.headers.get('content-type') ?? '').toLowerCase();
-      // Reject HTTP 200 Google Sign-In / interstitial HTML pages masquerading as media!
-      if (res.ok && !ct.includes('text/html') && !ct.includes('application/xhtml')) {
-        response = res;
-        break;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, MEDIA_FETCH_TIMEOUT_MS);
+
+  try {
+    let response: Response | null = null;
+    let lastStatus: number | undefined;
+    // Try with Google session cookies first (required for authenticated lh3.googleusercontent.com/gg/* AI images/GIFs/videos)
+    for (const credentials of ['include', 'omit'] as const) {
+      if (controller.signal.aborted) break;
+      try {
+        const res = await fetch(url, {
+          credentials,
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        lastStatus = res.status;
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        // Reject HTTP 200 Google Sign-In / interstitial HTML pages masquerading as media!
+        if (res.ok && !ct.includes('text/html') && !ct.includes('application/xhtml')) {
+          response = res;
+          break;
+        }
+        if (res.ok && (ct.includes('text/html') || ct.includes('application/xhtml'))) {
+          // Interstitial / login redirect masquerading as HTTP 200 HTML -> signal auth/expired status
+          lastStatus = 403;
+        }
+        void res.body?.cancel().catch(() => {});
+      } catch {
+        if (controller.signal.aborted) break;
+        // Try next credentials mode
       }
-      if (res.ok && (ct.includes('text/html') || ct.includes('application/xhtml'))) {
-        // Interstitial / login redirect masquerading as HTTP 200 HTML -> signal auth/expired status
-        lastStatus = 403;
-      }
-    } catch {
-      // Try next credentials mode
     }
-  }
 
-  if (!response) {
-    return { ok: false, error: 'Medium konnte nicht geladen werden.', status: lastStatus };
-  }
+    if (!response) {
+      return {
+        ok: false,
+        error: timedOut
+          ? 'Zeitüberschreitung beim Laden des Mediums.'
+          : 'Medium konnte nicht geladen werden.',
+        status: lastStatus,
+      };
+    }
 
-  const contentLength = Number(response.headers.get('content-length') ?? '0');
-  if (contentLength > MAX_MEDIA_BYTES) {
-    return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.', status: response.status };
-  }
+    const contentLength = Number(response.headers.get('content-length') ?? '0');
+    if (contentLength > MAX_MEDIA_BYTES) {
+      void response.body?.cancel().catch(() => {});
+      return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.', status: response.status };
+    }
 
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength === 0) {
-    return { ok: false, error: 'Leere Medienantwort.', status: response.status };
-  }
-  if (buffer.byteLength > MAX_MEDIA_BYTES) {
-    return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.', status: response.status };
-  }
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength === 0) {
+      return { ok: false, error: 'Leere Medienantwort.', status: response.status };
+    }
+    if (buffer.byteLength > MAX_MEDIA_BYTES) {
+      return { ok: false, error: 'Medium überschreitet das 25-MB-Limit.', status: response.status };
+    }
 
-  const sniffed = sniffMimeFromBytes(buffer);
-  const mimeType = sniffed ?? guessMimeFromUrl(url, response.headers.get('content-type'));
-  const base64 = arrayBufferToBase64(buffer);
-  return {
-    ok: true,
-    dataUrl: `data:${mimeType};base64,${base64}`,
-    mimeType,
-    status: response.status,
-  };
+    const sniffed = sniffMimeFromBytes(buffer);
+    const mimeType = sniffed ?? guessMimeFromUrl(url, response.headers.get('content-type'));
+    const base64 = arrayBufferToBase64(buffer);
+    return {
+      ok: true,
+      dataUrl: `data:${mimeType};base64,${base64}`,
+      mimeType,
+      status: response.status,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: timedOut
+        ? 'Zeitüberschreitung beim Laden des Mediums.'
+        : err instanceof Error
+          ? err.message
+          : 'Medium konnte nicht geladen werden.',
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 // ============================================================================
@@ -161,34 +199,97 @@ interface AcquiredToken {
   mode: 'chrome' | 'web';
 }
 
+interface DriveSyncOptions {
+  interactive: boolean;
+  connectMode?: boolean;
+  customClientIdOverride?: string;
+}
+
+interface QueuedSyncDeferred {
+  promise: Promise<BackgroundDriveSyncResponse>;
+  resolve: (res: BackgroundDriveSyncResponse) => void;
+}
+
 let cachedWebAuthToken: CachedWebAuthToken | null = null;
 let lastChromeAuthToken: string | null = null;
 let syncInFlight: Promise<BackgroundDriveSyncResponse> | null = null;
-let queuedSyncRequested = false;
+let activeSyncInteractive = false;
+let queuedSyncOptions: DriveSyncOptions | null = null;
+let queuedSyncDeferred: QueuedSyncDeferred | null = null;
 let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let disconnectGeneration = 0;
 let isApplyingRemoteWrite = false;
 let suppressStorageEventsUntil = 0;
 let lastAppliedFingerprint: string | null = null;
 
+function mergeQueuedSyncOptions(
+  existing: DriveSyncOptions | null,
+  incoming: DriveSyncOptions
+): DriveSyncOptions {
+  return {
+    interactive: Boolean(existing?.interactive || incoming.interactive),
+    connectMode: Boolean(existing?.connectMode || incoming.connectMode),
+    customClientIdOverride:
+      incoming.customClientIdOverride !== undefined
+        ? incoming.customClientIdOverride
+        : existing?.customClientIdOverride,
+  };
+}
+
+function hasQueuedSync(): boolean {
+  return queuedSyncOptions !== null;
+}
+
 function buildDataFingerprint(
   conversations: Conversation[],
   tombstones: ConversationTombstones
 ): string {
   const convSummary = conversations
-    .map((c) => [
-      c.id,
-      c.updatedAt,
-      c.title,
-      Boolean(c.pinned),
-      c.activeNodeId,
-      Object.keys(c.nodes || {}).length,
-      c.notes?.blocks?.length ?? 0,
-      c.notes?.highlights?.length ?? 0,
-    ])
+    .map((c) => {
+      const nodes = c.nodes || {};
+      const nodeGeminiChatIds = Object.values(nodes)
+        .map((n) => n.geminiChatId || '')
+        .filter(Boolean)
+        .sort();
+      const linkedChatIds = Array.isArray(c.linkedGeminiChatIds)
+        ? [...c.linkedGeminiChatIds].sort()
+        : [];
+      const deletedNodeEntries = c.deletedNodeIds
+        ? Object.entries(c.deletedNodeIds).sort(([a], [b]) => a.localeCompare(b))
+        : [];
+      return [
+        c.id,
+        c.updatedAt,
+        c.title,
+        Boolean(c.pinned),
+        c.activeNodeId,
+        Object.keys(nodes).length,
+        c.rootGeminiChatId ?? null,
+        linkedChatIds,
+        nodeGeminiChatIds,
+        deletedNodeEntries,
+        c.notes?.blocks?.length ?? 0,
+        c.notes?.highlights?.length ?? 0,
+      ];
+    })
     .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
   const tombSummary = Object.entries(tombstones).sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify({ c: convSummary, t: tombSummary });
+}
+
+function isAuthInteractionError(message?: string): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('interaction_required') ||
+    lower.includes('login_required') ||
+    lower.includes('consent_required') ||
+    lower.includes('account_selection_required') ||
+    lower.includes('user interaction required') ||
+    lower.includes('401') ||
+    lower.includes('abgelaufen') ||
+    lower.includes('token')
+  );
 }
 
 function normalizeTombstones(raw: unknown): ConversationTombstones {
@@ -236,7 +337,7 @@ function broadcastDriveSyncUpdate(
       for (const tab of tabs) {
         if (typeof tab.id === 'number') {
           try {
-            tabsApi.sendMessage!(tab.id, message, () => {
+            tabsApi.sendMessage!(tab.id, message, { frameId: 0 }, () => {
               void chromeApi?.runtime?.lastError;
             });
           } catch {
@@ -257,9 +358,43 @@ function isGetAuthTokenUnsupportedError(err: unknown): boolean {
   );
 }
 
+async function loadCachedWebAuthToken(clientId: string): Promise<CachedWebAuthToken | null> {
+  if (
+    cachedWebAuthToken &&
+    cachedWebAuthToken.clientId === clientId &&
+    Date.now() < cachedWebAuthToken.expiresAt
+  ) {
+    return cachedWebAuthToken;
+  }
+  const stored = await storageGet<CachedWebAuthToken>(CHROME_STORAGE_KEYS.DRIVE_WEB_AUTH_TOKEN);
+  if (
+    stored &&
+    typeof stored.token === 'string' &&
+    stored.token &&
+    stored.clientId === clientId &&
+    typeof stored.expiresAt === 'number' &&
+    Date.now() < stored.expiresAt
+  ) {
+    cachedWebAuthToken = stored;
+    return stored;
+  }
+  return null;
+}
+
+async function saveCachedWebAuthToken(entry: CachedWebAuthToken): Promise<void> {
+  cachedWebAuthToken = entry;
+  await storageSet(CHROME_STORAGE_KEYS.DRIVE_WEB_AUTH_TOKEN, entry);
+}
+
+async function clearCachedWebAuthToken(): Promise<void> {
+  cachedWebAuthToken = null;
+  await storageRemove(CHROME_STORAGE_KEYS.DRIVE_WEB_AUTH_TOKEN);
+}
+
 async function acquireDriveAccessToken(options: {
   interactive: boolean;
   customClientId?: string;
+  loginHint?: string;
   forceRefresh?: boolean;
 }): Promise<AcquiredToken> {
   const customClientId = options.customClientId?.trim();
@@ -271,24 +406,23 @@ async function acquireDriveAccessToken(options: {
         'Ungültige OAuth Client-ID. Bitte eine echte Google Cloud OAuth Client-ID eingeben (siehe DRIVE_SYNC_SETUP.md).'
       );
     }
-    if (
-      !options.forceRefresh &&
-      cachedWebAuthToken &&
-      cachedWebAuthToken.clientId === customClientId &&
-      Date.now() < cachedWebAuthToken.expiresAt
-    ) {
-      return { token: cachedWebAuthToken.token, mode: 'web' };
+    if (!options.forceRefresh) {
+      const cached = await loadCachedWebAuthToken(customClientId);
+      if (cached) {
+        return { token: cached.token, mode: 'web' };
+      }
     }
     const { token, expiresInSec } = await launchDriveWebAuthFlow(
       customClientId,
-      options.interactive
+      options.interactive,
+      options.loginHint
     );
     const ttlMs = Math.max(60, (expiresInSec ?? 3600) - 90) * 1000;
-    cachedWebAuthToken = {
+    await saveCachedWebAuthToken({
       token,
       clientId: customClientId,
       expiresAt: Date.now() + ttlMs,
-    };
+    });
     return { token, mode: 'web' };
   }
 
@@ -313,25 +447,24 @@ async function acquireDriveAccessToken(options: {
     }
   }
 
-  if (
-    !options.forceRefresh &&
-    cachedWebAuthToken &&
-    cachedWebAuthToken.clientId === manifestClientId &&
-    Date.now() < cachedWebAuthToken.expiresAt
-  ) {
-    return { token: cachedWebAuthToken.token, mode: 'web' };
+  if (!options.forceRefresh) {
+    const cached = await loadCachedWebAuthToken(manifestClientId!);
+    if (cached) {
+      return { token: cached.token, mode: 'web' };
+    }
   }
 
   const { token, expiresInSec } = await launchDriveWebAuthFlow(
     manifestClientId!,
-    options.interactive
+    options.interactive,
+    options.loginHint
   );
   const ttlMs = Math.max(60, (expiresInSec ?? 3600) - 90) * 1000;
-  cachedWebAuthToken = {
+  await saveCachedWebAuthToken({
     token,
     clientId: manifestClientId!,
     expiresAt: Date.now() + ttlMs,
-  };
+  });
   return { token, mode: 'web' };
 }
 
@@ -342,19 +475,18 @@ async function invalidateAcquiredToken(acquired: AcquiredToken): Promise<void> {
       lastChromeAuthToken = null;
     }
   } else {
-    if (cachedWebAuthToken?.token === acquired.token) {
-      cachedWebAuthToken = null;
-    }
+    await clearCachedWebAuthToken();
   }
 }
 
 async function withDriveAuthRetry<T>(
-  options: { interactive: boolean; customClientId?: string },
+  options: { interactive: boolean; customClientId?: string; loginHint?: string },
   fn: (accessToken: string) => Promise<T>
 ): Promise<T> {
   const first = await acquireDriveAccessToken({
     interactive: options.interactive,
     customClientId: options.customClientId,
+    loginHint: options.loginHint,
     forceRefresh: false,
   });
 
@@ -365,14 +497,28 @@ async function withDriveAuthRetry<T>(
       throw err;
     }
 
-    // 401 Unauthorized: invalidate cached token and retry ONCE silently
+    // 401 Unauthorized: invalidate cached token and retry ONCE (silently first, then interactively if allowed)
     await invalidateAcquiredToken(first);
     try {
-      const refreshed = await acquireDriveAccessToken({
-        interactive: false,
-        customClientId: options.customClientId,
-        forceRefresh: true,
-      });
+      let refreshed: AcquiredToken;
+      try {
+        refreshed = await acquireDriveAccessToken({
+          interactive: false,
+          customClientId: options.customClientId,
+          loginHint: options.loginHint,
+          forceRefresh: true,
+        });
+      } catch (silentErr) {
+        if (!options.interactive) {
+          throw silentErr;
+        }
+        refreshed = await acquireDriveAccessToken({
+          interactive: true,
+          customClientId: options.customClientId,
+          loginHint: options.loginHint,
+          forceRefresh: true,
+        });
+      }
       return await fn(refreshed.token);
     } catch (retryErr) {
       if (retryErr instanceof DriveAuthError) {
@@ -435,6 +581,7 @@ async function executeDriveSyncInternal(options: {
       {
         interactive: options.interactive,
         customClientId: effectiveCustomClientId,
+        loginHint: prevState.connectedEmail,
       },
       async (accessToken) => {
         const fetchedProfile =
@@ -442,12 +589,15 @@ async function executeDriveSyncInternal(options: {
             ? await fetchGoogleUserProfile(accessToken)
             : null;
 
-        const [rawConversations, rawTombstones] = await Promise.all([
-          storageGet<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
-          storageGet<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+        const [convsRes, tombsRes] = await Promise.all([
+          storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+          storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
         ]);
-        const localConversations = Array.isArray(rawConversations) ? rawConversations : [];
-        const localTombstones = normalizeTombstones(rawTombstones);
+        if (!convsRes.ok || !tombsRes.ok) {
+          throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
+        }
+        const localConversations = Array.isArray(convsRes.value) ? convsRes.value : [];
+        const localTombstones = normalizeTombstones(tombsRes.value);
         initialFingerprint = buildDataFingerprint(localConversations, localTombstones);
 
         const syncRes = await syncWithGoogleDrive({
@@ -472,12 +622,15 @@ async function executeDriveSyncInternal(options: {
     }
 
     // Re-read current local storage right before applying so concurrent local edits are never lost
-    const [latestRawConvs, latestRawTombs] = await Promise.all([
-      storageGet<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
-      storageGet<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+    const [latestConvsRes, latestTombsRes] = await Promise.all([
+      storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+      storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
     ]);
-    const latestConvs = Array.isArray(latestRawConvs) ? latestRawConvs : [];
-    const latestTombs = normalizeTombstones(latestRawTombs);
+    if (!latestConvsRes.ok || !latestTombsRes.ok) {
+      throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
+    }
+    const latestConvs = Array.isArray(latestConvsRes.value) ? latestConvsRes.value : [];
+    const latestTombs = normalizeTombstones(latestTombsRes.value);
 
     const beforeFingerprint = buildDataFingerprint(latestConvs, latestTombs);
     let finalConversations = result.conversations;
@@ -492,7 +645,7 @@ async function executeDriveSyncInternal(options: {
       const syncedById = new Map(result.conversations.map((c) => [c.id, c]));
       const latestById = new Map(latestConvs.map((c) => [c.id, c]));
       const allIds = new Set([...syncedById.keys(), ...latestById.keys()]);
-      const mergedConvs: Conversation[] = [];
+      let mergedConvs: Conversation[] = [];
       for (const id of allIds) {
         const synced = syncedById.get(id);
         const latest = latestById.get(id);
@@ -504,10 +657,24 @@ async function executeDriveSyncInternal(options: {
         }
         mergedConvs.push(candidate);
       }
+      const preReconcileUpdatedAt = new Map(mergedConvs.map((c) => [c.id, c.updatedAt]));
+      const reconciled = reconcileDuplicateGeminiConversations(mergedConvs);
+      if (reconciled.changed) {
+        const reconciledAt = Date.now();
+        for (const removedId of reconciled.removedConversationIds) {
+          const removedUpdatedAt = preReconcileUpdatedAt.get(removedId) ?? 0;
+          mergedTombs[removedId] = Math.max(
+            mergedTombs[removedId] ?? 0,
+            reconciledAt,
+            removedUpdatedAt + 1
+          );
+        }
+        mergedConvs = reconciled.conversations;
+      }
       mergedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
       finalConversations = mergedConvs;
       finalTombstones = mergedTombs;
-      queuedSyncRequested = true;
+      queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
     }
 
     const afterFingerprint = buildDataFingerprint(finalConversations, finalTombstones);
@@ -541,7 +708,7 @@ async function executeDriveSyncInternal(options: {
       connectedDisplayName,
       lastSyncedAt: result.syncedAt,
       lastError: undefined,
-      pendingChanges: false,
+      pendingChanges: hasQueuedSync(),
       customClientId: effectiveCustomClientId,
     };
 
@@ -585,23 +752,46 @@ async function executeDriveSyncInternal(options: {
   }
 }
 
-function runDriveSync(options: {
-  interactive: boolean;
-  connectMode?: boolean;
-  customClientIdOverride?: string;
-}): Promise<BackgroundDriveSyncResponse> {
+function runDriveSync(options: DriveSyncOptions): Promise<BackgroundDriveSyncResponse> {
   if (syncInFlight) {
-    // Queue a single follow-up sync when the active one finishes
-    queuedSyncRequested = true;
+    // Queue a single follow-up sync when the active one finishes, preserving higher-priority options
+    queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, options);
+    if (options.connectMode || (options.interactive && !activeSyncInteractive)) {
+      if (!queuedSyncDeferred) {
+        let resolveDeferred!: (res: BackgroundDriveSyncResponse) => void;
+        const deferredPromise = new Promise<BackgroundDriveSyncResponse>((resolve) => {
+          resolveDeferred = resolve;
+        });
+        queuedSyncDeferred = { promise: deferredPromise, resolve: resolveDeferred };
+      }
+      return queuedSyncDeferred.promise;
+    }
     return syncInFlight;
   }
 
   const myGeneration = disconnectGeneration;
+  activeSyncInteractive = options.interactive;
   const promise = executeDriveSyncInternal(options).finally(() => {
     syncInFlight = null;
-    if (queuedSyncRequested && disconnectGeneration === myGeneration) {
-      queuedSyncRequested = false;
-      void runDriveSync({ interactive: false });
+    activeSyncInteractive = false;
+    const nextOptions = queuedSyncOptions;
+    const deferred = queuedSyncDeferred;
+    queuedSyncOptions = null;
+    queuedSyncDeferred = null;
+
+    if (nextOptions && disconnectGeneration === myGeneration) {
+      const followUp = runDriveSync(nextOptions);
+      if (deferred) {
+        void followUp.then(deferred.resolve);
+      }
+    } else if (deferred) {
+      void loadSyncState().then((currentState) => {
+        deferred.resolve({
+          ok: false,
+          state: currentState,
+          error: 'Verbindung wurde getrennt.',
+        });
+      });
     }
   });
 
@@ -611,7 +801,9 @@ function runDriveSync(options: {
 
 async function handleDriveSyncDisconnect(): Promise<BackgroundDriveSyncResponse> {
   disconnectGeneration += 1;
-  queuedSyncRequested = false;
+  queuedSyncOptions = null;
+  const pendingDeferred = queuedSyncDeferred;
+  queuedSyncDeferred = null;
   if (autoSyncTimer !== null) {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = null;
@@ -622,8 +814,18 @@ async function handleDriveSyncDisconnect(): Promise<BackgroundDriveSyncResponse>
     const tokenToRemove = lastChromeAuthToken;
     lastChromeAuthToken = null;
     await removeDriveAuthToken(tokenToRemove);
+  } else if (chromeApi?.identity?.getAuthToken) {
+    // MV3 SW may have restarted since last sync; best-effort lookup & revoke of Chrome's cached token
+    try {
+      const cachedToken = await getDriveAuthToken(false);
+      if (cachedToken) {
+        await removeDriveAuthToken(cachedToken);
+      }
+    } catch {
+      // No cached Chrome identity token or unsupported browser
+    }
   }
-  cachedWebAuthToken = null;
+  await clearCachedWebAuthToken();
 
   const disconnectedState: DriveSyncState = {
     status: 'disconnected',
@@ -632,10 +834,18 @@ async function handleDriveSyncDisconnect(): Promise<BackgroundDriveSyncResponse>
   await saveSyncState(disconnectedState);
   broadcastDriveSyncUpdate({ state: disconnectedState });
 
-  return {
+  const response: BackgroundDriveSyncResponse = {
     ok: true,
     state: disconnectedState,
   };
+  if (pendingDeferred) {
+    pendingDeferred.resolve({
+      ok: false,
+      state: disconnectedState,
+      error: 'Verbindung wurde getrennt.',
+    });
+  }
+  return response;
 }
 
 function scheduleAutoDriveSync(): void {
@@ -661,6 +871,12 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
 
   if (isApplyingRemoteWrite) return;
 
+  // If a sync is already in flight, queue a follow-up instead of racing on saveSyncState
+  if (syncInFlight) {
+    queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
+    return;
+  }
+
   void (async () => {
     const state = await loadSyncState();
     if (state.status === 'disconnected') return;
@@ -679,27 +895,61 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
       }
     }
 
+    // Re-check after awaits so we never clobber DRIVE_SYNC_STATE written by a concurrent sync
+    if (isApplyingRemoteWrite) return;
+    if (syncInFlight) {
+      queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
+      return;
+    }
+
+    const freshState = await loadSyncState();
+    if (freshState.status === 'disconnected' || syncInFlight) return;
+
+    if (!freshState.pendingChanges) {
+      const pendingState: DriveSyncState = { ...freshState, pendingChanges: true };
+      await saveSyncState(pendingState);
+      broadcastDriveSyncUpdate({ state: pendingState });
+    }
+
+    // Do not loop failing non-interactive auto-syncs when auth requires user interaction;
+    // keep pendingChanges: true so the next manual sync or reconnect flushes local edits.
+    if (freshState.status === 'error' && isAuthInteractionError(freshState.lastError)) {
+      return;
+    }
+
     scheduleAutoDriveSync();
   })();
 });
 
 chromeApi?.action?.onClicked?.addListener((tab) => {
   const url = tab.url ?? '';
-  if (tab.id !== undefined && url.startsWith('https://gemini.google.com')) {
-    chromeApi.tabs?.sendMessage?.(tab.id, { type: 'FOLIO_TOGGLE_OVERLAY' });
+  let isGeminiTab = false;
+  try {
+    isGeminiTab = Boolean(url) && new URL(url).origin === 'https://gemini.google.com';
+  } catch {
+    isGeminiTab = false;
+  }
+  if (tab.id !== undefined && isGeminiTab) {
+    try {
+      const toggleMsg: BackgroundToggleOverlayMessage = { type: 'FOLIO_TOGGLE_OVERLAY' };
+      chromeApi.tabs?.sendMessage?.(tab.id, toggleMsg, { frameId: 0 }, () => {
+        try {
+          void chromeApi?.runtime?.lastError;
+        } catch {
+          // Ignore
+        }
+      });
+    } catch {
+      // Ignore stale tab
+    }
   } else {
-    chromeApi.tabs?.create?.({ url: 'https://gemini.google.com/app' });
+    try {
+      chromeApi.tabs?.create?.({ url: 'https://gemini.google.com/app' });
+    } catch {
+      // Ignore
+    }
   }
 });
-
-interface ScfCapturedHtmlMessage {
-  type: 'FOLIO_SCF_HTML_CAPTURED';
-  scfOrigin: string;
-  frameUrl?: string;
-  html: string;
-  title?: string;
-  source?: string;
-}
 
 interface ChromeScriptingApi {
   executeScript?: <T = unknown>(injection: {
@@ -727,6 +977,20 @@ async function inlineCaptureScfFrame(): Promise<{
 } | null> {
   if (window === window.top) return null;
 
+  // Never capture frames nested inside Folio's own chrome-extension:// overlay or sandboxed cards
+  try {
+    const ancestors = window.location.ancestorOrigins;
+    if (ancestors && ancestors.length > 0) {
+      for (let i = 0; i < ancestors.length; i++) {
+        if (/^chrome-extension:/i.test(ancestors[i])) {
+          return null;
+        }
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
   let scfOrigin = '';
   try {
     if (
@@ -737,12 +1001,70 @@ async function inlineCaptureScfFrame(): Promise<{
     } else {
       const cleaned = window.location.href.replace(/^blob:/i, '');
       const parsed = new URL(cleaned);
-      if (/\.usercontent\.goog$/i.test(parsed.hostname)) {
+      if (parsed.protocol === 'https:' && /\.usercontent\.goog$/i.test(parsed.hostname)) {
         scfOrigin = parsed.origin.toLowerCase();
       }
     }
   } catch {
-    return null;
+    // Ignore and try referrer / ancestorOrigins fallback below
+  }
+  if (!scfOrigin) {
+    try {
+      const ref = (document.referrer ?? '').trim();
+      if (ref) {
+        const refParsed = new URL(ref);
+        if (refParsed.protocol === 'https:' && /\.usercontent\.goog$/i.test(refParsed.hostname)) {
+          scfOrigin = refParsed.origin.toLowerCase();
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  const hrefLower = (window.location.href || '').toLowerCase();
+  const isVirtualDocUrl =
+    hrefLower === 'about:srcdoc' ||
+    hrefLower === 'about:blank' ||
+    hrefLower.startsWith('blob:') ||
+    hrefLower.startsWith('data:');
+  if (!scfOrigin && isVirtualDocUrl) {
+    let isGeminiContext = false;
+    try {
+      const ancestors = window.location.ancestorOrigins;
+      if (ancestors && ancestors.length > 0) {
+        for (let i = 0; i < ancestors.length; i++) {
+          const orig = ancestors[i];
+          if (/^https:\/\/[^/]+\.usercontent\.goog$/i.test(orig)) {
+            scfOrigin = orig.toLowerCase();
+            break;
+          }
+          if (/^https:\/\/gemini\.google\.com$/i.test(orig)) {
+            isGeminiContext = true;
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    if (!scfOrigin && !isGeminiContext) {
+      try {
+        const ref = (document.referrer ?? '').trim();
+        if (ref && new URL(ref).origin === 'https://gemini.google.com') {
+          isGeminiContext = true;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    if (!scfOrigin && isGeminiContext) {
+      const slug = (document.title || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      scfOrigin = `srcdoc:${slug || 'gemini-preview'}`;
+    }
   }
   if (!scfOrigin) return null;
 
@@ -843,7 +1165,7 @@ async function requestScfCaptureForTab(tabId: number): Promise<number> {
       const captured = item?.result;
       if (!captured?.scfOrigin || !captured?.html) continue;
       capturedCount += 1;
-      const relayMsg: ScfCapturedHtmlMessage = {
+      const relayMsg: BackgroundScfHtmlCapturedMessage = {
         type: 'FOLIO_SCF_HTML_CAPTURED',
         scfOrigin: captured.scfOrigin,
         frameUrl: captured.frameUrl,
@@ -852,7 +1174,7 @@ async function requestScfCaptureForTab(tabId: number): Promise<number> {
         source: captured.source,
       };
       try {
-        chromeApi?.tabs?.sendMessage?.(tabId, relayMsg, () => {
+        chromeApi?.tabs?.sendMessage?.(tabId, relayMsg, { frameId: 0 }, () => {
           void chromeApi?.runtime?.lastError;
         });
       } catch {
@@ -869,14 +1191,22 @@ async function requestScfCaptureForTab(tabId: number): Promise<number> {
 chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
   const msg = rawMsg as
     | (
-        | { type?: 'FOLIO_FETCH_MEDIA'; url?: string }
-        | { type?: 'FOLIO_REQUEST_SCF_CAPTURE' }
-        | ScfCapturedHtmlMessage
+        | Partial<BackgroundFetchMediaRequest>
+        | Partial<BackgroundRequestScfCaptureMessage>
+        | BackgroundScfHtmlCapturedMessage
         | BackgroundDriveSyncRequest
       )
     | null;
 
   if (!msg || typeof msg !== 'object') return undefined;
+
+  const safeRespond = (payload: unknown) => {
+    try {
+      sendResponse(payload);
+    } catch {
+      // Tab or message channel closed before async response finished
+    }
+  };
 
   if (msg.type === 'FOLIO_SCF_HTML_CAPTURED' && typeof msg.html === 'string' && typeof msg.scfOrigin === 'string') {
     const tabId = (sender as { tab?: { id?: number } } | undefined)?.tab?.id;
@@ -891,7 +1221,8 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
             html: msg.html,
             title: msg.title,
             source: msg.source,
-          } satisfies ScfCapturedHtmlMessage,
+          } satisfies BackgroundScfHtmlCapturedMessage,
+          { frameId: 0 },
           () => {
             void chromeApi?.runtime?.lastError;
           }
@@ -900,27 +1231,27 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
         // Ignore if top frame content script is not mounted
       }
     }
-    sendResponse({ ok: true });
+    safeRespond({ ok: true });
     return false;
   }
 
   if (msg.type === 'FOLIO_REQUEST_SCF_CAPTURE') {
     const tabId = (sender as { tab?: { id?: number } } | undefined)?.tab?.id;
     if (typeof tabId !== 'number') {
-      sendResponse({ ok: false, capturedCount: 0 });
+      safeRespond({ ok: false, capturedCount: 0 });
       return false;
     }
     void requestScfCaptureForTab(tabId)
-      .then((capturedCount) => sendResponse({ ok: true, capturedCount }))
-      .catch(() => sendResponse({ ok: false, capturedCount: 0 }));
+      .then((capturedCount) => safeRespond({ ok: true, capturedCount }))
+      .catch(() => safeRespond({ ok: false, capturedCount: 0 }));
     return true;
   }
 
   if (msg.type === 'FOLIO_FETCH_MEDIA' && typeof msg.url === 'string') {
     void fetchMediaAsDataUrl(msg.url)
-      .then((result) => sendResponse(result))
+      .then((result) => safeRespond(result))
       .catch((err) =>
-        sendResponse({
+        safeRespond({
           ok: false,
           error: err instanceof Error ? err.message : 'Medienabruf fehlgeschlagen',
         })
@@ -930,9 +1261,9 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
 
   if (msg.type === 'DRIVE_SYNC_GET_STATUS') {
     void loadSyncState()
-      .then((state) => sendResponse({ ok: true, state } satisfies BackgroundDriveSyncResponse))
+      .then((state) => safeRespond({ ok: true, state } satisfies BackgroundDriveSyncResponse))
       .catch((err) =>
-        sendResponse({
+        safeRespond({
           ok: false,
           state: DEFAULT_DRIVE_SYNC_STATE,
           error: formatSyncError(err),
@@ -947,9 +1278,9 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
       connectMode: true,
       customClientIdOverride: msg.customClientId,
     })
-      .then((res) => sendResponse(res))
+      .then((res) => safeRespond(res))
       .catch((err) =>
-        sendResponse({
+        safeRespond({
           ok: false,
           state: { ...DEFAULT_DRIVE_SYNC_STATE, lastError: formatSyncError(err) },
           error: formatSyncError(err),
@@ -960,9 +1291,9 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
 
   if (msg.type === 'DRIVE_SYNC_DISCONNECT') {
     void handleDriveSyncDisconnect()
-      .then((res) => sendResponse(res))
+      .then((res) => safeRespond(res))
       .catch((err) =>
-        sendResponse({
+        safeRespond({
           ok: false,
           state: { ...DEFAULT_DRIVE_SYNC_STATE, lastError: formatSyncError(err) },
           error: formatSyncError(err),
@@ -976,9 +1307,9 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
       interactive: Boolean(msg.interactive),
       connectMode: false,
     })
-      .then((res) => sendResponse(res))
+      .then((res) => safeRespond(res))
       .catch((err) =>
-        sendResponse({
+        safeRespond({
           ok: false,
           state: { status: 'error', lastError: formatSyncError(err) },
           error: formatSyncError(err),

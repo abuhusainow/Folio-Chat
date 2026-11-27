@@ -18,6 +18,8 @@ import {
 import { getChromeApi, storageGet, storageRemove, storageSet } from './chromeApi';
 import {
   captureLiveImageBySrc,
+  clearCapturedHtmlInMainWorld,
+  clearCapturedScfHtmlCache,
   clickGeminiFeedbackOnTurn,
   clickGeminiFollowUpChip,
   clickGeminiRegenerateTurn,
@@ -72,8 +74,20 @@ let overlayOpen = false;
 let iframeReady = false;
 let pendingMessagesForIframe: ContentToFolioMessage[] = [];
 let cancelActiveObserver: (() => void) | null = null;
+let activeStreamSeq = 0;
+let isHydratingMiniApps = false;
 let cachedConversations: Conversation[] = [];
 let deleteQueueChain: Promise<void> = Promise.resolve();
+
+function cancelCurrentStream(): number {
+  activeStreamSeq += 1;
+  if (cancelActiveObserver) {
+    const cancel = cancelActiveObserver;
+    cancelActiveObserver = null;
+    cancel();
+  }
+  return activeStreamSeq;
+}
 
 interface SavedIframeInlineStyle {
   left: string;
@@ -212,16 +226,20 @@ function releaseAllElevatedPortals(): void {
 
 function notifyPortalStatus(portalId: string, attached: boolean): void {
   const iframe = getIframe();
-  if (!iframe?.contentWindow || !iframeReady) return;
-  iframe.contentWindow.postMessage(
-    {
-      source: 'folio-portal-host',
-      type: 'FOLIO_PORTAL_STATUS',
-      portalId,
-      attached,
-    },
-    extensionOrigin || '*'
-  );
+  if (!iframe?.contentWindow || !iframeReady || !extensionOrigin) return;
+  try {
+    iframe.contentWindow.postMessage(
+      {
+        source: 'folio-portal-host',
+        type: 'FOLIO_PORTAL_STATUS',
+        portalId,
+        attached,
+      },
+      extensionOrigin
+    );
+  } catch {
+    // Ignore detached iframe or invalidated target origin
+  }
 }
 
 function updatePortalLayerVisibility(): void {
@@ -250,6 +268,13 @@ function syncNativePortal(
     { width: window.innerWidth, height: window.innerHeight },
     overlayOffset
   );
+
+  for (const [id, entry] of elevatedPortals) {
+    if (!entry.iframeEl.isConnected) {
+      releaseElevatedEntry(entry);
+      elevatedPortals.delete(id);
+    }
+  }
 
   const existing = elevatedPortals.get(msg.portalId);
   if (!overlayOpen || !geom.visible) {
@@ -392,10 +417,25 @@ function removeNativePortal(portalId: string): void {
 }
 
 const chromeApi = getChromeApi();
-const extensionOrigin = (() => {
-  const url = chromeApi?.runtime?.getURL?.('index.html') ?? '';
+function isExtensionContextValid(): boolean {
   try {
-    return new URL(url).origin;
+    return Boolean(getChromeApi()?.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+function safeGetExtensionUrl(path: string): string {
+  try {
+    return chromeApi?.runtime?.getURL?.(path) ?? '';
+  } catch {
+    return '';
+  }
+}
+const extensionOrigin = (() => {
+  const url = safeGetExtensionUrl('index.html');
+  try {
+    const origin = new URL(url).origin;
+    return origin && origin !== 'null' ? origin : '';
   } catch {
     return '';
   }
@@ -405,28 +445,70 @@ function getIframe(): HTMLIFrameElement | null {
   return document.getElementById(IFRAME_ID) as HTMLIFrameElement | null;
 }
 
+const MAX_PENDING_IFRAME_MESSAGES = 50;
+
+function enqueuePendingMessage(msg: ContentToFolioMessage): void {
+  const isCoalesceable =
+    msg.type === 'GEMINI_CONTEXT_SYNC' ||
+    msg.type === 'GEMINI_UI_STATE' ||
+    (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && !msg.requestId);
+
+  if (isCoalesceable) {
+    const existingIdx = pendingMessagesForIframe.findIndex((queued) =>
+      msg.type === 'DRIVE_SYNC_STATE_UPDATED'
+        ? queued.type === 'DRIVE_SYNC_STATE_UPDATED' && !queued.requestId
+        : queued.type === msg.type
+    );
+    if (existingIdx !== -1) {
+      pendingMessagesForIframe[existingIdx] = msg;
+      return;
+    }
+  }
+
+  if (pendingMessagesForIframe.length >= MAX_PENDING_IFRAME_MESSAGES) {
+    pendingMessagesForIframe.shift();
+  }
+  pendingMessagesForIframe.push(msg);
+}
+
 function sendToFolioUI(msg: ContentToFolioMessage): void {
+  if (!extensionOrigin) return;
   const iframe = getIframe();
   if (!iframe?.contentWindow || !iframeReady) {
-    pendingMessagesForIframe.push(msg);
+    enqueuePendingMessage(msg);
     return;
   }
-  iframe.contentWindow.postMessage(msg, extensionOrigin || '*');
+  try {
+    iframe.contentWindow.postMessage(msg, extensionOrigin);
+  } catch {
+    // Ignore detached iframe, DataCloneError, or invalidated target origin
+  }
 }
 
 function flushPendingMessages(): void {
+  if (!extensionOrigin) return;
   const iframe = getIframe();
   if (!iframe?.contentWindow || !iframeReady) return;
   const queued = pendingMessagesForIframe;
   pendingMessagesForIframe = [];
   for (const msg of queued) {
-    iframe.contentWindow.postMessage(msg, extensionOrigin || '*');
+    try {
+      iframe.contentWindow.postMessage(msg, extensionOrigin);
+    } catch {
+      // Ignore detached iframe or invalidated target origin
+    }
   }
 }
 
-function ensureOverlayMounted(): HTMLDivElement {
+function ensureOverlayMounted(): HTMLDivElement | null {
   let container = document.getElementById(OVERLAY_ID) as HTMLDivElement | null;
   if (container) return container;
+
+  const iframeUrl = safeGetExtensionUrl('index.html?extension=1');
+  if (!iframeUrl || iframeUrl.startsWith('chrome-extension://invalid/')) {
+    return null;
+  }
+  if (!document.documentElement) return null;
 
   container = document.createElement('div');
   container.id = OVERLAY_ID;
@@ -435,7 +517,7 @@ function ensureOverlayMounted(): HTMLDivElement {
   const iframe = document.createElement('iframe');
   iframe.id = IFRAME_ID;
   iframe.className = 'folio-overlay-iframe';
-  iframe.src = chromeApi?.runtime?.getURL?.('index.html?extension=1') ?? '';
+  iframe.src = iframeUrl;
   iframe.allow = 'clipboard-read; clipboard-write';
   iframe.setAttribute('title', 'Folio Chat Workspace');
 
@@ -444,43 +526,95 @@ function ensureOverlayMounted(): HTMLDivElement {
   return container;
 }
 
-function requestScfFrameCapture(): void {
-  try {
-    chromeApi?.runtime?.sendMessage?.({ type: 'FOLIO_REQUEST_SCF_CAPTURE' }, () => {
-      void chromeApi?.runtime?.lastError;
-    });
-  } catch {
-    // Ignore extension context errors
-  }
+function requestScfFrameCapture(timeoutMs = 700): Promise<number> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (count: number) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(count);
+    };
+    const timer = window.setTimeout(() => finish(0), timeoutMs);
+    try {
+      if (!chromeApi?.runtime?.sendMessage) {
+        finish(0);
+        return;
+      }
+      chromeApi.runtime.sendMessage(
+        { type: 'FOLIO_REQUEST_SCF_CAPTURE' },
+        (rawResp: unknown) => {
+          try {
+            void chromeApi?.runtime?.lastError;
+          } catch {
+            // Extension context invalidated
+          }
+          const resp = rawResp as { ok?: boolean; capturedCount?: number } | undefined;
+          finish(typeof resp?.capturedCount === 'number' ? resp.capturedCount : 0);
+        }
+      );
+    } catch {
+      finish(0);
+    }
+  });
 }
 
 let scfSyncDebounceTimer: number | null = null;
 function scheduleScfCapturedSync(): void {
   if (scfSyncDebounceTimer !== null) return;
   scfSyncDebounceTimer = window.setTimeout(() => {
-    scfSyncDebounceTimer = null;
-    if (!cancelActiveObserver) {
-      syncScrapedChatWithMiniAppHydration(false);
+    try {
+      scfSyncDebounceTimer = null;
+      if (!cancelActiveObserver) {
+        syncScrapedChatWithMiniAppHydration(false);
+      }
+    } catch {
+      // Ignore transient DOM or invalidated extension context errors
     }
   }, 120);
 }
 
 function syncScrapedChatWithMiniAppHydration(force = false): void {
-  if (force) {
-    requestScfFrameCapture();
+  let scraped: ReturnType<typeof scrapeCurrentGeminiChat>;
+  try {
+    resetScfCacheIfChatChanged();
+    scraped = scrapeCurrentGeminiChat();
+    sendToFolioUI({
+      source: 'folio-content',
+      type: 'GEMINI_CONTEXT_SYNC',
+      chat: scraped,
+    });
+  } catch {
+    return;
   }
-  const scraped = scrapeCurrentGeminiChat();
-  sendToFolioUI({
-    source: 'folio-content',
-    type: 'GEMINI_CONTEXT_SYNC',
-    chat: scraped,
-  });
 
-  // Asynchronously extract HTML source from cross-origin <mini-app> / Canvas panels AND persist blob: AI images/GIFs
-  void Promise.all([hydrateMiniAppCodesInDocument({ force }), hydrateBlobMediaInDocument()]).then(
-    ([hydratedApps, hydratedBlobs]) => {
+  // Asynchronously capture SCF subframes (awaiting background executeScript when forced),
+  // extract HTML source from cross-origin <mini-app> / Canvas panels, AND persist blob: AI images/GIFs
+  if (isHydratingMiniApps) return;
+  const startChatId = scraped.chatId;
+  isHydratingMiniApps = true;
+  void (async () => {
+    try {
+      if (force) {
+        const capturedCount = await requestScfFrameCapture(700);
+        if (capturedCount > 0) {
+          await new Promise((r) => window.setTimeout(r, 40));
+        }
+      }
+      if (cancelActiveObserver) return;
+      const [hydratedApps, hydratedBlobs] = await Promise.all([
+        hydrateMiniAppCodesInDocument({ force }),
+        hydrateBlobMediaInDocument(),
+      ]);
+      if (cancelActiveObserver) return;
       const refreshed = scrapeCurrentGeminiChat();
-      if (!refreshed.chatId || refreshed.messages.length === 0) return;
+      if (
+        !refreshed.chatId ||
+        (startChatId && refreshed.chatId !== startChatId) ||
+        refreshed.messages.length === 0
+      ) {
+        return;
+      }
       const upgradedApp = refreshed.messages.some(
         (m, i) => m.content !== scraped.messages[i]?.content
       );
@@ -491,13 +625,21 @@ function syncScrapedChatWithMiniAppHydration(force = false): void {
           chat: refreshed,
         });
       }
+    } catch {
+      // Ignore transient DOM or invalidated extension context errors during async hydration
+    } finally {
+      isHydratingMiniApps = false;
     }
-  );
+  })();
 }
 
 function setOverlayOpen(nextOpen: boolean, syncAfterOpen = true): void {
   overlayOpen = nextOpen;
   const container = ensureOverlayMounted();
+  if (!container) {
+    overlayOpen = false;
+    return;
+  }
   const btn = document.getElementById(BUTTON_ID);
 
   if (nextOpen) {
@@ -529,22 +671,57 @@ function createFolioButton(): HTMLButtonElement {
   btn.setAttribute('aria-label', 'Folio Chat öffnen');
   btn.title = 'Folio Chat öffnen';
 
-  btn.innerHTML = `
-    <span class="folio-btn-icon" aria-hidden="true">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="6" y1="3" x2="6" y2="15"></line>
-        <circle cx="18" cy="6" r="3"></circle>
-        <circle cx="6" cy="18" r="3"></circle>
-        <path d="M18 9a9 9 0 0 1-9 9"></path>
-      </svg>
-    </span>
-    <span class="folio-btn-label">Folio Chat</span>
-  `;
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const iconSpan = document.createElement('span');
+  iconSpan.className = 'folio-btn-icon';
+  iconSpan.setAttribute('aria-hidden', 'true');
+
+  const svg = document.createElementNS(svgNs, 'svg');
+  svg.setAttribute('width', '18');
+  svg.setAttribute('height', '18');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+
+  const line = document.createElementNS(svgNs, 'line');
+  line.setAttribute('x1', '6');
+  line.setAttribute('y1', '3');
+  line.setAttribute('x2', '6');
+  line.setAttribute('y2', '15');
+
+  const circle1 = document.createElementNS(svgNs, 'circle');
+  circle1.setAttribute('cx', '18');
+  circle1.setAttribute('cy', '6');
+  circle1.setAttribute('r', '3');
+
+  const circle2 = document.createElementNS(svgNs, 'circle');
+  circle2.setAttribute('cx', '6');
+  circle2.setAttribute('cy', '18');
+  circle2.setAttribute('r', '3');
+
+  const path = document.createElementNS(svgNs, 'path');
+  path.setAttribute('d', 'M18 9a9 9 0 0 1-9 9');
+
+  svg.append(line, circle1, circle2, path);
+  iconSpan.appendChild(svg);
+
+  const labelSpan = document.createElement('span');
+  labelSpan.className = 'folio-btn-label';
+  labelSpan.textContent = 'Folio Chat';
+
+  btn.append(iconSpan, labelSpan);
 
   btn.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setOverlayOpen(!overlayOpen, true);
+    try {
+      e.preventDefault();
+      e.stopPropagation();
+      setOverlayOpen(!overlayOpen, true);
+    } catch {
+      // Ignore transient DOM or invalidated context errors
+    }
   });
 
   return btn;
@@ -592,21 +769,27 @@ function findGeminiSidenavAnchor(): Element | null {
  * Updates the tooltip on the injected Gemini menu button (no count badge).
  */
 function updateButtonTrackingBadge(): void {
-  const btn = document.getElementById(BUTTON_ID);
-  if (!btn) return;
+  try {
+    const btn = document.getElementById(BUTTON_ID);
+    if (!btn) return;
 
-  const shortcutLabel = formatShortcut(activeShortcuts.toggleOverlay, contentIsWindows);
-  const currentChatId = extractGeminiChatId(window.location.href);
-  const matchedConv = currentChatId
-    ? cachedConversations.find((conv) =>
-        collectLinkedGeminiChatIds(conv).includes(currentChatId)
-      )
-    : undefined;
+    const shortcutLabel = formatShortcut(activeShortcuts.toggleOverlay, contentIsWindows);
+    const currentChatId = extractGeminiChatId(window.location.href);
+    const matchedConv = currentChatId
+      ? cachedConversations.find(
+          (conv) =>
+            Boolean(conv && typeof conv === 'object' && conv.nodes) &&
+            collectLinkedGeminiChatIds(conv).includes(currentChatId)
+        )
+      : undefined;
 
-  if (matchedConv) {
-    btn.title = `Folio Chat öffnen (${shortcutLabel}) — „${matchedConv.title}“`;
-  } else {
-    btn.title = `Folio Chat öffnen (${shortcutLabel})`;
+    if (matchedConv) {
+      btn.title = `Folio Chat öffnen (${shortcutLabel}) — „${matchedConv.title}“`;
+    } else {
+      btn.title = `Folio Chat öffnen (${shortcutLabel})`;
+    }
+  } catch {
+    // Ignore transient DOM or malformed storage entries
   }
 }
 
@@ -655,29 +838,46 @@ function attachSidenavObserver(btn: HTMLElement): void {
     btn.parentElement;
   if (!target) return;
   sidenavResizeObserver = new ResizeObserver(() => {
-    const liveBtn = document.getElementById(BUTTON_ID);
-    if (liveBtn) syncSidenavCollapsedState(liveBtn);
+    try {
+      if (!isExtensionContextValid()) {
+        sidenavResizeObserver?.disconnect();
+        sidenavResizeObserver = null;
+        return;
+      }
+      const liveBtn = document.getElementById(BUTTON_ID);
+      if (liveBtn) syncSidenavCollapsedState(liveBtn);
+    } catch {
+      // Ignore transient DOM or invalidated context errors
+    }
   });
   sidenavResizeObserver.observe(target);
 }
 
 async function loadCachedConversations(): Promise<void> {
-  const stored = await storageGet<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS);
-  if (Array.isArray(stored)) {
-    cachedConversations = stored;
-    updateButtonTrackingBadge();
+  try {
+    const stored = await storageGet<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS);
+    if (Array.isArray(stored)) {
+      cachedConversations = stored;
+      updateButtonTrackingBadge();
+    }
+  } catch {
+    // Ignore storage errors if extension context is invalidated
   }
 }
 
 function startObservingGeminiReply(
   requestId: string,
   previousModelCount: number,
+  streamSeq: number,
   inPlace?: { targetModelIndex: number; previousText: string }
 ): void {
-  cancelActiveObserver = observeGeminiResponse(
+  if (streamSeq !== activeStreamSeq) return;
+  let ownCancel: (() => void) | null = null;
+  ownCancel = observeGeminiResponse(
     previousModelCount,
     {
       onStatus: (status) => {
+        if (streamSeq !== activeStreamSeq) return;
         sendToFolioUI({
           source: 'folio-content',
           type: 'GEMINI_STREAM_STATUS',
@@ -686,6 +886,7 @@ function startObservingGeminiReply(
         });
       },
       onChunk: (text, geminiChatId) => {
+        if (streamSeq !== activeStreamSeq) return;
         sendToFolioUI({
           source: 'folio-content',
           type: 'GEMINI_STREAM_CHUNK',
@@ -694,8 +895,18 @@ function startObservingGeminiReply(
           geminiChatId,
         });
       },
+      onBeforeFinalHydrate: async () => {
+        if (streamSeq !== activeStreamSeq) return;
+        const capturedCount = await requestScfFrameCapture(700);
+        if (capturedCount > 0 && streamSeq === activeStreamSeq) {
+          await new Promise((r) => window.setTimeout(r, 40));
+        }
+      },
       onDone: (finalText, geminiChatId, geminiChatUrl) => {
-        cancelActiveObserver = null;
+        if (streamSeq !== activeStreamSeq) return;
+        if (cancelActiveObserver === ownCancel) {
+          cancelActiveObserver = null;
+        }
         sendToFolioUI({
           source: 'folio-content',
           type: 'GEMINI_STREAM_DONE',
@@ -712,17 +923,30 @@ function startObservingGeminiReply(
           hasUnhydratedMiniAppInDocument() ||
           hasUnhydratedBlobMediaInDocument()
         ) {
+          const doneChatId = geminiChatId;
           for (const delayMs of [1200, 3400]) {
             window.setTimeout(() => {
-              if (!cancelActiveObserver && overlayOpen) {
-                syncScrapedChatWithMiniAppHydration(true);
+              try {
+                if (
+                  streamSeq === activeStreamSeq &&
+                  !cancelActiveObserver &&
+                  overlayOpen &&
+                  (!doneChatId || extractGeminiChatId(window.location.href) === doneChatId)
+                ) {
+                  syncScrapedChatWithMiniAppHydration(true);
+                }
+              } catch {
+                // Ignore transient DOM or invalidated context errors
               }
             }, delayMs);
           }
         }
       },
       onError: (error, partialText) => {
-        cancelActiveObserver = null;
+        if (streamSeq !== activeStreamSeq) return;
+        if (cancelActiveObserver === ownCancel) {
+          cancelActiveObserver = null;
+        }
         sendToFolioUI({
           source: 'folio-content',
           type: 'GEMINI_STREAM_ERROR',
@@ -735,14 +959,12 @@ function startObservingGeminiReply(
     },
     inPlace ? { inPlace } : undefined
   );
+  cancelActiveObserver = ownCancel;
 }
 
 async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<void> {
-  // Cancel any previous observer
-  if (cancelActiveObserver) {
-    cancelActiveObserver();
-    cancelActiveObserver = null;
-  }
+  // Cancel any previous observer or in-flight send
+  const seq = cancelCurrentStream();
 
   try {
     if (payload.isNewBranch) {
@@ -757,6 +979,7 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
       const currentTurns = getModelResponseCount();
       if (currentChatId || currentTurns > 0) {
         const started = await clickNewGeminiChat();
+        if (seq !== activeStreamSeq) return;
         const stillInOldChat =
           Boolean(extractGeminiChatId(window.location.href)) || getModelResponseCount() > 0;
 
@@ -764,6 +987,7 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
           // Hard fallback: persist pending action and navigate directly to a fresh /app chat
           const pending: PendingGeminiAction = { kind: 'send', payload, createdAt: Date.now() };
           await storageSet(CHROME_STORAGE_KEYS.PENDING_ACTION, pending);
+          if (seq !== activeStreamSeq) return;
           window.location.href = buildGeminiBaseAppUrl(window.location.href);
           return;
         }
@@ -779,10 +1003,12 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
         });
 
         const navResult = await navigateToGeminiChatSPA(payload.targetGeminiChatId);
+        if (seq !== activeStreamSeq) return;
         if (!navResult.navigated && navResult.requiresReload) {
           // Persist pending action and navigate directly to /app/<chatId>
           const pending: PendingGeminiAction = { kind: 'send', payload, createdAt: Date.now() };
           await storageSet(CHROME_STORAGE_KEYS.PENDING_ACTION, pending);
+          if (seq !== activeStreamSeq) return;
           window.location.href = buildGeminiChatUrl(
             payload.targetGeminiChatId,
             window.location.href
@@ -792,6 +1018,7 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
       }
     }
 
+    if (seq !== activeStreamSeq) return;
     sendToFolioUI({
       source: 'folio-content',
       type: 'GEMINI_STREAM_STATUS',
@@ -807,6 +1034,7 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
 
     if (!clickedNativeChip) {
       const sendResult = await typeAndSendGeminiPrompt(payload.promptText, payload.attachments);
+      if (seq !== activeStreamSeq) return;
 
       if (!sendResult.ok) {
         sendToFolioUI({
@@ -819,8 +1047,9 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
       }
     }
 
-    startObservingGeminiReply(payload.requestId, previousModelCount);
+    startObservingGeminiReply(payload.requestId, previousModelCount, seq);
   } catch (err) {
+    if (seq !== activeStreamSeq) return;
     sendToFolioUI({
       source: 'folio-content',
       type: 'GEMINI_STREAM_ERROR',
@@ -840,10 +1069,7 @@ async function executeSendPrompt(payload: SendPromptToGeminiPayload): Promise<vo
  * 3. Only falls back to sending a new prompt if the turn does not exist in Gemini yet.
  */
 async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayload): Promise<void> {
-  if (cancelActiveObserver) {
-    cancelActiveObserver();
-    cancelActiveObserver = null;
-  }
+  const seq = cancelCurrentStream();
 
   try {
     if (payload.targetGeminiChatId) {
@@ -857,6 +1083,7 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
         });
 
         const navResult = await navigateToGeminiChatSPA(payload.targetGeminiChatId);
+        if (seq !== activeStreamSeq) return;
         if (!navResult.navigated && navResult.requiresReload) {
           const pending: PendingGeminiAction = {
             kind: 'regenerate',
@@ -864,6 +1091,7 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
             createdAt: Date.now(),
           };
           await storageSet(CHROME_STORAGE_KEYS.PENDING_ACTION, pending);
+          if (seq !== activeStreamSeq) return;
           window.location.href = buildGeminiChatUrl(
             payload.targetGeminiChatId,
             window.location.href
@@ -873,6 +1101,7 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
       }
     }
 
+    if (seq !== activeStreamSeq) return;
     sendToFolioUI({
       source: 'folio-content',
       type: 'GEMINI_STREAM_STATUS',
@@ -885,8 +1114,9 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
     // 1. Primary path: click Gemini's native Redo / Regenerate ("Wiederholen" / "Länger" / "Kürzer") button
     if (payload.targetGeminiChatId || previousModelCount > 0) {
       const regenRes = await clickGeminiRegenerateTurn(payload.modelTurnIndex, payload.mode ?? 'refresh');
+      if (seq !== activeStreamSeq) return;
       if (regenRes.ok) {
-        startObservingGeminiReply(payload.requestId, previousModelCount, {
+        startObservingGeminiReply(payload.requestId, previousModelCount, seq, {
           targetModelIndex: regenRes.targetModelIndex,
           previousText: regenRes.previousText,
         });
@@ -900,8 +1130,9 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
         payload.fallbackPromptText,
         { allowNoopRetryNudge: true }
       );
+      if (seq !== activeStreamSeq) return;
       if (editRetryRes.ok) {
-        startObservingGeminiReply(payload.requestId, previousModelCount, {
+        startObservingGeminiReply(payload.requestId, previousModelCount, seq, {
           targetModelIndex: editRetryRes.targetModelIndex,
           previousText: editRetryRes.previousText,
         });
@@ -911,6 +1142,7 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
 
     // 3. Last-resort fallback only if the turn/chat wasn't present in Gemini at all
     const sendResult = await typeAndSendGeminiPrompt(payload.fallbackPromptText);
+    if (seq !== activeStreamSeq) return;
     if (!sendResult.ok) {
       sendToFolioUI({
         source: 'folio-content',
@@ -921,8 +1153,9 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
       return;
     }
 
-    startObservingGeminiReply(payload.requestId, previousModelCount);
+    startObservingGeminiReply(payload.requestId, previousModelCount, seq);
   } catch (err) {
+    if (seq !== activeStreamSeq) return;
     sendToFolioUI({
       source: 'folio-content',
       type: 'GEMINI_STREAM_ERROR',
@@ -940,10 +1173,7 @@ async function executeRegenerateResponse(payload: RegenerateGeminiResponsePayloa
  * controls so no duplicate user turn is created in Gemini.
  */
 async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void> {
-  if (cancelActiveObserver) {
-    cancelActiveObserver();
-    cancelActiveObserver = null;
-  }
+  const seq = cancelCurrentStream();
 
   try {
     if (payload.targetGeminiChatId) {
@@ -957,6 +1187,7 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
         });
 
         const navResult = await navigateToGeminiChatSPA(payload.targetGeminiChatId);
+        if (seq !== activeStreamSeq) return;
         if (!navResult.navigated && navResult.requiresReload) {
           const pending: PendingGeminiAction = {
             kind: 'edit',
@@ -964,6 +1195,7 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
             createdAt: Date.now(),
           };
           await storageSet(CHROME_STORAGE_KEYS.PENDING_ACTION, pending);
+          if (seq !== activeStreamSeq) return;
           window.location.href = buildGeminiChatUrl(
             payload.targetGeminiChatId,
             window.location.href
@@ -973,6 +1205,7 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
       }
     }
 
+    if (seq !== activeStreamSeq) return;
     sendToFolioUI({
       source: 'folio-content',
       type: 'GEMINI_STREAM_STATUS',
@@ -987,8 +1220,9 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
         payload.userTurnIndex,
         payload.newPromptText
       );
+      if (seq !== activeStreamSeq) return;
       if (editRes.ok) {
-        startObservingGeminiReply(payload.requestId, previousModelCount, {
+        startObservingGeminiReply(payload.requestId, previousModelCount, seq, {
           targetModelIndex: editRes.targetModelIndex,
           previousText: editRes.previousText,
         });
@@ -996,6 +1230,7 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
       }
     }
 
+    if (seq !== activeStreamSeq) return;
     // Fallback if this chat/turn wasn't persisted in Gemini yet
     await executeSendPrompt({
       requestId: payload.requestId,
@@ -1007,6 +1242,7 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
       assistantNodeId: payload.assistantNodeId,
     });
   } catch (err) {
+    if (seq !== activeStreamSeq) return;
     sendToFolioUI({
       source: 'folio-content',
       type: 'GEMINI_STREAM_ERROR',
@@ -1023,49 +1259,59 @@ function forwardDriveSyncToBackground(
   request: BackgroundDriveSyncRequest,
   requestId?: string
 ): void {
-  if (!chromeApi?.runtime?.sendMessage) {
-    sendToFolioUI({
-      source: 'folio-content',
-      type: 'DRIVE_SYNC_STATE_UPDATED',
-      requestId,
-      state: {
-        ...DEFAULT_DRIVE_SYNC_STATE,
-        status: 'error',
-        lastError: 'Background-Service nicht verfügbar.',
-      },
-    });
-    return;
-  }
-
   try {
-    chromeApi.runtime.sendMessage(request, (rawResp: unknown) => {
-      const lastErr = chromeApi.runtime?.lastError?.message;
-      const resp = rawResp as BackgroundDriveSyncResponse | undefined;
-      if (lastErr || !resp || !resp.state) {
-        sendToFolioUI({
-          source: 'folio-content',
-          type: 'DRIVE_SYNC_STATE_UPDATED',
-          requestId,
-          state: {
-            ...DEFAULT_DRIVE_SYNC_STATE,
-            status: 'error',
-            lastError:
-              lastErr ||
-              resp?.error ||
-              'Google Drive Sync konnte den Background-Service nicht erreichen.',
-          },
-        });
-        return;
-      }
+    const sendMessage = chromeApi?.runtime?.sendMessage;
+    if (!sendMessage) {
       sendToFolioUI({
         source: 'folio-content',
         type: 'DRIVE_SYNC_STATE_UPDATED',
         requestId,
-        state: resp.state,
-        result: resp.result,
-        conversations: resp.conversations,
-        tombstones: resp.tombstones,
+        state: {
+          ...DEFAULT_DRIVE_SYNC_STATE,
+          status: 'error',
+          lastError: 'Background-Service nicht verfügbar.',
+        },
       });
+      return;
+    }
+
+    sendMessage.call(chromeApi.runtime, request, (rawResp: unknown) => {
+      try {
+        let lastErr: string | undefined;
+        try {
+          lastErr = chromeApi?.runtime?.lastError?.message;
+        } catch {
+          lastErr = 'Extension context invalidated';
+        }
+        const resp = rawResp as BackgroundDriveSyncResponse | undefined;
+        if (lastErr || !resp || !resp.state) {
+          sendToFolioUI({
+            source: 'folio-content',
+            type: 'DRIVE_SYNC_STATE_UPDATED',
+            requestId,
+            state: {
+              ...DEFAULT_DRIVE_SYNC_STATE,
+              status: 'error',
+              lastError:
+                lastErr ||
+                resp?.error ||
+                'Google Drive Sync konnte den Background-Service nicht erreichen.',
+            },
+          });
+          return;
+        }
+        sendToFolioUI({
+          source: 'folio-content',
+          type: 'DRIVE_SYNC_STATE_UPDATED',
+          requestId,
+          state: resp.state,
+          result: resp.result,
+          conversations: resp.conversations,
+          tombstones: resp.tombstones,
+        });
+      } catch {
+        // Ignore invalidated extension context errors in sendMessage callback
+      }
     });
   } catch (err) {
     sendToFolioUI({
@@ -1085,6 +1331,7 @@ function forwardDriveSyncToBackground(
 }
 
 async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
+  try {
   switch (msg.type) {
     case 'FOLIO_READY': {
       iframeReady = true;
@@ -1095,18 +1342,24 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
         state: scrapeGeminiUiState(),
       });
       const scraped = scrapeCurrentGeminiChat();
-      sendToFolioUI({
-        source: 'folio-content',
-        type: 'GEMINI_CONTEXT_SYNC',
-        chat: scraped,
-      });
-      // If Gemini is on a chat URL whose Angular DOM is still hydrating turns, re-scrape once shortly after
-      if (scraped.chatId && scraped.messages.length === 0) {
-        window.setTimeout(() => {
-          syncScrapedChatWithMiniAppHydration(true);
-        }, 900);
-      } else if (scraped.chatId) {
+      if (scraped.chatId && scraped.messages.length > 0) {
         syncScrapedChatWithMiniAppHydration(true);
+      } else {
+        sendToFolioUI({
+          source: 'folio-content',
+          type: 'GEMINI_CONTEXT_SYNC',
+          chat: scraped,
+        });
+        // If Gemini is on a chat URL whose Angular DOM is still hydrating turns, re-scrape once shortly after
+        if (scraped.chatId && scraped.messages.length === 0) {
+          window.setTimeout(() => {
+            try {
+              syncScrapedChatWithMiniAppHydration(true);
+            } catch {
+              // Ignore transient DOM or invalidated context errors
+            }
+          }, 900);
+        }
       }
       break;
     }
@@ -1166,10 +1419,7 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
     }
 
     case 'FOLIO_STOP_GENERATION': {
-      if (cancelActiveObserver) {
-        cancelActiveObserver();
-        cancelActiveObserver = null;
-      }
+      cancelCurrentStream();
       clickStopGeminiGeneration();
       // Report current Gemini chatId right away so retrying this stopped turn stays in-place
       let chatId = extractGeminiChatId(window.location.href);
@@ -1282,7 +1532,17 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       if (msg.targetGeminiChatId) {
         const currentId = extractGeminiChatId(window.location.href);
         if (currentId !== msg.targetGeminiChatId) {
-          await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          const nav = await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          if (!nav.navigated) {
+            sendToFolioUI({
+              source: 'folio-content',
+              type: 'GEMINI_TTS_STATE',
+              nodeId: msg.nodeId,
+              playing: false,
+              error: 'Chat konnte in Gemini nicht geöffnet werden.',
+            });
+            break;
+          }
         }
       }
       const res = await clickGeminiTtsOnTurn(msg.modelTurnIndex);
@@ -1300,7 +1560,16 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       if (msg.targetGeminiChatId) {
         const currentId = extractGeminiChatId(window.location.href);
         if (currentId !== msg.targetGeminiChatId) {
-          await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          const nav = await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          if (!nav.navigated) {
+            sendToFolioUI({
+              source: 'folio-content',
+              type: 'GEMINI_ACTION_STATUS',
+              ok: false,
+              message: 'Chat konnte in Gemini nicht geöffnet werden.',
+            });
+            break;
+          }
         }
       }
       const res = await triggerGeminiResponseActionOnTurn(msg.modelTurnIndex, msg.action);
@@ -1312,7 +1581,11 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       });
       if (res.ok && msg.action === 'double_check') {
         window.setTimeout(() => {
-          syncScrapedChatWithMiniAppHydration();
+          try {
+            syncScrapedChatWithMiniAppHydration();
+          } catch {
+            // Ignore transient DOM or invalidated context errors
+          }
         }, 3500);
       }
       break;
@@ -1322,8 +1595,21 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       if (msg.targetGeminiChatId) {
         const currentId = extractGeminiChatId(window.location.href);
         if (currentId !== msg.targetGeminiChatId) {
-          await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          const nav = await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          if (!nav.navigated) {
+            sendToFolioUI({
+              source: 'folio-content',
+              type: 'GEMINI_ACTION_STATUS',
+              ok: false,
+              message: 'Chat konnte in Gemini nicht geöffnet werden.',
+            });
+            break;
+          }
         }
+      }
+      const capturedCount = await requestScfFrameCapture(700);
+      if (capturedCount > 0) {
+        await new Promise((r) => window.setTimeout(r, 40));
       }
       const opened = await openCanvasEntryChip(msg.title);
       syncScrapedChatWithMiniAppHydration(true);
@@ -1367,7 +1653,8 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       if (msg.targetGeminiChatId) {
         const currentId = extractGeminiChatId(window.location.href);
         if (currentId !== msg.targetGeminiChatId) {
-          await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          const nav = await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+          if (!nav.navigated) break;
         }
       }
       clickGeminiFeedbackOnTurn(msg.modelTurnIndex, msg.feedback);
@@ -1432,7 +1719,17 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
           if (msg.targetGeminiChatId) {
             const currentId = extractGeminiChatId(window.location.href);
             if (currentId !== msg.targetGeminiChatId) {
-              await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+              const nav = await navigateToGeminiChatSPA(msg.targetGeminiChatId);
+              if (!nav.navigated) {
+                sendToFolioUI({
+                  source: 'folio-content',
+                  type: 'GEMINI_MEDIA_RESULT',
+                  requestId,
+                  url,
+                  error: 'Temporäre Blob-URL abgelaufen — Chat konnte in Gemini nicht geöffnet werden.',
+                });
+                break;
+              }
             }
           }
           const hydrated = await hydrateBlobMediaInDocument();
@@ -1457,60 +1754,83 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
           chromeApi.runtime.sendMessage(
             { type: 'FOLIO_FETCH_MEDIA', url },
             (rawResp: unknown) => {
-              const resp = rawResp as
-                | { ok?: boolean; dataUrl?: string; mimeType?: string; error?: string; status?: number }
-                | undefined;
-              if (resp?.ok && resp.dataUrl) {
-                sendToFolioUI({
-                  source: 'folio-content',
-                  type: 'GEMINI_MEDIA_RESULT',
-                  requestId,
-                  url,
-                  dataUrl: resp.dataUrl,
-                  mimeType: resp.mimeType,
-                  status: resp.status,
-                });
-              } else {
-                // Fallback: try capturing live pixels if this exact image is already decoded in Gemini DOM
-                const fallbackCanvas = captureLiveImageBySrc(url);
-                if (fallbackCanvas) {
-                  const mimeMatch = /^data:([^;]+);/i.exec(fallbackCanvas);
+              try {
+                let runtimeErr: string | undefined;
+                try {
+                  runtimeErr = chromeApi?.runtime?.lastError?.message;
+                } catch {
+                  runtimeErr = 'Extension context invalidated';
+                }
+                const resp = runtimeErr
+                  ? undefined
+                  : (rawResp as
+                      | { ok?: boolean; dataUrl?: string; mimeType?: string; error?: string; status?: number }
+                      | undefined);
+                if (resp?.ok && resp.dataUrl) {
                   sendToFolioUI({
                     source: 'folio-content',
                     type: 'GEMINI_MEDIA_RESULT',
                     requestId,
                     url,
-                    dataUrl: fallbackCanvas,
-                    mimeType: mimeMatch?.[1] || 'image/webp',
+                    dataUrl: resp.dataUrl,
+                    mimeType: resp.mimeType,
+                    status: resp.status,
                   });
-                } else if (GOOGLE_AUTH_MEDIA_URL_RE.test(url)) {
-                  // Self-heal expired signed Google URLs by re-syncing fresh URLs from live Gemini DOM
-                  void triggerMediaResyncForChat(
-                    msg.targetGeminiChatId,
-                    Boolean(msg.forceRefresh)
-                  ).then((resyncTriggered) => {
+                } else {
+                  // Fallback: try capturing live pixels if this exact image is already decoded in Gemini DOM
+                  const fallbackCanvas = captureLiveImageBySrc(url);
+                  if (fallbackCanvas) {
+                    const mimeMatch = /^data:([^;]+);/i.exec(fallbackCanvas);
+                    sendToFolioUI({
+                      source: 'folio-content',
+                      type: 'GEMINI_MEDIA_RESULT',
+                      requestId,
+                      url,
+                      dataUrl: fallbackCanvas,
+                      mimeType: mimeMatch?.[1] || 'image/webp',
+                    });
+                  } else if (GOOGLE_AUTH_MEDIA_URL_RE.test(url)) {
+                    // Self-heal expired signed Google URLs by re-syncing fresh URLs from live Gemini DOM
+                    void triggerMediaResyncForChat(
+                      msg.targetGeminiChatId,
+                      Boolean(msg.forceRefresh)
+                    )
+                      .then((resyncTriggered) => {
+                        sendToFolioUI({
+                          source: 'folio-content',
+                          type: 'GEMINI_MEDIA_RESULT',
+                          requestId,
+                          url,
+                          status: resp?.status,
+                          resyncTriggered: resyncTriggered || undefined,
+                          error: resyncTriggered
+                            ? 'Bild-URL wird aus Gemini aktualisiert…'
+                            : resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
+                        });
+                      })
+                      .catch(() => {
+                        sendToFolioUI({
+                          source: 'folio-content',
+                          type: 'GEMINI_MEDIA_RESULT',
+                          requestId,
+                          url,
+                          status: resp?.status,
+                          error: resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
+                        });
+                      });
+                  } else {
                     sendToFolioUI({
                       source: 'folio-content',
                       type: 'GEMINI_MEDIA_RESULT',
                       requestId,
                       url,
                       status: resp?.status,
-                      resyncTriggered: resyncTriggered || undefined,
-                      error: resyncTriggered
-                        ? 'Bild-URL wird aus Gemini aktualisiert…'
-                        : resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
+                      error: resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
                     });
-                  });
-                } else {
-                  sendToFolioUI({
-                    source: 'folio-content',
-                    type: 'GEMINI_MEDIA_RESULT',
-                    requestId,
-                    url,
-                    status: resp?.status,
-                    error: resp?.error || 'Medienabruf über Erweiterung fehlgeschlagen.',
-                  });
+                  }
                 }
+              } catch {
+                // Ignore transient DOM or invalidated extension context errors in media callback
               }
             }
           );
@@ -1584,208 +1904,300 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       break;
     }
   }
+  } catch {
+    // Ignore transient DOM or invalidated extension context errors while handling Folio messages
+  }
 }
 
 // Listen for messages from the Folio Chat iframe
 window.addEventListener('message', (event) => {
-  if (extensionOrigin && event.origin !== extensionOrigin) return;
-  const data = event.data as Partial<FolioToContentMessage> | null;
-  if (!data || typeof data !== 'object' || data.source !== 'folio-ui') return;
-  void handleFolioMessage(data as FolioToContentMessage);
+  try {
+    if (!extensionOrigin || event.origin !== extensionOrigin) return;
+    const iframe = getIframe();
+    if (!iframe?.contentWindow || event.source !== iframe.contentWindow) return;
+    const data = event.data as Partial<FolioToContentMessage> | null;
+    if (!data || typeof data !== 'object' || data.source !== 'folio-ui') return;
+    void handleFolioMessage(data as FolioToContentMessage).catch(() => {});
+  } catch {
+    // Ignore malformed messages or invalidated context
+  }
 });
 
 // Listen for toolbar icon toggle, SCF HTML captures, and Drive Sync broadcasts from background service worker
-chromeApi?.runtime?.onMessage?.addListener((rawMsg, _sender, sendResponse) => {
-  const msg = rawMsg as
-    | {
-        type?: string;
-        scfOrigin?: string;
-        frameUrl?: string;
-        html?: string;
-        title?: string;
-        source?: string;
+try {
+  chromeApi?.runtime?.onMessage?.addListener((rawMsg, _sender, sendResponse) => {
+    try {
+      const msg = rawMsg as
+        | {
+            type?: string;
+            scfOrigin?: string;
+            frameUrl?: string;
+            html?: string;
+            title?: string;
+            source?: string;
+          }
+        | BackgroundDriveSyncBroadcast
+        | null;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'FOLIO_TOGGLE_OVERLAY') {
+        setOverlayOpen(!overlayOpen, true);
+        return;
       }
-    | BackgroundDriveSyncBroadcast
-    | null;
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.type === 'FOLIO_TOGGLE_OVERLAY') {
-    setOverlayOpen(!overlayOpen, true);
-    return;
-  }
-  if (
-    msg.type === 'FOLIO_SCF_HTML_CAPTURED' &&
-    typeof msg.html === 'string' &&
-    typeof msg.scfOrigin === 'string'
-  ) {
-    const updated = registerCapturedScfHtml({
-      scfOrigin: msg.scfOrigin,
-      frameUrl: typeof msg.frameUrl === 'string' ? msg.frameUrl : undefined,
-      html: msg.html,
-      title: typeof msg.title === 'string' ? msg.title : undefined,
-      source: typeof msg.source === 'string' ? msg.source : undefined,
-    });
-    if (updated) {
-      scheduleScfCapturedSync();
+      if (
+        msg.type === 'FOLIO_SCF_HTML_CAPTURED' &&
+        typeof msg.html === 'string' &&
+        typeof msg.scfOrigin === 'string'
+      ) {
+        const updated = registerCapturedScfHtml({
+          scfOrigin: msg.scfOrigin,
+          frameUrl: typeof msg.frameUrl === 'string' ? msg.frameUrl : undefined,
+          html: msg.html,
+          title: typeof msg.title === 'string' ? msg.title : undefined,
+          source: typeof msg.source === 'string' ? msg.source : undefined,
+        });
+        if (updated) {
+          scheduleScfCapturedSync();
+        }
+        try {
+          sendResponse?.({ ok: true });
+        } catch {
+          // Ignore closed channel
+        }
+        return false;
+      }
+      if (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && 'state' in msg && msg.state) {
+        sendToFolioUI({
+          source: 'folio-content',
+          type: 'DRIVE_SYNC_STATE_UPDATED',
+          state: msg.state,
+          result: msg.result,
+          conversations: msg.conversations,
+          tombstones: msg.tombstones,
+        });
+      }
+    } catch {
+      // Ignore transient DOM or invalidated context errors in runtime message handler
     }
-    sendResponse?.({ ok: true });
-    return false;
-  }
-  if (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && 'state' in msg && msg.state) {
-    sendToFolioUI({
-      source: 'folio-content',
-      type: 'DRIVE_SYNC_STATE_UPDATED',
-      state: msg.state,
-      result: msg.result,
-      conversations: msg.conversations,
-      tombstones: msg.tombstones,
-    });
-  }
-});
+  });
+} catch {
+  // Ignore listener registration errors if extension context is invalidated
+}
 
 const contentIsWindows = isWindowsPlatform();
 let activeShortcuts: ShortcutMap = getDefaultShortcuts(contentIsWindows);
 
-void storageGet<unknown>(CHROME_STORAGE_KEYS.SHORTCUTS).then((stored) => {
-  if (stored && typeof stored === 'object') {
-    activeShortcuts = normalizeShortcuts(stored, contentIsWindows);
-    updateButtonTrackingBadge();
-  }
-});
+void storageGet<unknown>(CHROME_STORAGE_KEYS.SHORTCUTS)
+  .then((stored) => {
+    try {
+      if (stored && typeof stored === 'object') {
+        activeShortcuts = normalizeShortcuts(stored, contentIsWindows);
+        updateButtonTrackingBadge();
+      }
+    } catch {
+      // Ignore malformed shortcuts
+    }
+  })
+  .catch(() => {});
 
 // React to conversation & shortcut updates in chrome.storage.local
-chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
-  if (areaName !== 'local') return;
-  const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
-  if (convChange && Array.isArray(convChange.newValue)) {
-    cachedConversations = convChange.newValue as Conversation[];
-    updateButtonTrackingBadge();
-  }
-  const shortcutChange = changes[CHROME_STORAGE_KEYS.SHORTCUTS];
-  if (shortcutChange && shortcutChange.newValue && typeof shortcutChange.newValue === 'object') {
-    activeShortcuts = normalizeShortcuts(shortcutChange.newValue, contentIsWindows);
-    updateButtonTrackingBadge();
-  }
-});
+try {
+  chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
+    try {
+      if (areaName !== 'local') return;
+      const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
+      if (convChange && Array.isArray(convChange.newValue)) {
+        cachedConversations = convChange.newValue as Conversation[];
+        updateButtonTrackingBadge();
+      }
+      const shortcutChange = changes[CHROME_STORAGE_KEYS.SHORTCUTS];
+      if (shortcutChange && shortcutChange.newValue && typeof shortcutChange.newValue === 'object') {
+        activeShortcuts = normalizeShortcuts(shortcutChange.newValue, contentIsWindows);
+        updateButtonTrackingBadge();
+      }
+    } catch {
+      // Ignore storage listener errors if extension context is invalidated
+    }
+  });
+} catch {
+  // Ignore listener registration errors if extension context is invalidated
+}
 
 // Keyboard shortcut toggles Folio Chat overlay (ignore synthetic events from native DOM actions!)
 window.addEventListener('keydown', (e) => {
-  if (!e.isTrusted) return;
-  if (matchesShortcut(e, activeShortcuts.toggleOverlay)) {
-    e.preventDefault();
-    setOverlayOpen(!overlayOpen, true);
+  try {
+    if (!e.isTrusted) return;
+    if (matchesShortcut(e, activeShortcuts.toggleOverlay)) {
+      e.preventDefault();
+      setOverlayOpen(!overlayOpen, true);
+    }
+  } catch {
+    // Ignore transient errors during shortcut handling
   }
 });
 
 // Watch for SPA URL changes, DOM re-renders & late-completing <mini-app> / Canvas artifacts inside Gemini
 let lastKnownHref = window.location.href;
+let lastKnownChatId = extractGeminiChatId(window.location.href);
 let miniAppSyncTimer: number | null = null;
-let isHydratingMiniApps = false;
+
+function resetScfCacheIfChatChanged(): void {
+  const nextChatId = extractGeminiChatId(window.location.href);
+  if (nextChatId !== lastKnownChatId) {
+    lastKnownChatId = nextChatId;
+    clearCapturedScfHtmlCache();
+    clearCapturedHtmlInMainWorld();
+    releaseAllElevatedPortals();
+    elevatedPortals.clear();
+  }
+}
 
 function scheduleLateMiniAppSync(): void {
   if (cancelActiveObserver || isHydratingMiniApps || !iframeReady) return;
-  if (!hasUnhydratedMiniAppInDocument() && !hasUnhydratedBlobMediaInDocument()) return;
   if (miniAppSyncTimer !== null) return;
 
   miniAppSyncTimer = window.setTimeout(() => {
-    miniAppSyncTimer = null;
-    if (cancelActiveObserver || isHydratingMiniApps || !iframeReady) return;
-    if (!hasUnhydratedMiniAppInDocument() && !hasUnhydratedBlobMediaInDocument()) return;
+    try {
+      miniAppSyncTimer = null;
+      if (cancelActiveObserver || isHydratingMiniApps || !iframeReady) return;
+      resetScfCacheIfChatChanged();
+      if (!hasUnhydratedMiniAppInDocument() && !hasUnhydratedBlobMediaInDocument()) return;
 
-    isHydratingMiniApps = true;
-    void Promise.all([hydrateMiniAppCodesInDocument(), hydrateBlobMediaInDocument()])
-      .then(([hydratedApps, hydratedBlobs]) => {
-        const refreshed = scrapeCurrentGeminiChat();
-        if (
-          refreshed.chatId &&
-          refreshed.messages.length > 0 &&
-          (hydratedApps ||
-            hydratedBlobs ||
-            refreshed.messages.some((m) => m.content.includes('```folio-app')))
-        ) {
-          sendToFolioUI({
-            source: 'folio-content',
-            type: 'GEMINI_CONTEXT_SYNC',
-            chat: refreshed,
-          });
+      const startChatId = extractGeminiChatId(window.location.href);
+      isHydratingMiniApps = true;
+      void (async () => {
+        try {
+          if (hasUnhydratedMiniAppInDocument()) {
+            const capturedCount = await requestScfFrameCapture(700);
+            if (capturedCount > 0) {
+              await new Promise((r) => window.setTimeout(r, 40));
+            }
+          }
+          if (cancelActiveObserver) return;
+          const [hydratedApps, hydratedBlobs] = await Promise.all([
+            hydrateMiniAppCodesInDocument({ force: false }),
+            hydrateBlobMediaInDocument(),
+          ]);
+          if (cancelActiveObserver) return;
+          const refreshed = scrapeCurrentGeminiChat();
+          if (
+            refreshed.chatId &&
+            (!startChatId || refreshed.chatId === startChatId) &&
+            refreshed.messages.length > 0 &&
+            (hydratedApps ||
+              hydratedBlobs ||
+              refreshed.messages.some((m) => m.content.includes('```folio-app')))
+          ) {
+            sendToFolioUI({
+              source: 'folio-content',
+              type: 'GEMINI_CONTEXT_SYNC',
+              chat: refreshed,
+            });
+          }
+        } catch {
+          // Ignore transient DOM / invalidated extension context errors during late hydration
+        } finally {
+          isHydratingMiniApps = false;
         }
-      })
-      .finally(() => {
-        isHydratingMiniApps = false;
-      });
+      })();
+    } catch {
+      isHydratingMiniApps = false;
+    }
   }, 1100);
 }
 
 const domObserver = new MutationObserver(() => {
-  const existingBtn = document.getElementById(BUTTON_ID);
-  if (!existingBtn || existingBtn.classList.contains('folio-btn-floating')) {
-    ensureToggleButtonMounted();
-  }
-  if (window.location.href !== lastKnownHref) {
-    lastKnownHref = window.location.href;
-    updateButtonTrackingBadge();
-  }
-  if (overlayOpen && !cancelActiveObserver) {
-    scheduleLateMiniAppSync();
+  try {
+    if (!isExtensionContextValid()) {
+      domObserver.disconnect();
+      sidenavResizeObserver?.disconnect();
+      sidenavResizeObserver = null;
+      return;
+    }
+    const existingBtn = document.getElementById(BUTTON_ID);
+    if (!existingBtn || existingBtn.classList.contains('folio-btn-floating')) {
+      ensureToggleButtonMounted();
+    }
+    if (window.location.href !== lastKnownHref) {
+      lastKnownHref = window.location.href;
+      resetScfCacheIfChatChanged();
+      updateButtonTrackingBadge();
+    }
+    if (overlayOpen && !cancelActiveObserver) {
+      scheduleLateMiniAppSync();
+    }
+  } catch {
+    // Ignore transient DOM or invalidated context errors in MutationObserver
   }
 });
 
 async function checkAndResumePendingAction(): Promise<void> {
-  const pending = await storageGet<PendingGeminiAction>(CHROME_STORAGE_KEYS.PENDING_ACTION);
-  if (!pending) return;
+  try {
+    const pending = await storageGet<PendingGeminiAction>(CHROME_STORAGE_KEYS.PENDING_ACTION);
+    if (!pending || typeof pending !== 'object' || !pending.payload) return;
 
-  // Always clear so we never loop infinitely
-  await storageRemove(CHROME_STORAGE_KEYS.PENDING_ACTION);
+    // Always clear so we never loop infinitely
+    await storageRemove(CHROME_STORAGE_KEYS.PENDING_ACTION);
 
-  // Ignore stale actions older than 45s
-  if (Date.now() - pending.createdAt > 45_000) return;
+    // Ignore stale actions older than 45s
+    if (Date.now() - pending.createdAt > 45_000) return;
 
-  // Re-open Folio overlay and tell the newly loaded iframe which stream to resume
-  setOverlayOpen(true, false);
-  sendToFolioUI({
-    source: 'folio-content',
-    type: 'GEMINI_RESUME_STREAM',
-    requestId: pending.payload.requestId,
-    convId: pending.payload.convId,
-    userNodeId: pending.payload.userNodeId,
-    assistantNodeId: pending.payload.assistantNodeId,
-  });
-
-  // Wait up to 4s for iframe to signal FOLIO_READY & Gemini to hydrate
-  const readyDeadline = Date.now() + 4000;
-  while (!iframeReady && Date.now() < readyDeadline) {
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  await new Promise((r) => setTimeout(r, 600));
-
-  if (pending.kind === 'regenerate') {
-    await executeRegenerateResponse({
-      ...pending.payload,
-      targetGeminiChatId: extractGeminiChatId(window.location.href) ?? pending.payload.targetGeminiChatId,
+    // Re-open Folio overlay and tell the newly loaded iframe which stream to resume
+    setOverlayOpen(true, false);
+    sendToFolioUI({
+      source: 'folio-content',
+      type: 'GEMINI_RESUME_STREAM',
+      requestId: pending.payload.requestId,
+      convId: pending.payload.convId,
+      userNodeId: pending.payload.userNodeId,
+      assistantNodeId: pending.payload.assistantNodeId,
     });
-  } else if (pending.kind === 'edit') {
-    await executeEditPrompt({
-      ...pending.payload,
-      targetGeminiChatId: extractGeminiChatId(window.location.href) ?? pending.payload.targetGeminiChatId,
-    });
-  } else {
-    await executeSendPrompt({
-      ...pending.payload,
-      // We already navigated to the target page (/app or /app/<chatId>)
-      isNewBranch: false,
-      targetGeminiChatId: extractGeminiChatId(window.location.href),
-    });
+
+    // Wait up to 4s for iframe to signal FOLIO_READY & Gemini to hydrate
+    const readyDeadline = Date.now() + 4000;
+    while (!iframeReady && Date.now() < readyDeadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await new Promise((r) => setTimeout(r, 600));
+
+    if (pending.kind === 'regenerate') {
+      await executeRegenerateResponse({
+        ...pending.payload,
+        targetGeminiChatId: extractGeminiChatId(window.location.href) ?? pending.payload.targetGeminiChatId,
+      });
+    } else if (pending.kind === 'edit') {
+      await executeEditPrompt({
+        ...pending.payload,
+        targetGeminiChatId: extractGeminiChatId(window.location.href) ?? pending.payload.targetGeminiChatId,
+      });
+    } else {
+      await executeSendPrompt({
+        ...pending.payload,
+        // We already navigated to the target page (/app or /app/<chatId>)
+        isNewBranch: false,
+        targetGeminiChatId: extractGeminiChatId(window.location.href),
+      });
+    }
+  } catch {
+    // Ignore storage or invalidated extension context errors while resuming pending action
   }
 }
 
 function init(): void {
-  ensureToggleButtonMounted();
-  void loadCachedConversations();
-  void checkAndResumePendingAction();
+  try {
+    if (!isExtensionContextValid()) return;
+    ensureToggleButtonMounted();
+    void loadCachedConversations().catch(() => {});
+    void checkAndResumePendingAction().catch(() => {});
 
-  domObserver.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
+    if (document.documentElement) {
+      domObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+    }
+  } catch {
+    // Ignore initialization errors on detached documents or invalidated contexts
+  }
 }
 
 if (document.readyState === 'loading') {

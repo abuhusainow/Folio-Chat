@@ -164,6 +164,12 @@ export function GeminiComposer({
   const loadingToolsTimerRef = useRef<number | null>(null);
   const loadingModelsTimerRef = useRef<number | null>(null);
   const prevExpandedRef = useRef<boolean>(false);
+  const attachmentsRef = useRef<ChatAttachment[]>(attachments);
+  attachmentsRef.current = attachments;
+  const isMountedRef = useRef<boolean>(true);
+  const submitEpochRef = useRef<number>(0);
+  const multilineTriggerLenRef = useRef<number>(0);
+  const multilineTriggerWidthRef = useRef<number>(0);
 
   const [isExpanded, setIsExpanded] = useState(false);
   const [isMultiline, setIsMultiline] = useState(false);
@@ -192,19 +198,24 @@ export function GeminiComposer({
   );
 
   const showNotice = useCallback((msg: string, durationMs = 3200) => {
+    if (!isMountedRef.current) return;
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
     setAttachmentNotice(msg);
     noticeTimerRef.current = window.setTimeout(() => {
       noticeTimerRef.current = null;
-      setAttachmentNotice(null);
+      if (isMountedRef.current) {
+        setAttachmentNotice(null);
+      }
     }, durationMs);
   }, []);
 
   // Clean up all timers on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       if (loadingToolsTimerRef.current !== null) window.clearTimeout(loadingToolsTimerRef.current);
       if (loadingModelsTimerRef.current !== null) window.clearTimeout(loadingModelsTimerRef.current);
@@ -214,12 +225,20 @@ export function GeminiComposer({
   useEffect(() => {
     if (geminiTools.length > 0) {
       setLoadingTools(false);
+      if (loadingToolsTimerRef.current !== null) {
+        window.clearTimeout(loadingToolsTimerRef.current);
+        loadingToolsTimerRef.current = null;
+      }
     }
   }, [geminiTools.length]);
 
   useEffect(() => {
-    if (geminiUiState && geminiUiState.models.length > 1) {
+    if (geminiUiState) {
       setLoadingModels(false);
+      if (loadingModelsTimerRef.current !== null) {
+        window.clearTimeout(loadingModelsTimerRef.current);
+        loadingModelsTimerRef.current = null;
+      }
     }
   }, [geminiUiState]);
 
@@ -237,7 +256,7 @@ export function GeminiComposer({
     return () => ro.disconnect();
   }, []);
 
-  // Close menus on outside click
+  // Close menus on outside click, viewport resize, or outside scroll
   useEffect(() => {
     if (!plusMenuOpen && !modelMenuOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -259,8 +278,33 @@ export function GeminiComposer({
         setThinkingSubmenuOpen(false);
       }
     };
+    const onResize = () => {
+      setPlusMenuOpen(false);
+      setModelMenuOpen(false);
+      setThinkingSubmenuOpen(false);
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (plusMenuPortalRef.current?.contains(target) ||
+          modelMenuPortalRef.current?.contains(target) ||
+          thinkingSubmenuRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setPlusMenuOpen(false);
+      setModelMenuOpen(false);
+      setThinkingSubmenuOpen(false);
+    };
     window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
+    };
   }, [plusMenuOpen, modelMenuOpen]);
 
   // Unified Escape key priority: close open popover menus BEFORE collapsing fullscreen!
@@ -349,17 +393,25 @@ export function GeminiComposer({
 
     const hasNewline = value.includes('\n');
     if (value.length === 0) {
+      multilineTriggerLenRef.current = 0;
+      multilineTriggerWidthRef.current = 0;
       setIsMultiline(false);
       return;
     }
     if (hasNewline) {
+      multilineTriggerLenRef.current = 0;
       setIsMultiline(true);
       return;
     }
 
     setIsMultiline((prev) => {
       if (!prev) {
-        return measuredHeight > singleLineThreshold;
+        if (measuredHeight > singleLineThreshold) {
+          multilineTriggerLenRef.current = value.length;
+          multilineTriggerWidthRef.current = containerWidth;
+          return true;
+        }
+        return false;
       }
       // Account for inline `+`, Model Switcher, and Mic/Send button widths so deleting never bounces
       const reservedControlsPx = showModelSwitcher
@@ -373,7 +425,16 @@ export function GeminiComposer({
         6,
         Math.floor((el.clientWidth - reservedControlsPx) / 8.8)
       );
-      if (measuredHeight <= collapseLineHeight && value.length <= safeSingleLineChars) {
+      const canCollapseByLengthOrWidth =
+        multilineTriggerLenRef.current === 0 ||
+        value.length < multilineTriggerLenRef.current ||
+        containerWidth > multilineTriggerWidthRef.current + 16;
+      if (
+        canCollapseByLengthOrWidth &&
+        measuredHeight <= collapseLineHeight &&
+        value.length <= safeSingleLineChars
+      ) {
+        multilineTriggerLenRef.current = 0;
         return false;
       }
       return true;
@@ -396,7 +457,8 @@ export function GeminiComposer({
     const files = Array.from(fileList);
     if (files.length === 0) return;
 
-    const remainingSlots = Math.max(0, MAX_ATTACHMENTS - attachments.length);
+    const startEpoch = submitEpochRef.current;
+    const remainingSlots = Math.max(0, MAX_ATTACHMENTS - attachmentsRef.current.length);
     if (remainingSlots === 0) {
       showNotice(`Maximal ${MAX_ATTACHMENTS} Dateien pro Nachricht.`);
       return;
@@ -404,14 +466,31 @@ export function GeminiComposer({
 
     const acceptedSlice = files.slice(0, remainingSlots);
     const truncatedCount = files.length - acceptedSlice.length;
-    const skippedTooBig = acceptedSlice.some((f) => f.size > MAX_ATTACHMENT_BYTES);
-    const results = await Promise.all(acceptedSlice.map(readFileAsAttachment));
+    const withinSizeFiles = acceptedSlice.filter((f) => f.size <= MAX_ATTACHMENT_BYTES);
+    const skippedTooBig = withinSizeFiles.length < acceptedSlice.length;
+    const results = await Promise.all(withinSizeFiles.map(readFileAsAttachment));
+    if (!isMountedRef.current || submitEpochRef.current !== startEpoch) return;
+
     const valid = results.filter((a): a is ChatAttachment => Boolean(a));
+    const failedReads = withinSizeFiles.length - valid.length;
     if (valid.length > 0) {
-      onAttachmentsChange([...attachments, ...valid]);
+      const latest = attachmentsRef.current;
+      const availableNow = Math.max(0, MAX_ATTACHMENTS - latest.length);
+      const toAdd = valid.slice(0, availableNow);
+      if (toAdd.length > 0) {
+        const nextAttachments = [...latest, ...toAdd];
+        attachmentsRef.current = nextAttachments;
+        onAttachmentsChange(nextAttachments);
+      }
+      if (toAdd.length < valid.length) {
+        showNotice(`Maximal ${MAX_ATTACHMENTS} Dateien pro Nachricht.`, 3500);
+        return;
+      }
     }
     if (skippedTooBig) {
       showNotice('Dateien über 18 MB wurden übersprungen.', 3500);
+    } else if (failedReads > 0) {
+      showNotice('Einige Dateien konnten nicht gelesen werden.', 3500);
     } else if (truncatedCount > 0) {
       showNotice(`Maximal ${MAX_ATTACHMENTS} Dateien pro Nachricht (${truncatedCount} übersprungen).`, 3500);
     }
@@ -451,6 +530,10 @@ export function GeminiComposer({
 
   const handleDrop = (e: ReactDragEvent<HTMLFormElement>) => {
     if (!onAttachmentsChange || isLocked) return;
+    const hasFiles =
+      (e.dataTransfer?.files && e.dataTransfer.files.length > 0) ||
+      Boolean(e.dataTransfer?.types?.includes('Files'));
+    if (!hasFiles) return;
     e.preventDefault();
     setIsDragOver(false);
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
@@ -465,6 +548,7 @@ export function GeminiComposer({
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!canSend) return;
+    submitEpochRef.current += 1;
     setPlusMenuOpen(false);
     setModelMenuOpen(false);
     setThinkingSubmenuOpen(false);
@@ -829,22 +913,25 @@ export function GeminiComposer({
             </div>
 
             {/* Thinking Level Submenu (opens beside the model menu, matching Gemini) */}
-            {hasThinkingSubmenu && thinkingSubmenuOpen && (
+            {hasThinkingSubmenu && thinkingSubmenuOpen && (() => {
+              const submenuWidth = 208;
+              const preferredRight =
+                modelMenuRightPx >= 230
+                  ? modelMenuRightPx - 224
+                  : modelMenuRightPx + 262;
+              const clampedSubmenuRight = Math.max(
+                12,
+                Math.min(window.innerWidth - submenuWidth - 12, preferredRight)
+              );
+              return (
               <div
                 ref={thinkingSubmenuRef}
                 role="menu"
                 data-testid="composer-thinking-level-submenu"
-                style={
-                  modelMenuRightPx >= 230
-                    ? {
-                        right: `${modelMenuRightPx - 224}px`,
-                        bottom: `${modelMenuBottomPx}px`,
-                      }
-                    : {
-                        right: `${modelMenuRightPx + 262}px`,
-                        bottom: `${modelMenuBottomPx}px`,
-                      }
-                }
+                style={{
+                  right: `${clampedSubmenuRight}px`,
+                  bottom: `${modelMenuBottomPx}px`,
+                }}
                 className="fixed z-[71] w-52 rounded-2xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-[#181f2c] p-1.5 shadow-2xl text-xs"
               >
                 {thinkingLevels.map((lvl) => (
@@ -878,7 +965,8 @@ export function GeminiComposer({
                   </button>
                 ))}
               </div>
-            )}
+              );
+            })()}
           </>,
           document.body
         )

@@ -152,6 +152,8 @@ export interface Conversation {
   pinned?: boolean;
   /** Optional highlights and structured notes document for this conversation */
   notes?: ConversationNotes;
+  /** Tombstones for deleted branch/node IDs (`nodeId -> deletedAtMs`) so Drive Sync never resurrects deleted branches */
+  deletedNodeIds?: Record<string, number>;
 }
 
 export interface IntelligencePreset {

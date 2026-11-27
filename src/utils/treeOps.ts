@@ -81,7 +81,7 @@ export function getPathToNode(conv: Conversation, targetNodeId: string | null): 
  */
 export function getChildren(conv: Conversation, parentId: string | null): ChatNode[] {
   if (parentId === null) {
-    return conv.rootIds
+    return Array.from(new Set(conv.rootIds))
       .map((id) => conv.nodes[id])
       .filter((n): n is ChatNode => Boolean(n))
       .sort((a, b) => a.createdAt - b.createdAt);
@@ -170,8 +170,9 @@ export function addNode(
 ): { conversation: Conversation; node: ChatNode } {
   const now = params.createdAt ?? Date.now();
   const id = params.id ?? createId('msg');
+  const safeParentId = params.parentId === id ? null : params.parentId;
 
-  const existingSiblings = getChildren(conv, params.parentId);
+  const existingSiblings = getChildren(conv, safeParentId);
   const existingContinuationSiblings = existingSiblings.filter(
     (s) => !s.isBranchStart && !s.sourceQuote?.trim()
   );
@@ -181,7 +182,7 @@ export function addNode(
 
   const node: ChatNode = {
     id,
-    parentId: params.parentId,
+    parentId: safeParentId,
     role: params.role,
     content: params.content,
     createdAt: now,
@@ -214,11 +215,17 @@ export function addNode(
   };
 
   const nextRootIds =
-    params.parentId === null ? [...conv.rootIds, id] : conv.rootIds;
+    safeParentId === null
+      ? conv.rootIds.includes(id)
+        ? conv.rootIds
+        : [...conv.rootIds, id]
+      : conv.rootIds.includes(id)
+        ? conv.rootIds.filter((rootId) => rootId !== id)
+        : conv.rootIds;
 
   const shouldAutoTitle =
     conv.rootIds.length === 0 &&
-    params.parentId === null &&
+    safeParentId === null &&
     params.role === 'user' &&
     (conv.title === 'Neuer Chat' || conv.title.trim() === '');
 
@@ -330,10 +337,10 @@ export function deleteSubtree(conv: Conversation, targetNodeId: string): Convers
     }
   }
 
-  const nextRootIds = conv.rootIds.filter((id) => !toDelete.has(id));
+  const nextRootIds = conv.rootIds.filter((id) => !toDelete.has(id) && Boolean(nextNodes[id]));
 
   let nextActiveNodeId = conv.activeNodeId;
-  if (!nextActiveNodeId || toDelete.has(nextActiveNodeId)) {
+  if (!nextActiveNodeId || toDelete.has(nextActiveNodeId) || !nextNodes[nextActiveNodeId]) {
     if (target.parentId && nextNodes[target.parentId]) {
       // Navigate to parent or another sibling under parent if one exists
       const remainingSiblings = Object.values(nextNodes)
@@ -361,12 +368,21 @@ export function deleteSubtree(conv: Conversation, targetNodeId: string): Convers
     }
   }
 
+  const deletedAt = Date.now();
+  const nextDeletedNodeIds: Record<string, number> = {
+    ...(conv.deletedNodeIds ?? {}),
+  };
+  for (const id of toDelete) {
+    nextDeletedNodeIds[id] = deletedAt;
+  }
+
   return {
     ...conv,
-    updatedAt: Date.now(),
+    updatedAt: deletedAt,
     rootIds: nextRootIds,
     nodes: nextNodes,
     activeNodeId: nextActiveNodeId,
+    deletedNodeIds: nextDeletedNodeIds,
   };
 }
 
@@ -411,7 +427,8 @@ export function getBranchStats(conv: Conversation): BranchStats {
   let forkCount = 0;
   let maxDepth = 0;
 
-  if (conv.rootIds.length > 1) {
+  const validRootIds = Array.from(new Set(conv.rootIds)).filter((id) => Boolean(conv.nodes[id]));
+  if (validRootIds.length > 1) {
     forkCount += 1;
   }
 
@@ -438,10 +455,8 @@ export function getBranchStats(conv: Conversation): BranchStats {
     }
   };
 
-  for (const rootId of conv.rootIds) {
-    if (conv.nodes[rootId]) {
-      computeDepth(rootId, 1, new Set());
-    }
+  for (const rootId of validRootIds) {
+    computeDepth(rootId, 1, new Set());
   }
 
   return {
@@ -543,10 +558,12 @@ export function findBranchRootForNode(conv: Conversation, nodeId: string | null)
   if (!nodeId || !conv.nodes[nodeId]) return conv.rootIds[0] ?? null;
 
   let current: ChatNode | undefined = conv.nodes[nodeId];
+  let lastValidId: string = current.id;
   const visited = new Set<string>();
 
   while (current && !visited.has(current.id)) {
     visited.add(current.id);
+    lastValidId = current.id;
     if (current.parentId === null) {
       return current.id;
     }
@@ -556,7 +573,7 @@ export function findBranchRootForNode(conv: Conversation, nodeId: string | null)
     current = conv.nodes[current.parentId];
   }
 
-  return conv.rootIds[0] ?? null;
+  return lastValidId;
 }
 
 /**

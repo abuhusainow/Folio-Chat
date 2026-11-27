@@ -39,6 +39,32 @@ export function GraphNavigationBubble({
   const [searchScope, setSearchScope] = useState<SearchScope>('all');
   const [isLabelRevealed, setIsLabelRevealed] = useState(false);
   const revealTimerRef = useRef<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setQuery('');
+  }, [conversation.id]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     return () => {
@@ -77,7 +103,7 @@ export function GraphNavigationBubble({
   const isSearching = query.trim().length > 0;
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
       <button
         type="button"
         onPointerDown={(e) => e.stopPropagation()}
@@ -126,7 +152,7 @@ export function GraphNavigationBubble({
           onPointerDown={(e) => e.stopPropagation()}
           onWheel={(e) => e.stopPropagation()}
           aria-label="Branch-Navigation und Suche"
-          className="absolute top-full left-0 mt-1.5 z-40 w-[285px] max-w-[calc(100vw-32px)] max-h-[min(460px,calc(100vh-200px))] flex flex-col rounded-xl border border-slate-200 dark:border-slate-700/90 bg-white/98 dark:bg-[#141821]/98 shadow-xl backdrop-blur-md overflow-hidden"
+          className="absolute top-full left-0 mt-1.5 z-40 w-[285px] max-w-[calc(100vw-32px)] max-h-[min(380px,calc(100vh-200px))] flex flex-col rounded-xl border border-slate-200 dark:border-slate-700/90 bg-white/98 dark:bg-[#141821]/98 shadow-xl backdrop-blur-md overflow-hidden"
         >
       {/* Header */}
       <div className="px-3 py-2 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">

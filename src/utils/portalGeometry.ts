@@ -47,7 +47,21 @@ function round2(n: number): number {
  * live `<web-preview>` iframe without reparenting it in the DOM.
  */
 export function computePortalClipInset(geom: ComputedPortalGeometry): ElevatedPortalPlacement {
-  if (!geom.visible) {
+  if (
+    !geom.visible ||
+    !Number.isFinite(geom.clipLeft) ||
+    !Number.isFinite(geom.clipTop) ||
+    !Number.isFinite(geom.clipWidth) ||
+    !Number.isFinite(geom.clipHeight) ||
+    !Number.isFinite(geom.iframeLeft) ||
+    !Number.isFinite(geom.iframeTop) ||
+    !Number.isFinite(geom.iframeWidth) ||
+    !Number.isFinite(geom.iframeHeight) ||
+    geom.clipWidth < 0 ||
+    geom.clipHeight < 0 ||
+    geom.iframeWidth < 0 ||
+    geom.iframeHeight < 0
+  ) {
     return {
       absLeft: 0,
       absTop: 0,
@@ -93,14 +107,30 @@ export function computePortalGeometry(
 
   if (
     !rect ||
+    !viewport ||
+    !overlayOffset ||
     !Number.isFinite(rect.left) ||
     !Number.isFinite(rect.top) ||
     !Number.isFinite(rect.width) ||
     !Number.isFinite(rect.height) ||
+    !Number.isFinite(viewport.width) ||
+    !Number.isFinite(viewport.height) ||
+    !Number.isFinite(overlayOffset.left) ||
+    !Number.isFinite(overlayOffset.top) ||
     rect.width < 8 ||
     rect.height < 8 ||
     viewport.width <= 0 ||
     viewport.height <= 0
+  ) {
+    return hidden;
+  }
+
+  if (
+    clipRect &&
+    (!Number.isFinite(clipRect.left) ||
+      !Number.isFinite(clipRect.top) ||
+      !Number.isFinite(clipRect.right) ||
+      !Number.isFinite(clipRect.bottom))
   ) {
     return hidden;
   }
@@ -127,7 +157,7 @@ export function computePortalGeometry(
   const clipWidth = clipRight - clipLeft;
   const clipHeight = clipBottom - clipTop;
 
-  if (clipWidth < 8 || clipHeight < 8) {
+  if (!Number.isFinite(clipWidth) || !Number.isFinite(clipHeight) || clipWidth < 8 || clipHeight < 8) {
     return hidden;
   }
 

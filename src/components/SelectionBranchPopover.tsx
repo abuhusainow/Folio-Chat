@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   BookmarkPlus,
@@ -159,6 +159,10 @@ export function SelectionBranchPopover({
   colorTrayOpenRef.current = colorTrayOpen;
 
   const noteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const customColorInputRef = useRef<HTMLInputElement | null>(null);
+  const selectionUpdateTimerRef = useRef<number | null>(null);
+  const [measuredPos, setMeasuredPos] = useState<{ left: number; top: number } | null>(null);
 
   const effectiveColorPrefs = useMemo(
     () => colorPrefs ?? createDefaultColorPrefs(),
@@ -174,6 +178,13 @@ export function SelectionBranchPopover({
     () => getLastUsedHighlightColor(effectiveColorPrefs),
     [effectiveColorPrefs]
   );
+
+  const [customTrayColor, setCustomTrayColor] = useState<string>(lastUsedColor);
+  useEffect(() => {
+    if (colorTrayOpen) {
+      setCustomTrayColor(lastUsedColor);
+    }
+  }, [colorTrayOpen, lastUsedColor]);
 
   const extractCurrentSelection = useCallback((): SelectionState | null => {
     const sel = window.getSelection();
@@ -195,18 +206,16 @@ export function SelectionBranchPopover({
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return null;
 
-    const clampedLeft = Math.max(
-      180,
-      Math.min(window.innerWidth - 180, rect.left + rect.width / 2)
-    );
-    const top = Math.max(64, rect.top - 10);
-    const noteText = rawText.slice(0, 4000);
-    const anchor = extractSelectionAnchor(branchableEl, range, noteText);
+    const pad = 12;
+    const rawCenterX = rect.left + rect.width / 2;
+    const clampedLeft = Math.min(Math.max(rawCenterX, pad), Math.max(pad, window.innerWidth - pad));
+    const top = Math.min(Math.max(64, rect.top - 10), Math.max(64, window.innerHeight - pad));
+    const anchor = extractSelectionAnchor(branchableEl, range, rawText);
 
     return {
       nodeId,
-      text: rawText.slice(0, 280),
-      noteText,
+      text: rawText,
+      noteText: rawText,
       anchor,
       top,
       left: clampedLeft,
@@ -245,7 +254,15 @@ export function SelectionBranchPopover({
   );
 
   useEffect(() => {
+    const clearPendingSelectionUpdate = () => {
+      if (selectionUpdateTimerRef.current !== null) {
+        window.clearTimeout(selectionUpdateTimerRef.current);
+        selectionUpdateTimerRef.current = null;
+      }
+    };
+
     const updateSelection = () => {
+      selectionUpdateTimerRef.current = null;
       const next = extractCurrentSelection();
       if (next) {
         setConfirmPill(null);
@@ -257,24 +274,30 @@ export function SelectionBranchPopover({
       }
     };
 
+    const scheduleSelectionUpdate = () => {
+      clearPendingSelectionUpdate();
+      selectionUpdateTimerRef.current = window.setTimeout(updateSelection, 10);
+    };
+
     const handleMouseUp = (e: MouseEvent) => {
       if (e.target instanceof Element && e.target.closest('[data-selection-popover="true"]')) {
         return;
       }
-      window.setTimeout(updateSelection, 10);
+      scheduleSelectionUpdate();
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.target instanceof Element && e.target.closest('[data-selection-popover="true"]')) {
         return;
       }
-      window.setTimeout(updateSelection, 10);
+      scheduleSelectionUpdate();
     };
 
     const handleMouseDown = (e: MouseEvent) => {
       if (e.target instanceof Element && e.target.closest('[data-selection-popover="true"]')) {
         return;
       }
+      clearPendingSelectionUpdate();
       setSelection(null);
       setColorTrayOpen(false);
       setConfirmPill(null);
@@ -283,12 +306,23 @@ export function SelectionBranchPopover({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (confirmPillRef.current) {
+          e.preventDefault();
           e.stopPropagation();
+          clearPendingSelectionUpdate();
           setConfirmPill(null);
           return;
         }
         if (colorTrayOpenRef.current) {
+          e.preventDefault();
           e.stopPropagation();
+          setColorTrayOpen(false);
+          return;
+        }
+        if (selectionRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+          clearPendingSelectionUpdate();
+          setSelection(null);
           setColorTrayOpen(false);
           return;
         }
@@ -340,6 +374,7 @@ export function SelectionBranchPopover({
     document.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      clearPendingSelectionUpdate();
       document.removeEventListener('mouseup', handleMouseUp);
       document.removeEventListener('keyup', handleKeyUp);
       document.removeEventListener('mousedown', handleMouseDown);
@@ -365,35 +400,106 @@ export function SelectionBranchPopover({
     return () => window.clearTimeout(timer);
   }, [confirmPill, isHovered, isNoteFocused, isColorPickerOpen]);
 
-  // Close confirm pill immediately on scroll outside the popover
+  // Close active popover immediately on scroll outside the popover or viewport resize
+  const hasActivePopover = Boolean(confirmPill || selection);
   useEffect(() => {
-    if (!confirmPill) return;
+    if (!hasActivePopover) return;
     const handleScroll = (e: Event) => {
       if (e.target instanceof Element && e.target.closest('[data-selection-popover="true"]')) {
         return;
       }
       setConfirmPill(null);
+      setSelection(null);
+      setColorTrayOpen(false);
+    };
+    const handleResize = () => {
+      if (selectionRef.current) {
+        setSelection(null);
+        setColorTrayOpen(false);
+      }
     };
     window.addEventListener('scroll', handleScroll, true);
-    return () => window.removeEventListener('scroll', handleScroll, true);
-  }, [confirmPill]);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [hasActivePopover]);
+
+  // Measure rendered popover and clamp both horizontally and vertically inside viewport
+  const targetAnchorTop = confirmPill?.top ?? selection?.top ?? null;
+  const targetAnchorLeft = confirmPill?.left ?? selection?.left ?? null;
+  const activeMode = confirmPill ? 'confirm' : selection ? 'selection' : 'none';
+
+  const measureAndClamp = useCallback(() => {
+    const el = popoverRef.current;
+    if (!el || targetAnchorTop === null || targetAnchorLeft === null) return;
+    const pad = 12;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = el.getBoundingClientRect();
+    const halfWidth = rect.width / 2;
+
+    const clampedLeft =
+      rect.width + pad * 2 >= vw
+        ? vw / 2
+        : Math.min(Math.max(targetAnchorLeft, pad + halfWidth), vw - pad - halfWidth);
+    const minTop = Math.min(Math.max(pad + rect.height, 48), Math.max(pad, vh - pad));
+    const clampedTop = Math.min(Math.max(targetAnchorTop, minTop), Math.max(minTop, vh - pad));
+
+    setMeasuredPos((prev) =>
+      prev && prev.left === clampedLeft && prev.top === clampedTop
+        ? prev
+        : { left: clampedLeft, top: clampedTop }
+    );
+  }, [targetAnchorLeft, targetAnchorTop]);
+
+  useLayoutEffect(() => {
+    if (activeMode === 'none') {
+      setMeasuredPos(null);
+      return;
+    }
+    measureAndClamp();
+    window.addEventListener('resize', measureAndClamp);
+    return () => window.removeEventListener('resize', measureAndClamp);
+  }, [activeMode, measureAndClamp]);
+
+  // Commit custom color from color tray only on native `change` event (not every `input` drag pixel)
+  useEffect(() => {
+    const input = customColorInputRef.current;
+    if (!colorTrayOpen || !input) return;
+    const handleNativeChange = () => {
+      const current = selectionRef.current;
+      if (current) {
+        triggerCreateHighlight(current, input.value);
+      }
+    };
+    input.addEventListener('change', handleNativeChange);
+    return () => input.removeEventListener('change', handleNativeChange);
+  }, [colorTrayOpen, triggerCreateHighlight]);
 
   // Focus inline note textarea when opened
   useEffect(() => {
-    if (confirmPill?.noteOpen) {
-      window.setTimeout(() => {
-        noteTextareaRef.current?.focus();
-      }, 0);
-    }
+    if (!confirmPill?.noteOpen) return;
+    const timer = window.setTimeout(() => {
+      noteTextareaRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [confirmPill?.noteOpen, confirmPill?.highlightId]);
 
   if (confirmPill) {
     const activeColor = normalizeHexColor(confirmPill.color);
-    const pillLeft = Math.max(190, Math.min(window.innerWidth - 190, confirmPill.left));
-    const openTrayAbove = confirmPill.top > window.innerHeight - 170;
+    const fallbackPillLeft = Math.min(
+      Math.max(confirmPill.left, 12),
+      Math.max(12, window.innerWidth - 12)
+    );
+    const pillLeft = measuredPos?.left ?? fallbackPillLeft;
+    const pillTop = measuredPos?.top ?? confirmPill.top;
+    const openTrayAbove = pillTop > window.innerHeight - 170;
 
     return (
       <div
+        ref={popoverRef}
         data-selection-popover="true"
         data-testid="highlight-confirm-pill"
         role="toolbar"
@@ -401,7 +507,7 @@ export function SelectionBranchPopover({
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => setIsHovered(false)}
         style={{
-          top: `${confirmPill.top}px`,
+          top: `${pillTop}px`,
           left: `${pillLeft}px`,
           transform: 'translate(-50%, -100%)',
         }}
@@ -582,16 +688,19 @@ export function SelectionBranchPopover({
     onQueueBranchSelection(nodeId, text);
   };
 
-  const openColorTrayAbove = selection.top > window.innerHeight - 120;
+  const selectionLeft = measuredPos?.left ?? selection.left;
+  const selectionTop = measuredPos?.top ?? selection.top;
+  const openColorTrayAbove = selectionTop > window.innerHeight - 120;
 
   return (
     <div
+      ref={popoverRef}
       data-selection-popover="true"
       role="toolbar"
       aria-label="Ausgewählte Textstelle verzweigen oder markieren"
       style={{
-        top: `${selection.top}px`,
-        left: `${selection.left}px`,
+        top: `${selectionTop}px`,
+        left: `${selectionLeft}px`,
         transform: 'translate(-50%, -100%)',
       }}
       className="fixed z-50"
@@ -717,11 +826,12 @@ export function SelectionBranchPopover({
           >
             <Palette className="h-3 w-3" aria-hidden="true" />
             <input
+              ref={customColorInputRef}
               type="color"
-              defaultValue={lastUsedColor}
+              value={customTrayColor}
               aria-label="Eigene Markierungsfarbe wählen"
               onChange={(e) => {
-                triggerCreateHighlight(selection, e.target.value);
+                setCustomTrayColor(normalizeHexColor(e.target.value));
               }}
               className="absolute inset-0 h-full w-full opacity-0 cursor-pointer"
             />

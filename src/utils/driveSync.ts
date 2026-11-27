@@ -13,6 +13,7 @@ import type {
   SyncIndexConversationEntry,
   SyncWithGoogleDriveOptions,
 } from '../types/sync';
+import { reconcileDuplicateGeminiConversations } from './geminiSync';
 
 export const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 export const DRIVE_UPLOAD_API_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -45,6 +46,38 @@ export class DriveApiError extends Error {
   }
 }
 
+export class DriveCorruptDataError extends Error {
+  constructor(message = 'Google Drive file contained invalid JSON') {
+    super(message);
+    this.name = 'DriveCorruptDataError';
+  }
+}
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const MAX_TRANSIENT_RETRIES = 2;
+const BASE_RETRY_DELAY_MS = 50;
+const MAX_RETRY_DELAY_MS = 1000;
+
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(MAX_RETRY_DELAY_MS, Math.round(seconds * 1000));
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, parsedDate - Date.now()));
+  }
+  return null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function escapeDriveQueryValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
@@ -57,6 +90,19 @@ async function safeReadErrorText(response: Response): Promise<string> {
   }
 }
 
+async function safeParseApiJson<T>(response: Response, context: string): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch (err) {
+    const details = err instanceof Error ? err.message : undefined;
+    throw new DriveApiError(
+      response.status || 500,
+      `Google Drive API returned invalid JSON for ${context}`,
+      details
+    );
+  }
+}
+
 async function driveFetch(
   fetchImpl: typeof fetch,
   accessToken: string,
@@ -66,30 +112,41 @@ async function driveFetch(
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${accessToken}`);
 
-  const response = await fetchImpl(url, {
-    ...init,
-    headers,
-  });
+  for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt += 1) {
+    const response = await fetchImpl(url, {
+      ...init,
+      headers,
+    });
 
-  if (response.status === 401) {
-    const details = await safeReadErrorText(response);
-    throw new DriveAuthError(
-      details
-        ? `Google Drive authentication failed (401): ${details.slice(0, 200)}`
-        : 'Google Drive authentication expired or invalid (401)'
-    );
+    if (response.status === 401) {
+      const details = await safeReadErrorText(response);
+      throw new DriveAuthError(
+        details
+          ? `Google Drive authentication failed (401): ${details.slice(0, 200)}`
+          : 'Google Drive authentication expired or invalid (401)'
+      );
+    }
+
+    if (!response.ok) {
+      if (RETRYABLE_HTTP_STATUSES.has(response.status) && attempt < MAX_TRANSIENT_RETRIES) {
+        const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('Retry-After') ?? null);
+        const backoffMs = Math.min(MAX_RETRY_DELAY_MS, BASE_RETRY_DELAY_MS * Math.pow(2, attempt));
+        await sleepMs(retryAfterMs ?? backoffMs);
+        continue;
+      }
+
+      const details = await safeReadErrorText(response);
+      throw new DriveApiError(
+        response.status,
+        `Google Drive API request failed (${response.status})`,
+        details || undefined
+      );
+    }
+
+    return response;
   }
 
-  if (!response.ok) {
-    const details = await safeReadErrorText(response);
-    throw new DriveApiError(
-      response.status,
-      `Google Drive API request failed (${response.status})`,
-      details || undefined
-    );
-  }
-
-  return response;
+  throw new DriveApiError(500, 'Google Drive API request failed after retries');
 }
 
 /**
@@ -102,11 +159,11 @@ export async function fetchGoogleUserProfile(
 ): Promise<DriveUserProfile> {
   const url = `${DRIVE_API_BASE}/about?fields=${encodeURIComponent('user(emailAddress,displayName)')}`;
   const response = await driveFetch(fetchImpl, accessToken, url, { method: 'GET' });
-  const data = (await response.json()) as {
+  const data = await safeParseApiJson<{
     user?: { emailAddress?: string; displayName?: string };
-  };
+  }>(response, 'about');
 
-  const emailAddress = data.user?.emailAddress?.trim();
+  const emailAddress = data?.user?.emailAddress?.trim();
   if (!emailAddress) {
     throw new DriveApiError(500, 'Google Drive about response did not contain a user email address');
   }
@@ -134,23 +191,23 @@ interface DriveFileListItem {
   modifiedTime?: string;
 }
 
-async function findAppDataFileByName(
+async function findAppDataFilesByName(
   fetchImpl: typeof fetch,
   accessToken: string,
   name: string
-): Promise<DriveFileListItem | null> {
+): Promise<DriveFileListItem[]> {
   const q = `name='${escapeDriveQueryValue(name)}' and trashed=false`;
   const params = new URLSearchParams({
     spaces: 'appDataFolder',
     q,
     fields: 'files(id,name,modifiedTime)',
     orderBy: 'modifiedTime desc',
-    pageSize: '10',
+    pageSize: '20',
   });
   const url = `${DRIVE_API_BASE}/files?${params.toString()}`;
   const response = await driveFetch(fetchImpl, accessToken, url, { method: 'GET' });
-  const data = (await response.json()) as { files?: DriveFileListItem[] };
-  return data.files && data.files.length > 0 ? data.files[0] : null;
+  const data = await safeParseApiJson<{ files?: DriveFileListItem[] }>(response, 'files.list');
+  return Array.isArray(data?.files) ? data.files : [];
 }
 
 async function downloadAppDataJson<T>(
@@ -160,7 +217,12 @@ async function downloadAppDataJson<T>(
 ): Promise<T> {
   const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`;
   const response = await driveFetch(fetchImpl, accessToken, url, { method: 'GET' });
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch (err) {
+    const details = err instanceof Error ? err.message : 'Invalid JSON';
+    throw new DriveCorruptDataError(`Corrupted JSON in Drive file ${fileId}: ${details}`);
+  }
 }
 
 async function createAppDataJsonFile(
@@ -195,8 +257,8 @@ async function createAppDataJsonFile(
     body,
   });
 
-  const created = (await response.json()) as { id?: string };
-  if (!created.id) {
+  const created = await safeParseApiJson<{ id?: string }>(response, `create ${name}`);
+  if (!created?.id) {
     throw new DriveApiError(500, `Google Drive did not return a file ID for ${name}`);
   }
   return created.id;
@@ -216,8 +278,27 @@ async function updateAppDataJsonFile(
     },
     body: JSON.stringify(data),
   });
-  const updated = (await response.json()) as { id?: string };
-  return updated.id || fileId;
+  const updated = await safeParseApiJson<{ id?: string }>(response, `update ${fileId}`);
+  return updated?.id || fileId;
+}
+
+async function upsertAppDataJsonFile(
+  fetchImpl: typeof fetch,
+  accessToken: string,
+  fileId: string | null | undefined,
+  name: string,
+  data: unknown
+): Promise<string> {
+  if (fileId) {
+    try {
+      return await updateAppDataJsonFile(fetchImpl, accessToken, fileId, data);
+    } catch (err) {
+      if (!(err instanceof DriveApiError && err.status === 404)) {
+        throw err;
+      }
+    }
+  }
+  return createAppDataJsonFile(fetchImpl, accessToken, name, data);
 }
 
 async function deleteAppDataFile(
@@ -238,15 +319,18 @@ async function deleteAppDataFile(
 }
 
 function normalizeSyncIndex(raw: unknown): SyncIndex {
-  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<SyncIndex>;
+  const obj = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Partial<SyncIndex>;
   const conversations: Record<string, SyncIndexConversationEntry> = {};
-  if (obj.conversations && typeof obj.conversations === 'object') {
+  if (obj.conversations && typeof obj.conversations === 'object' && !Array.isArray(obj.conversations)) {
     for (const [id, entry] of Object.entries(obj.conversations)) {
       if (
         entry &&
         typeof entry === 'object' &&
+        !Array.isArray(entry) &&
         typeof entry.driveFileId === 'string' &&
-        typeof entry.updatedAt === 'number'
+        entry.driveFileId.trim().length > 0 &&
+        typeof entry.updatedAt === 'number' &&
+        Number.isFinite(entry.updatedAt)
       ) {
         conversations[id] = {
           updatedAt: entry.updatedAt,
@@ -257,7 +341,7 @@ function normalizeSyncIndex(raw: unknown): SyncIndex {
   }
 
   const tombstones: ConversationTombstones = {};
-  if (obj.tombstones && typeof obj.tombstones === 'object') {
+  if (obj.tombstones && typeof obj.tombstones === 'object' && !Array.isArray(obj.tombstones)) {
     for (const [id, ts] of Object.entries(obj.tombstones)) {
       if (typeof ts === 'number' && Number.isFinite(ts)) {
         tombstones[id] = ts;
@@ -267,10 +351,24 @@ function normalizeSyncIndex(raw: unknown): SyncIndex {
 
   return {
     version: 1,
-    updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : 0,
+    updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
     conversations,
     tombstones,
   };
+}
+
+function isValidConversation(raw: unknown, expectedId?: string): raw is Conversation {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const conv = raw as Partial<Conversation>;
+  if (typeof conv.id !== 'string' || conv.id.trim().length === 0) return false;
+  if (expectedId !== undefined && conv.id !== expectedId) return false;
+  if (typeof conv.title !== 'string') return false;
+  if (typeof conv.createdAt !== 'number' || !Number.isFinite(conv.createdAt)) return false;
+  if (typeof conv.updatedAt !== 'number' || !Number.isFinite(conv.updatedAt)) return false;
+  if (!Array.isArray(conv.rootIds)) return false;
+  if (!conv.nodes || typeof conv.nodes !== 'object' || Array.isArray(conv.nodes)) return false;
+  if (conv.activeNodeId !== null && typeof conv.activeNodeId !== 'string') return false;
+  return true;
 }
 
 function uniqueOrderedStrings(primary: string[] | undefined, secondary: string[] | undefined): string[] {
@@ -294,6 +392,12 @@ function mergeChatNode(newerNode: ChatNode, olderNode: ChatNode): ChatNode {
     ...newerNode,
     // Keep non-empty content if newer happened to be empty while older had text.
     content: newerNode.content !== '' ? newerNode.content : olderNode.content,
+    // Clearable user-edited/transient fields must strictly follow newerNode (never resurrect cleared values from olderNode).
+    branchColor: newerNode.branchColor,
+    branchColorScope: newerNode.branchColorScope,
+    branchLabel: newerNode.branchLabel,
+    error: newerNode.error,
+    feedback: newerNode.feedback,
     // Preserve immutable-ish metadata if missing on newer.
     sourceQuote: newerNode.sourceQuote ?? olderNode.sourceQuote,
     geminiChatId: newerNode.geminiChatId ?? olderNode.geminiChatId,
@@ -305,6 +409,11 @@ function mergeChatNode(newerNode: ChatNode, olderNode: ChatNode): ChatNode {
     mergeParentIds: newerNode.mergeParentIds ?? olderNode.mergeParentIds,
     mergeSourceNodeIds: newerNode.mergeSourceNodeIds ?? olderNode.mergeSourceNodeIds,
   };
+  if (merged.branchColor === undefined) delete merged.branchColor;
+  if (merged.branchColorScope === undefined) delete merged.branchColorScope;
+  if (merged.branchLabel === undefined) delete merged.branchLabel;
+  if (merged.error === undefined) delete merged.error;
+  if (merged.feedback === undefined) delete merged.feedback;
   return merged;
 }
 
@@ -313,21 +422,37 @@ function mergeConversationNotes(
   olderNotes: ConversationNotes | undefined
 ): ConversationNotes | undefined {
   if (!newerNotes && !olderNotes) return undefined;
-  if (!newerNotes) return olderNotes;
-  if (!olderNotes) return newerNotes;
+  if (!newerNotes) {
+    return {
+      docTitle: olderNotes!.docTitle ?? '',
+      highlights: Array.isArray(olderNotes!.highlights) ? olderNotes!.highlights : [],
+      blocks: Array.isArray(olderNotes!.blocks) ? olderNotes!.blocks : [],
+    };
+  }
+  if (!olderNotes) {
+    return {
+      docTitle: newerNotes.docTitle ?? '',
+      highlights: Array.isArray(newerNotes.highlights) ? newerNotes.highlights : [],
+      blocks: Array.isArray(newerNotes.blocks) ? newerNotes.blocks : [],
+    };
+  }
 
-  const docTitle = newerNotes.docTitle || olderNotes.docTitle;
+  const docTitle = newerNotes.docTitle || olderNotes.docTitle || '';
+  const newerHighlights = Array.isArray(newerNotes.highlights) ? newerNotes.highlights : [];
+  const olderHighlights = Array.isArray(olderNotes.highlights) ? olderNotes.highlights : [];
+  const newerBlocks = Array.isArray(newerNotes.blocks) ? newerNotes.blocks : [];
+  const olderBlocks = Array.isArray(olderNotes.blocks) ? olderNotes.blocks : [];
 
   // Merge highlights by highlight.id, keeping the one with the newer updatedAt.
   const olderHighlightMap = new Map<string, ChatNoteHighlight>();
-  for (const h of olderNotes.highlights) {
+  for (const h of olderHighlights) {
     olderHighlightMap.set(h.id, h);
   }
 
   const mergedHighlights: ChatNoteHighlight[] = [];
   const seenHighlightIds = new Set<string>();
 
-  for (const nh of newerNotes.highlights) {
+  for (const nh of newerHighlights) {
     seenHighlightIds.add(nh.id);
     const oh = olderHighlightMap.get(nh.id);
     if (!oh) {
@@ -337,7 +462,7 @@ function mergeConversationNotes(
     }
   }
 
-  for (const oh of olderNotes.highlights) {
+  for (const oh of olderHighlights) {
     if (!seenHighlightIds.has(oh.id)) {
       seenHighlightIds.add(oh.id);
       mergedHighlights.push(oh);
@@ -345,15 +470,15 @@ function mergeConversationNotes(
   }
 
   // Merge blocks without losing blocks from either side.
-  const mergedBlocks: NoteDocumentBlock[] = [...newerNotes.blocks];
-  const seenBlockIds = new Set(newerNotes.blocks.map((b) => b.id));
+  const mergedBlocks: NoteDocumentBlock[] = [...newerBlocks];
+  const seenBlockIds = new Set(newerBlocks.map((b) => b.id));
   const seenCalloutHighlightIds = new Set(
-    newerNotes.blocks
+    newerBlocks
       .filter((b): b is Extract<NoteDocumentBlock, { type: 'callout' }> => b.type === 'callout')
       .map((b) => b.highlightId)
   );
 
-  for (const ob of olderNotes.blocks) {
+  for (const ob of olderBlocks) {
     if (seenBlockIds.has(ob.id)) continue;
     if (ob.type === 'callout' && seenCalloutHighlightIds.has(ob.highlightId)) {
       continue;
@@ -380,15 +505,44 @@ function mergeConversationNotes(
  * - `notes.blocks` are merged without losing blocks from either side.
  */
 export function mergeConversations(local: Conversation, remote: Conversation): Conversation {
-  const localIsNewer = local.updatedAt >= remote.updatedAt;
+  const localUpdatedAt = Number.isFinite(local.updatedAt) ? local.updatedAt : 0;
+  const remoteUpdatedAt = Number.isFinite(remote.updatedAt) ? remote.updatedAt : 0;
+  const localCreatedAt = Number.isFinite(local.createdAt) ? local.createdAt : localUpdatedAt;
+  const remoteCreatedAt = Number.isFinite(remote.createdAt) ? remote.createdAt : remoteUpdatedAt;
+
+  const localIsNewer = localUpdatedAt >= remoteUpdatedAt;
   const newer = localIsNewer ? local : remote;
   const older = localIsNewer ? remote : local;
 
+  const newerNodes =
+    newer.nodes && typeof newer.nodes === 'object' && !Array.isArray(newer.nodes) ? newer.nodes : {};
+  const olderNodes =
+    older.nodes && typeof older.nodes === 'object' && !Array.isArray(older.nodes) ? older.nodes : {};
+
+  // Merge node-level tombstones from both sides so deleted branches are never resurrected.
+  const mergedDeletedNodeIds: Record<string, number> = {};
+  for (const src of [older.deletedNodeIds, newer.deletedNodeIds]) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    for (const [id, ts] of Object.entries(src)) {
+      if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+        mergedDeletedNodeIds[id] = Math.max(mergedDeletedNodeIds[id] ?? 0, ts);
+      }
+    }
+  }
+  const hasDeletedNodes = Object.keys(mergedDeletedNodeIds).length > 0;
+
+  const deletedNodeChatIds = new Set<string>();
   const mergedNodes: Record<string, ChatNode> = {};
-  const allNodeIds = new Set([...Object.keys(older.nodes), ...Object.keys(newer.nodes)]);
+  const allNodeIds = new Set([...Object.keys(olderNodes), ...Object.keys(newerNodes)]);
   for (const nodeId of allNodeIds) {
-    const newerNode = newer.nodes[nodeId];
-    const olderNode = older.nodes[nodeId];
+    const newerNode = newerNodes[nodeId];
+    const olderNode = olderNodes[nodeId];
+    const deletedAt = mergedDeletedNodeIds[nodeId];
+    if (deletedAt !== undefined) {
+      if (newerNode?.geminiChatId) deletedNodeChatIds.add(newerNode.geminiChatId);
+      if (olderNode?.geminiChatId) deletedNodeChatIds.add(olderNode.geminiChatId);
+      continue;
+    }
     if (newerNode && olderNode) {
       mergedNodes[nodeId] = mergeChatNode(newerNode, olderNode);
     } else if (newerNode) {
@@ -398,30 +552,99 @@ export function mergeConversations(local: Conversation, remote: Conversation): C
     }
   }
 
-  const combinedRootIds = uniqueOrderedStrings(newer.rootIds, older.rootIds);
+  // Strip references to deleted nodes from surviving mergeParentIds / mergeSourceNodeIds.
+  if (hasDeletedNodes) {
+    for (const [id, node] of Object.entries(mergedNodes)) {
+      const cleanedParents = node.mergeParentIds?.filter((pid) => mergedDeletedNodeIds[pid] === undefined);
+      const cleanedSources = node.mergeSourceNodeIds?.filter(
+        (sid) => mergedDeletedNodeIds[sid] === undefined
+      );
+      const parentsChanged =
+        node.mergeParentIds !== undefined && cleanedParents!.length !== node.mergeParentIds.length;
+      const sourcesChanged =
+        node.mergeSourceNodeIds !== undefined &&
+        cleanedSources!.length !== node.mergeSourceNodeIds.length;
+      if (parentsChanged || sourcesChanged) {
+        const updated: ChatNode = { ...node };
+        if (cleanedParents && cleanedParents.length > 0) {
+          updated.mergeParentIds = cleanedParents;
+        } else if (parentsChanged) {
+          delete updated.mergeParentIds;
+        }
+        if (cleanedSources && cleanedSources.length > 0) {
+          updated.mergeSourceNodeIds = cleanedSources;
+        } else if (sourcesChanged) {
+          delete updated.mergeSourceNodeIds;
+        }
+        mergedNodes[id] = updated;
+      }
+    }
+  }
+
+  // Repair any surviving orphan nodes whose parentId was deleted (or is missing from mergedNodes)
+  // by re-attaching them to their nearest surviving ancestor, or promoting them to root if none exists.
+  const promotedRootIds: string[] = [];
+  for (const [id, node] of Object.entries(mergedNodes)) {
+    if (node.parentId === null || mergedNodes[node.parentId]) continue;
+
+    const visited = new Set<string>([id]);
+    let cursor: string | null = node.parentId;
+    let survivingAncestorId: string | null = null;
+
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      if (mergedNodes[cursor]) {
+        survivingAncestorId = cursor;
+        break;
+      }
+      const deletedAncestor: ChatNode | undefined = newerNodes[cursor] ?? olderNodes[cursor];
+      cursor = deletedAncestor ? deletedAncestor.parentId : null;
+    }
+
+    mergedNodes[id] = {
+      ...node,
+      parentId: survivingAncestorId,
+    };
+    if (survivingAncestorId === null) {
+      promotedRootIds.push(id);
+    }
+  }
+
+  const combinedRootIds = uniqueOrderedStrings(
+    uniqueOrderedStrings(
+      Array.isArray(newer.rootIds) ? newer.rootIds : undefined,
+      Array.isArray(older.rootIds) ? older.rootIds : undefined
+    ),
+    promotedRootIds
+  );
   const rootIds =
     Object.keys(mergedNodes).length > 0
       ? combinedRootIds.filter((id) => Boolean(mergedNodes[id]))
       : combinedRootIds;
 
-  let activeNodeId: string | null = newer.activeNodeId;
-  if (activeNodeId !== null && !mergedNodes[activeNodeId]) {
-    activeNodeId =
-      older.activeNodeId !== null && mergedNodes[older.activeNodeId] ? older.activeNodeId : null;
-  }
+  const activeNodeId: string | null =
+    newer.activeNodeId !== null && mergedNodes[newer.activeNodeId]
+      ? newer.activeNodeId
+      : older.activeNodeId !== null && mergedNodes[older.activeNodeId]
+        ? older.activeNodeId
+        : (rootIds[0] ?? null);
 
+  const survivingNodeChatIds = new Set<string>();
+  for (const node of Object.values(mergedNodes)) {
+    if (node.geminiChatId) survivingNodeChatIds.add(node.geminiChatId);
+  }
   const linkedGeminiChatIds = uniqueOrderedStrings(
     newer.linkedGeminiChatIds,
     older.linkedGeminiChatIds
-  );
+  ).filter((chatId) => !deletedNodeChatIds.has(chatId) || survivingNodeChatIds.has(chatId));
 
   const mergedNotes = mergeConversationNotes(newer.notes, older.notes);
 
   const result: Conversation = {
     id: local.id,
     title: newer.title,
-    createdAt: Math.min(local.createdAt, remote.createdAt),
-    updatedAt: Math.max(local.updatedAt, remote.updatedAt),
+    createdAt: Math.min(localCreatedAt, remoteCreatedAt),
+    updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
     rootIds,
     nodes: mergedNodes,
     activeNodeId,
@@ -435,7 +658,12 @@ export function mergeConversations(local: Conversation, remote: Conversation): C
   if (contextMode !== undefined) result.contextMode = contextMode;
 
   const rootGeminiChatId = newer.rootGeminiChatId ?? older.rootGeminiChatId;
-  if (rootGeminiChatId !== undefined) result.rootGeminiChatId = rootGeminiChatId;
+  if (
+    rootGeminiChatId !== undefined &&
+    (!deletedNodeChatIds.has(rootGeminiChatId) || survivingNodeChatIds.has(rootGeminiChatId))
+  ) {
+    result.rootGeminiChatId = rootGeminiChatId;
+  }
 
   if (linkedGeminiChatIds.length > 0) {
     result.linkedGeminiChatIds = linkedGeminiChatIds;
@@ -447,6 +675,10 @@ export function mergeConversations(local: Conversation, remote: Conversation): C
 
   if (mergedNotes !== undefined) {
     result.notes = mergedNotes;
+  }
+
+  if (hasDeletedNodes) {
+    result.deletedNodeIds = mergedDeletedNodeIds;
   }
 
   return result;
@@ -493,30 +725,68 @@ export async function syncWithGoogleDrive(
     now = () => Date.now(),
   } = options;
 
-  // 1. Read or initialize remote sync index.
-  const existingIndexFile = await findAppDataFileByName(
+  // 1. Read or initialize remote sync index (merging & cleaning up duplicate index files if present).
+  const existingIndexFiles = await findAppDataFilesByName(
     fetchImpl,
     accessToken,
     SYNC_INDEX_FILENAME
   );
 
-  let remoteIndex: SyncIndex;
-  let indexFileId: string | null = existingIndexFile?.id ?? null;
+  let remoteIndex: SyncIndex = normalizeSyncIndex(null);
+  let indexFileId: string | null = null;
+  let hadDuplicateIndexFiles = false;
+  let hadCorruptIndexFiles = false;
+  let firstCorruptIndexFileId: string | null = null;
+  const duplicateIndexFileIdsToDelete: string[] = [];
 
-  if (indexFileId) {
+  for (const file of existingIndexFiles) {
+    let parsed: SyncIndex;
     try {
-      const rawIndex = await downloadAppDataJson<unknown>(fetchImpl, accessToken, indexFileId);
-      remoteIndex = normalizeSyncIndex(rawIndex);
+      const rawIndex = await downloadAppDataJson<unknown>(fetchImpl, accessToken, file.id);
+      parsed = normalizeSyncIndex(rawIndex);
     } catch (err) {
       if (err instanceof DriveApiError && err.status === 404) {
-        indexFileId = null;
-        remoteIndex = normalizeSyncIndex(null);
-      } else {
-        throw err;
+        continue;
       }
+      if (err instanceof DriveCorruptDataError) {
+        hadCorruptIndexFiles = true;
+        if (indexFileId === null && firstCorruptIndexFileId === null) {
+          firstCorruptIndexFileId = file.id;
+        } else {
+          duplicateIndexFileIdsToDelete.push(file.id);
+        }
+        continue;
+      }
+      throw err;
     }
-  } else {
-    remoteIndex = normalizeSyncIndex(null);
+
+    if (indexFileId === null) {
+      indexFileId = file.id;
+      remoteIndex = parsed;
+      if (firstCorruptIndexFileId !== null) {
+        duplicateIndexFileIdsToDelete.push(firstCorruptIndexFileId);
+        firstCorruptIndexFileId = null;
+      }
+    } else {
+      hadDuplicateIndexFiles = true;
+      remoteIndex.updatedAt = Math.max(remoteIndex.updatedAt, parsed.updatedAt);
+      for (const [convId, entry] of Object.entries(parsed.conversations)) {
+        const existing = remoteIndex.conversations[convId];
+        if (!existing || entry.updatedAt > existing.updatedAt) {
+          remoteIndex.conversations[convId] = entry;
+        }
+      }
+      for (const [convId, ts] of Object.entries(parsed.tombstones)) {
+        remoteIndex.tombstones[convId] = Math.max(remoteIndex.tombstones[convId] ?? 0, ts);
+      }
+      duplicateIndexFileIdsToDelete.push(file.id);
+    }
+  }
+
+  // If every existing remote index file was corrupt, reuse the first one so Step 4 self-heals it.
+  if (indexFileId === null && firstCorruptIndexFileId !== null) {
+    indexFileId = firstCorruptIndexFileId;
+    firstCorruptIndexFileId = null;
   }
 
   // 2. Merge tombstones (keep max deletedAt per conversation ID).
@@ -549,12 +819,12 @@ export async function syncWithGoogleDrive(
   ]);
 
   const nextIndexConversations: Record<string, SyncIndexConversationEntry> = {};
-  const resultConversations: Conversation[] = [];
+  let resultConversations: Conversation[] = [];
 
   let uploaded = 0;
   let downloaded = 0;
   let deleted = 0;
-  let indexDirty = indexFileId === null;
+  let indexDirty = indexFileId === null || hadDuplicateIndexFiles || hadCorruptIndexFiles;
 
   for (const convId of allConvIds) {
     const localConv = localMap.get(convId);
@@ -593,14 +863,13 @@ export async function syncWithGoogleDrive(
 
     // Case A: Local only -> upload to Drive.
     if (aliveLocal && !aliveRemote) {
-      const driveFileId = remoteMeta
-        ? await updateAppDataJsonFile(fetchImpl, accessToken, remoteMeta.driveFileId, aliveLocal)
-        : await createAppDataJsonFile(
-            fetchImpl,
-            accessToken,
-            getConversationDriveFilename(convId),
-            aliveLocal
-          );
+      const driveFileId = await upsertAppDataJsonFile(
+        fetchImpl,
+        accessToken,
+        remoteMeta?.driveFileId,
+        getConversationDriveFilename(convId),
+        aliveLocal
+      );
       nextIndexConversations[convId] = {
         updatedAt: aliveLocal.updatedAt,
         driveFileId,
@@ -613,9 +882,9 @@ export async function syncWithGoogleDrive(
 
     // Case B: Remote only -> download from Drive.
     if (!aliveLocal && aliveRemote) {
-      let remoteConv: Conversation;
+      let rawRemoteConv: unknown;
       try {
-        remoteConv = await downloadAppDataJson<Conversation>(
+        rawRemoteConv = await downloadAppDataJson<unknown>(
           fetchImpl,
           accessToken,
           aliveRemote.driveFileId
@@ -626,9 +895,23 @@ export async function syncWithGoogleDrive(
           indexDirty = true;
           continue;
         }
+        if (err instanceof DriveCorruptDataError) {
+          // Skip corrupt remote-only file without crashing the rest of sync; keep index entry intact.
+          nextIndexConversations[convId] = aliveRemote;
+          continue;
+        }
         throw err;
       }
 
+      if (!isValidConversation(rawRemoteConv, convId)) {
+        nextIndexConversations[convId] = aliveRemote;
+        continue;
+      }
+
+      const remoteConv = rawRemoteConv;
+      if (remoteConv.updatedAt !== aliveRemote.updatedAt) {
+        indexDirty = true;
+      }
       nextIndexConversations[convId] = {
         updatedAt: remoteConv.updatedAt,
         driveFileId: aliveRemote.driveFileId,
@@ -650,13 +933,17 @@ export async function syncWithGoogleDrive(
       // Download remote conversation and merge losslessly.
       let remoteConv: Conversation | null = null;
       try {
-        remoteConv = await downloadAppDataJson<Conversation>(
+        const rawRemoteConv = await downloadAppDataJson<unknown>(
           fetchImpl,
           accessToken,
           aliveRemote.driveFileId
         );
+        remoteConv = isValidConversation(rawRemoteConv, convId) ? rawRemoteConv : null;
       } catch (err) {
-        if (err instanceof DriveApiError && err.status === 404) {
+        if (
+          (err instanceof DriveApiError && err.status === 404) ||
+          err instanceof DriveCorruptDataError
+        ) {
           remoteConv = null;
         } else {
           throw err;
@@ -664,10 +951,11 @@ export async function syncWithGoogleDrive(
       }
 
       if (!remoteConv) {
-        // Remote file missing; re-upload local conversation.
-        const driveFileId = await createAppDataJsonFile(
+        // Remote file missing or corrupted; heal by uploading local conversation.
+        const driveFileId = await upsertAppDataJsonFile(
           fetchImpl,
           accessToken,
+          aliveRemote.driveFileId,
           getConversationDriveFilename(convId),
           aliveLocal
         );
@@ -694,10 +982,11 @@ export async function syncWithGoogleDrive(
             updatedAt: Math.max(now(), remoteConv.updatedAt + 1),
           };
         }
-        const driveFileId = await updateAppDataJsonFile(
+        const driveFileId = await upsertAppDataJsonFile(
           fetchImpl,
           accessToken,
           aliveRemote.driveFileId,
+          getConversationDriveFilename(convId),
           merged
         );
         nextIndexConversations[convId] = {
@@ -707,6 +996,9 @@ export async function syncWithGoogleDrive(
         uploaded += 1;
         indexDirty = true;
       } else {
+        if (remoteConv.updatedAt !== aliveRemote.updatedAt) {
+          indexDirty = true;
+        }
         nextIndexConversations[convId] = {
           updatedAt: remoteConv.updatedAt,
           driveFileId: aliveRemote.driveFileId,
@@ -719,6 +1011,63 @@ export async function syncWithGoogleDrive(
 
       resultConversations.push(merged);
     }
+  }
+
+  // 3b. Reconcile cross-conversation duplicates that share the same native geminiChatId
+  // (e.g. a sub-branch prematurely imported as a standalone top-level chat on another device).
+  const preReconcileById = new Map(resultConversations.map((c) => [c.id, c]));
+  const reconciled = reconcileDuplicateGeminiConversations(resultConversations);
+  if (reconciled.changed) {
+    const reconciledAt = now();
+    for (const removedId of reconciled.removedConversationIds) {
+      const removedUpdatedAt = preReconcileById.get(removedId)?.updatedAt ?? 0;
+      mergedTombstones[removedId] = Math.max(
+        mergedTombstones[removedId] ?? 0,
+        reconciledAt,
+        removedUpdatedAt + 1
+      );
+      const driveFileId =
+        nextIndexConversations[removedId]?.driveFileId ??
+        remoteIndex.conversations[removedId]?.driveFileId;
+      if (driveFileId) {
+        await deleteAppDataFile(fetchImpl, accessToken, driveFileId);
+      }
+      delete nextIndexConversations[removedId];
+      deleted += 1;
+      indexDirty = true;
+    }
+
+    const updatedReconciledConversations: Conversation[] = [];
+    for (const conv of reconciled.conversations) {
+      const prevConv = preReconcileById.get(conv.id);
+      if (prevConv && !deepEqual(conv, prevConv)) {
+        const existingEntry = nextIndexConversations[conv.id];
+        let toUpload = conv;
+        if (existingEntry && toUpload.updatedAt <= existingEntry.updatedAt) {
+          toUpload = {
+            ...toUpload,
+            updatedAt: Math.max(reconciledAt, existingEntry.updatedAt + 1),
+          };
+        }
+        const driveFileId = await upsertAppDataJsonFile(
+          fetchImpl,
+          accessToken,
+          existingEntry?.driveFileId,
+          getConversationDriveFilename(toUpload.id),
+          toUpload
+        );
+        nextIndexConversations[toUpload.id] = {
+          updatedAt: toUpload.updatedAt,
+          driveFileId,
+        };
+        updatedReconciledConversations.push(toUpload);
+        uploaded += 1;
+        indexDirty = true;
+      } else {
+        updatedReconciledConversations.push(conv);
+      }
+    }
+    resultConversations = updatedReconciledConversations;
   }
 
   const syncedAt = now();
@@ -735,10 +1084,25 @@ export async function syncWithGoogleDrive(
       conversations: nextIndexConversations,
       tombstones: mergedTombstones,
     };
-    if (indexFileId) {
-      await updateAppDataJsonFile(fetchImpl, accessToken, indexFileId, nextIndex);
-    } else {
-      await createAppDataJsonFile(fetchImpl, accessToken, SYNC_INDEX_FILENAME, nextIndex);
+    indexFileId = await upsertAppDataJsonFile(
+      fetchImpl,
+      accessToken,
+      indexFileId,
+      SYNC_INDEX_FILENAME,
+      nextIndex
+    );
+  }
+
+  // 5. Clean up duplicate/corrupt extra index files only AFTER the merged index is persisted.
+  for (const dupFileId of duplicateIndexFileIdsToDelete) {
+    if (dupFileId === indexFileId) continue;
+    try {
+      await deleteAppDataFile(fetchImpl, accessToken, dupFileId);
+    } catch (err) {
+      if (err instanceof DriveAuthError) {
+        throw err;
+      }
+      // Best-effort cleanup; merged index is already safely written.
     }
   }
 

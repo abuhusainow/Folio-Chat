@@ -24,7 +24,8 @@ interface MarkdownGuardProps {
 }
 
 interface MarkdownGuardState {
-  failedForText: string | null;
+  hasError: boolean;
+  prevText: string;
 }
 
 /**
@@ -32,29 +33,34 @@ interface MarkdownGuardState {
  * sequence can never bubble up and unmount the chat workspace.
  */
 class MarkdownGuard extends Component<MarkdownGuardProps, MarkdownGuardState> {
-  state: MarkdownGuardState = { failedForText: null };
+  constructor(props: MarkdownGuardProps) {
+    super(props);
+    this.state = { hasError: false, prevText: props.fallbackText };
+  }
 
-  static getDerivedStateFromError(): MarkdownGuardState {
-    return { failedForText: '__error__' };
+  static getDerivedStateFromError(): Partial<MarkdownGuardState> {
+    return { hasError: true };
   }
 
   static getDerivedStateFromProps(
     props: MarkdownGuardProps,
     state: MarkdownGuardState
   ): MarkdownGuardState | null {
-    if (state.failedForText !== null && state.failedForText !== props.fallbackText) {
-      return { failedForText: null };
+    if (props.fallbackText !== state.prevText) {
+      return {
+        hasError: false,
+        prevText: props.fallbackText,
+      };
     }
     return null;
   }
 
   componentDidCatch(error: Error) {
     console.warn('Markdown rendering fallback triggered:', error.message);
-    this.setState({ failedForText: this.props.fallbackText });
   }
 
   render() {
-    if (this.state.failedForText !== null) {
+    if (this.state.hasError) {
       return <p className="whitespace-pre-wrap break-words">{this.props.fallbackText}</p>;
     }
     return this.props.children;
@@ -134,7 +140,13 @@ export function StreamingText({
       }
 
       const advance = remaining <= 18 ? remaining : Math.max(14, Math.ceil(remaining * 0.48));
-      const next = Math.min(targetLen, prev + advance);
+      let next = Math.min(targetLen, prev + advance);
+      if (next > 0 && next < targetLen) {
+        const lastCode = targetTextRef.current.charCodeAt(next - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          next = Math.min(targetLen, next + 1);
+        }
+      }
       displayedRef.current = next;
       setDisplayedLength(next);
 

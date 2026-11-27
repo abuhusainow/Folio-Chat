@@ -64,6 +64,7 @@ export function BranchQueueTray({
   const [expandedPos, setExpandedPos] = useState<{ x: number; y: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const dragOriginRef = useRef<{
+    pointerId: number;
     startX: number;
     startY: number;
     origX: number;
@@ -79,11 +80,19 @@ export function BranchQueueTray({
 
   // Clamp a coordinate cleanly inside the viewport
   const clampPosition = (pos: { x: number; y: number }, collapsed: boolean) => {
-    const estWidth = collapsed ? 88 : Math.min(392, window.innerWidth - 24);
-    const estHeight = collapsed ? 40 : Math.min(340, window.innerHeight - 100);
+    const estWidth = collapsed
+      ? 88
+      : Math.min(392, window.innerWidth - 24);
+    const estHeight = collapsed
+      ? 40
+      : Math.min(Math.round(window.innerHeight * 0.48) + 96, window.innerHeight - 76);
+    const measuredW =
+      trayRef.current && isCollapsed === collapsed ? trayRef.current.offsetWidth || estWidth : estWidth;
+    const measuredH =
+      trayRef.current && isCollapsed === collapsed ? trayRef.current.offsetHeight || estHeight : estHeight;
     return {
-      x: Math.max(12, Math.min(window.innerWidth - estWidth - 12, pos.x)),
-      y: Math.max(60, Math.min(window.innerHeight - estHeight - 12, pos.y)),
+      x: Math.max(12, Math.min(Math.max(12, window.innerWidth - measuredW - 12), pos.x)),
+      y: Math.max(60, Math.min(Math.max(60, window.innerHeight - measuredH - 12), pos.y)),
     };
   };
 
@@ -139,25 +148,47 @@ export function BranchQueueTray({
     return () => window.cancelAnimationFrame(frame);
   }, [focusedItemRequest, items, collapsedPos]);
 
-  // Keep custom dragged positions inside viewport on window resize
+  // Reset drag state if tray empties mid-drag
   useEffect(() => {
-    if (!collapsedPos && !expandedPos) return;
+    if (items.length === 0) {
+      setIsDragging(false);
+      dragOriginRef.current = null;
+    }
+  }, [items.length]);
+
+  // Auto-size textareas for pre-existing multi-line prompts on mount or re-expand
+  useEffect(() => {
+    if (isCollapsed || items.length === 0) return;
+    for (const item of items) {
+      const el = textareaRefs.current[item.id];
+      if (!el) continue;
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
+    }
+  }, [isCollapsed, items.length]);
+
+  // Keep custom dragged positions inside viewport on window resize
+  const hasCustomPos = Boolean(collapsedPos || expandedPos);
+  useEffect(() => {
+    if (!hasCustomPos) return;
     const onResize = () => {
       setCollapsedPos((prev) => (prev ? clampPosition(prev, true) : null));
       setExpandedPos((prev) => (prev ? clampPosition(prev, false) : null));
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [collapsedPos, expandedPos]);
+  }, [hasCustomPos]);
 
   if (items.length === 0) return null;
 
   const beginDrag = (e: ReactPointerEvent<HTMLElement>, allowOnButton = false) => {
+    if (e.button !== 0) return;
     if (!allowOnButton && e.target instanceof Element && e.target.closest('button')) return;
     const rect = trayRef.current?.getBoundingClientRect();
     if (!rect) return;
     setIsDragging(true);
     dragOriginRef.current = {
+      pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       origX: rect.left,
@@ -173,7 +204,7 @@ export function BranchQueueTray({
 
   const moveDrag = (e: ReactPointerEvent<HTMLElement>) => {
     const origin = dragOriginRef.current;
-    if (!isDragging || !origin) return;
+    if (!isDragging || !origin || origin.pointerId !== e.pointerId) return;
     const dx = e.clientX - origin.startX;
     const dy = e.clientY - origin.startY;
     if (!origin.moved && Math.hypot(dx, dy) > 4) {
@@ -183,8 +214,8 @@ export function BranchQueueTray({
     const width = trayRef.current?.offsetWidth ?? (isCollapsed ? 88 : 392);
     const height = trayRef.current?.offsetHeight ?? (isCollapsed ? 40 : 260);
     const nextPos = {
-      x: Math.max(12, Math.min(window.innerWidth - width - 12, origin.origX + dx)),
-      y: Math.max(60, Math.min(window.innerHeight - height - 12, origin.origY + dy)),
+      x: Math.max(12, Math.min(Math.max(12, window.innerWidth - width - 12), origin.origX + dx)),
+      y: Math.max(60, Math.min(Math.max(60, window.innerHeight - height - 12), origin.origY + dy)),
     };
     if (isCollapsed) {
       setCollapsedPos(nextPos);
@@ -197,7 +228,7 @@ export function BranchQueueTray({
 
   const endDrag = (e: ReactPointerEvent<HTMLElement>, onClickIfNotDragged?: () => void) => {
     const origin = dragOriginRef.current;
-    if (!isDragging) return;
+    if (!isDragging || (origin && origin.pointerId !== e.pointerId)) return;
     const wasDragged = Boolean(origin?.moved);
     setIsDragging(false);
     dragOriginRef.current = null;
@@ -245,6 +276,7 @@ export function BranchQueueTray({
           onPointerMove={moveDrag}
           onPointerUp={(e) => endDrag(e, handleExpand)}
           onPointerCancel={(e) => endDrag(e)}
+          onLostPointerCapture={(e) => endDrag(e)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
@@ -283,6 +315,7 @@ export function BranchQueueTray({
         onPointerMove={moveDrag}
         onPointerUp={(e) => endDrag(e)}
         onPointerCancel={(e) => endDrag(e)}
+        onLostPointerCapture={(e) => endDrag(e)}
         className={`px-3.5 py-2.5 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 select-none ${
           isDragging ? 'cursor-grabbing' : 'cursor-grab'
         }`}

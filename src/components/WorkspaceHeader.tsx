@@ -59,7 +59,15 @@ export function WorkspaceHeader({
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const [syncMenuOpen, setSyncMenuOpen] = useState(false);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
+  const highlightBtnRef = useRef<HTMLButtonElement | null>(null);
   const syncMenuRef = useRef<HTMLDivElement | null>(null);
+  const syncBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (viewMode === 'graph') {
+      setHighlightMenuOpen(false);
+    }
+  }, [viewMode]);
 
   useEffect(() => {
     if (!highlightMenuOpen) return;
@@ -70,8 +78,10 @@ export function WorkspaceHeader({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setHighlightMenuOpen(false);
+        highlightBtnRef.current?.focus();
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -91,8 +101,10 @@ export function WorkspaceHeader({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setSyncMenuOpen(false);
+        syncBtnRef.current?.focus();
       }
     };
     window.addEventListener('mousedown', onPointerDown);
@@ -161,6 +173,30 @@ export function WorkspaceHeader({
       <div
         role="tablist"
         aria-label="Ansichtsmodus"
+        onKeyDown={(e) => {
+          if (
+            e.key !== 'ArrowLeft' &&
+            e.key !== 'ArrowRight' &&
+            e.key !== 'Home' &&
+            e.key !== 'End'
+          ) {
+            return;
+          }
+          const tabs = Array.from(
+            e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+          ).filter((el) => el.offsetParent !== null);
+          if (tabs.length === 0) return;
+          const currentIndex = tabs.indexOf(document.activeElement as HTMLButtonElement);
+          if (currentIndex === -1) return;
+          e.preventDefault();
+          let nextIndex = currentIndex;
+          if (e.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabs.length;
+          else if (e.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+          else if (e.key === 'Home') nextIndex = 0;
+          else if (e.key === 'End') nextIndex = tabs.length - 1;
+          tabs[nextIndex].focus();
+          tabs[nextIndex].click();
+        }}
         className="inline-flex items-center gap-0.5 rounded-lg bg-slate-100/90 dark:bg-slate-800/75 p-0.5 shrink-0"
       >
         <button
@@ -251,6 +287,7 @@ export function WorkspaceHeader({
         {viewMode !== 'graph' && (
           <div ref={highlightMenuRef} className="relative">
             <button
+              ref={highlightBtnRef}
               type="button"
               onClick={() => {
                 setSyncMenuOpen(false);
@@ -485,6 +522,7 @@ export function WorkspaceHeader({
             {/* Consolidated Gemini Status & Sync Pill */}
             <div ref={syncMenuRef} className="relative">
               <button
+                ref={syncBtnRef}
                 type="button"
                 onClick={() => {
                   setHighlightMenuOpen(false);

@@ -197,6 +197,11 @@
         if (oldTimer !== undefined) {
           window.clearTimeout(oldTimer);
           pendingRevokeTimers.delete(oldestKey);
+          try {
+            origRevokeObjectURL(oldestKey);
+          } catch {
+            // Ignore
+          }
         }
       }
     }
@@ -522,6 +527,7 @@
       | 'GET_BLOB_TEXT'
       | 'EXTRACT_EDITOR_CODE'
       | 'GET_CAPTURED_HTML'
+      | 'CLEAR_CAPTURED_HTML'
       | 'PING';
     url?: string;
     targetId?: string;
@@ -587,15 +593,27 @@
       return;
     }
 
+    if (action === 'CLEAR_CAPTURED_HTML') {
+      capturedHtmlDocs.length = 0;
+      sendResponse({ reqId, ok: true });
+      return;
+    }
+
     if (action === 'GET_CAPTURED_HTML') {
       const hint = (detail.titleHint ?? '').trim().toLowerCase();
+      const hasSpecificHint = Boolean(
+        hint &&
+          hint !== 'interaktive visualisierung' &&
+          hint !== 'interaktive canvas-app' &&
+          hint !== 'interactive visualization'
+      );
       let matched: CapturedHtmlEntry | undefined;
-      if (hint && hint !== 'interaktive visualisierung') {
+      if (hasSpecificHint) {
         for (let i = capturedHtmlDocs.length - 1; i >= 0; i--) {
           const entry = capturedHtmlDocs[i];
+          const entryTitle = entry.title.trim().toLowerCase();
           if (
-            entry.title.toLowerCase().includes(hint) ||
-            hint.includes(entry.title.toLowerCase()) ||
+            (entryTitle && (entryTitle.includes(hint) || hint.includes(entryTitle))) ||
             entry.html.toLowerCase().includes(hint)
           ) {
             matched = entry;
@@ -603,7 +621,7 @@
           }
         }
       }
-      if (!matched && capturedHtmlDocs.length > 0) {
+      if (!matched && !hasSpecificHint && capturedHtmlDocs.length > 0) {
         matched = capturedHtmlDocs[capturedHtmlDocs.length - 1];
       }
       sendResponse({

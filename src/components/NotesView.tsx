@@ -132,7 +132,11 @@ class NoteMarkdownGuard extends Component<NoteMarkdownGuardProps, NoteMarkdownGu
     props: NoteMarkdownGuardProps,
     state: NoteMarkdownGuardState
   ): NoteMarkdownGuardState | null {
-    if (state.failedForText !== null && state.failedForText !== props.fallbackText) {
+    if (
+      state.failedForText !== null &&
+      state.failedForText !== '__error__' &&
+      state.failedForText !== props.fallbackText
+    ) {
       return { failedForText: null };
     }
     return null;
@@ -335,6 +339,12 @@ export function NotesView({
   const docScrollRef = useRef<HTMLDivElement>(null);
   const blockElementRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const pulseTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const onClearFocusHighlightRef = useRef(onClearFocusHighlight);
+
+  useEffect(() => {
+    onClearFocusHighlightRef.current = onClearFocusHighlight;
+  }, [onClearFocusHighlight]);
 
   // Right resizable Split-Chat pane state
   const [splitOpen, setSplitOpen] = useState(false);
@@ -355,6 +365,7 @@ export function NotesView({
     return () => {
       if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
       if (splitPulseTimerRef.current !== null) window.clearTimeout(splitPulseTimerRef.current);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
     };
   }, []);
 
@@ -366,6 +377,10 @@ export function NotesView({
     setEditingThoughtId(null);
     setEditingNoteHighlightId(null);
     setEmojiPickerHighlightId(null);
+    setPulsingBlockId(null);
+    setPulsingSplitNodeId(null);
+    setDraggedIndex(null);
+    setDropSlotIndex(null);
     setSelectedColors(new Set());
     setSelectedBranchFilter('__all__');
     setSelectedSplitBranchRootId(conversation.rootIds[0] ?? null);
@@ -423,19 +438,37 @@ export function NotesView({
     return Array.from(labels).sort((a, b) => a.localeCompare(b, 'de'));
   }, [notes.highlights, conversation]);
 
+  const effectiveSelectedColors = useMemo(() => {
+    if (selectedColors.size === 0) return selectedColors;
+    const valid = new Set(filterColorPalette);
+    const next = new Set<string>();
+    for (const color of selectedColors) {
+      if (valid.has(color)) next.add(color);
+    }
+    return next;
+  }, [selectedColors, filterColorPalette]);
+
+  const effectiveBranchFilter =
+    selectedBranchFilter === '__all__' || highlightBranchLabels.includes(selectedBranchFilter)
+      ? selectedBranchFilter
+      : '__all__';
+
   // Filtered highlights for Zitate-Stream
   const filteredHighlights = useMemo(() => {
     return notes.highlights.filter((hl) => {
-      if (selectedColors.size > 0 && !selectedColors.has(normalizeHexColor(hl.color))) {
+      if (
+        effectiveSelectedColors.size > 0 &&
+        !effectiveSelectedColors.has(normalizeHexColor(hl.color))
+      ) {
         return false;
       }
-      if (selectedBranchFilter !== '__all__') {
+      if (effectiveBranchFilter !== '__all__') {
         const label = resolveBranchLabelForHighlight(conversation, hl);
-        if (label !== selectedBranchFilter) return false;
+        if (label !== effectiveBranchFilter) return false;
       }
       return true;
     });
-  }, [notes.highlights, selectedColors, selectedBranchFilter, conversation]);
+  }, [notes.highlights, effectiveSelectedColors, effectiveBranchFilter, conversation]);
 
   // All branch entry points in conversation for Split-Chat dropdown
   const branchEntries = useMemo(() => {
@@ -492,12 +525,12 @@ export function NotesView({
     if (blockId) {
       const raf = window.requestAnimationFrame(() => {
         scrollToAndPulseBlock(blockId);
+        onClearFocusHighlightRef.current?.();
       });
-      onClearFocusHighlight?.();
       return () => window.cancelAnimationFrame(raf);
     }
-    onClearFocusHighlight?.();
-  }, [focusHighlightId, calloutBlockIdByHighlightId, scrollToAndPulseBlock, onClearFocusHighlight]);
+    onClearFocusHighlightRef.current?.();
+  }, [focusHighlightId, calloutBlockIdByHighlightId, scrollToAndPulseBlock]);
 
   // Smart Auto-Append UX: detect new highlights appended while user is scrolled up
   useEffect(() => {
@@ -590,10 +623,9 @@ export function NotesView({
   useEffect(() => {
     if (!isResizingSplit) return;
     const handleMouseMove = (e: MouseEvent) => {
-      const nextWidth = Math.max(
-        SPLIT_MIN_WIDTH,
-        Math.min(SPLIT_MAX_WIDTH, window.innerWidth - e.clientX)
-      );
+      const viewportMax = Math.max(SPLIT_MIN_WIDTH, window.innerWidth - 360);
+      const maxAllowed = Math.min(SPLIT_MAX_WIDTH, viewportMax);
+      const nextWidth = Math.max(SPLIT_MIN_WIDTH, Math.min(maxAllowed, window.innerWidth - e.clientX));
       setSplitWidth(nextWidth);
     };
     const handleMouseUp = () => {
@@ -603,11 +635,13 @@ export function NotesView({
     document.body.style.userSelect = 'none';
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('blur', handleMouseUp);
     return () => {
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
     };
   }, [isResizingSplit]);
 
@@ -628,12 +662,22 @@ export function NotesView({
     });
   };
 
+  const triggerCopiedFeedback = () => {
+    setCopiedFeedback(true);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedFeedback(false);
+      copiedTimerRef.current = null;
+    }, 1800);
+  };
+
   const handleCopyMarkdown = async () => {
     const md = compileNotesDocumentToMarkdown(notes, conversation.title);
     try {
       await navigator.clipboard.writeText(md);
-      setCopiedFeedback(true);
-      window.setTimeout(() => setCopiedFeedback(false), 1800);
+      triggerCopiedFeedback();
     } catch {
       // Fallback textarea copy
       const ta = document.createElement('textarea');
@@ -643,9 +687,10 @@ export function NotesView({
       document.body.appendChild(ta);
       ta.select();
       try {
-        document.execCommand('copy');
-        setCopiedFeedback(true);
-        window.setTimeout(() => setCopiedFeedback(false), 1800);
+        const ok = document.execCommand('copy');
+        if (ok) {
+          triggerCopiedFeedback();
+        }
       } finally {
         document.body.removeChild(ta);
       }
@@ -658,11 +703,11 @@ export function NotesView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${sanitizeFilename(notes.docTitle || conversation.title)}.md`;
+    link.download = `${sanitizeFilename(notes.docTitle.trim() || conversation.title)}.md`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleInsertThoughtAt = (index: number) => {
@@ -680,6 +725,8 @@ export function NotesView({
       if (editingThoughtId === block.id) setEditingThoughtId(null);
       onChangeNotes(deleteThoughtBlock(notes, block.id));
     } else {
+      if (editingNoteHighlightId === block.highlightId) setEditingNoteHighlightId(null);
+      if (emojiPickerHighlightId === block.highlightId) setEmojiPickerHighlightId(null);
       onChangeNotes(removeHighlightBlockFromDoc(notes, block.id));
     }
   };
@@ -830,7 +877,7 @@ export function NotesView({
                 type="button"
                 onClick={() => setSelectedColors(new Set())}
                 className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                  selectedColors.size === 0
+                  effectiveSelectedColors.size === 0
                     ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                 }`}
@@ -838,7 +885,7 @@ export function NotesView({
                 Alle
               </button>
               {filterColorPalette.map((hex) => {
-                const isActive = selectedColors.has(hex);
+                const isActive = effectiveSelectedColors.has(hex);
                 return (
                   <button
                     key={hex}
@@ -866,7 +913,7 @@ export function NotesView({
                   aria-hidden="true"
                 />
                 <select
-                  value={selectedBranchFilter}
+                  value={effectiveBranchFilter}
                   onChange={(e) => setSelectedBranchFilter(e.target.value)}
                   aria-label="Nach Branch filtern"
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700/90 bg-slate-50 dark:bg-slate-900/70 px-2 py-1 text-xs text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none cursor-pointer"
@@ -923,6 +970,7 @@ export function NotesView({
                       }
                     }}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (calloutBlockId && (e.key === 'Enter' || e.key === ' ')) {
                         e.preventDefault();
                         scrollToAndPulseBlock(calloutBlockId);
@@ -980,6 +1028,8 @@ export function NotesView({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (editingNoteHighlightId === hl.id) setEditingNoteHighlightId(null);
+                            if (emojiPickerHighlightId === hl.id) setEmojiPickerHighlightId(null);
                             onChangeNotes(deleteNoteHighlight(notes, hl.id));
                           }}
                           title="Markierung dauerhaft löschen"
@@ -1130,7 +1180,16 @@ export function NotesView({
             <div className="mb-6">
               <AutoResizeTextarea
                 value={notes.docTitle}
-                onChange={(nextTitle) => onChangeNotes({ ...notes, docTitle: nextTitle })}
+                onChange={(nextTitle) =>
+                  onChangeNotes({ ...notes, docTitle: nextTitle.replace(/[\r\n]+/g, ' ') })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                  }
+                }}
                 placeholder="Titel des Notiz-Dokuments…"
                 ariaLabel="Dokumenttitel"
                 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50 placeholder:text-slate-300 dark:placeholder:text-slate-600 leading-tight"
@@ -1336,7 +1395,7 @@ export function NotesView({
       {/* =================================================================== */}
       {splitOpen && (
         <aside
-          style={{ width: `${splitWidth}px` }}
+          style={{ width: `${splitWidth}px`, maxWidth: 'calc(100vw - 320px)' }}
           className="relative flex shrink-0 flex-col border-l border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#111723]"
         >
           {/* Left draggable resizer grip */}
@@ -1607,6 +1666,7 @@ function ThoughtBlockCard({
           onKeyDown={(e) => {
             if (e.key === 'Escape' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
               e.preventDefault();
+              e.stopPropagation();
               onFinishEdit();
             }
           }}
@@ -1688,6 +1748,8 @@ function CalloutBlockCard({
   onBackLinkClick: (hl: ChatNoteHighlight) => void;
   isInteractiveClick: (e: ReactMouseEvent<HTMLElement>) => boolean;
 }) {
+  const emojiBtnRef = useRef<HTMLButtonElement | null>(null);
+
   if (!highlight) {
     return (
       <div
@@ -1726,6 +1788,7 @@ function CalloutBlockCard({
         {/* 1-Click Emoji Button + Popover */}
         <div className="relative shrink-0">
           <button
+            ref={emojiBtnRef}
             type="button"
             onClick={onToggleEmojiPicker}
             title="Emoji ändern"
@@ -1742,7 +1805,8 @@ function CalloutBlockCard({
               defaultEmoji={defaultEmoji}
               onSelect={onSelectEmoji}
               onClose={onCloseEmojiPicker}
-              className="absolute left-0 top-10"
+              anchorRef={emojiBtnRef}
+              className="absolute"
             />
           )}
         </div>
@@ -1762,6 +1826,7 @@ function CalloutBlockCard({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
                   e.currentTarget.blur();
                 }
               }}
@@ -1815,6 +1880,7 @@ function CalloutBlockCard({
                   onKeyDown={(e) => {
                     if (e.key === 'Escape' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
                       e.preventDefault();
+                      e.stopPropagation();
                       onFinishEditNote();
                     }
                   }}

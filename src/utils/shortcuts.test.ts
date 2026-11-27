@@ -6,6 +6,7 @@ import {
   formatShortcut,
   getDefaultShortcuts,
   isShortcutMapDefault,
+  isValidShortcutBinding,
   isWindowsPlatform,
   matchesShortcut,
   normalizeShortcuts,
@@ -119,5 +120,46 @@ describe('shortcuts utility', () => {
       findConflictingAction(normalized, 'queueBranch', normalized.queueBranch),
       null
     );
+  });
+
+  it('rejects modifier-only keys in isValidShortcutBinding, trims stored keys, and supports bare F-keys', () => {
+    assert.equal(
+      isValidShortcutBinding({ ctrl: true, alt: false, shift: false, meta: false, key: 'Control' }),
+      false
+    );
+    assert.equal(
+      isValidShortcutBinding({ ctrl: false, alt: true, shift: false, meta: false, key: '  Shift  ' }),
+      false
+    );
+    assert.equal(
+      isValidShortcutBinding({ ctrl: false, alt: false, shift: false, meta: false, key: 'F2' }),
+      true
+    );
+
+    const normalized = normalizeShortcuts(
+      {
+        queueBranch: { ctrl: true, alt: false, shift: false, meta: false, key: '  K  ' },
+        highlightSelection: { ctrl: true, alt: false, shift: false, meta: false, key: 'Control' },
+      },
+      true
+    );
+    assert.equal(normalized.queueBranch.key, 'k');
+    assert.equal(
+      matchesShortcut(
+        { ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, key: 'k', code: 'KeyK' },
+        normalized.queueBranch
+      ),
+      true
+    );
+    // Extra modifier must NOT match
+    assert.equal(
+      matchesShortcut(
+        { ctrlKey: true, altKey: false, shiftKey: true, metaKey: false, key: 'k', code: 'KeyK' },
+        normalized.queueBranch
+      ),
+      false
+    );
+    // Modifier-only key fell back to Windows default (Strg+Y)
+    assert.equal(formatShortcut(normalized.highlightSelection, true), 'Strg+Y');
   });
 });

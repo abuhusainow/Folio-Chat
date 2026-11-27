@@ -332,11 +332,15 @@ export function markOrphanedHighlights(
   };
 }
 
+function collapseSingleLine(raw?: string): string {
+  return (raw ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+
 export function compileNotesDocumentToMarkdown(
   notes: ConversationNotes,
   convTitle?: string
 ): string {
-  const title = notes.docTitle.trim() || convTitle?.trim() || 'Notizen';
+  const title = collapseSingleLine(notes.docTitle) || collapseSingleLine(convTitle) || 'Notizen';
   const sections: string[] = [`# ${title}`];
 
   const highlightById = new Map<string, ChatNoteHighlight>();
@@ -356,9 +360,9 @@ export function compileNotesDocumentToMarkdown(
     const highlight = highlightById.get(block.highlightId);
     if (!highlight) continue;
 
-    const quoteLines = highlight.quote.replace(/\r\n/g, '\n').split('\n');
+    const quoteLines = highlight.quote.replace(/\r\n?/g, '\n').split('\n');
     const emojiPrefix = highlight.emoji.trim();
-    const highlightTitle = highlight.title?.trim();
+    const highlightTitle = collapseSingleLine(highlight.title);
     const quotedLines: string[] = [];
 
     if (highlightTitle) {
@@ -377,7 +381,7 @@ export function compileNotesDocumentToMarkdown(
       });
     }
 
-    const branchLabel = highlight.sourceBranchLabel?.trim();
+    const branchLabel = collapseSingleLine(highlight.sourceBranchLabel);
     if (branchLabel) {
       quotedLines.push('>');
       quotedLines.push(`> — *${branchLabel}*`);

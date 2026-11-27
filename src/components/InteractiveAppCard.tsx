@@ -217,14 +217,30 @@ function computeSimpleHash(str: string): string {
   return `${str.length}_${hash >>> 0}`;
 }
 
-function openHtmlInNewTab(html: string): void {
+function openHtmlSafely(html: string, title = 'folio-interactive-app'): void {
+  // Never open untrusted HTML in a same-origin blob: tab (MV3 CSP blocks inline scripts
+  // and web mode would execute under the host origin). Export as a standalone .html file instead.
   try {
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
-    window.open(url, '_blank', 'noopener,noreferrer');
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slugifyFilename(title)}.html`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   } catch {
-    // Ignore popup errors
+    // Ignore download errors
+  }
+}
+
+function isSameOriginUrl(url: string): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return new URL(url, window.location.href).origin === window.location.origin;
+  } catch {
+    return true;
   }
 }
 
@@ -318,6 +334,13 @@ function NativeGeminiPortalSlot({
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent && event.source !== window) return;
+      if (
+        event.origin !== window.location.origin &&
+        event.origin !== 'https://gemini.google.com'
+      ) {
+        return;
+      }
       const data = event.data as {
         source?: string;
         type?: string;
@@ -416,7 +439,7 @@ function NativeGeminiPortalSlot({
     let mo: MutationObserver | null = null;
     if (!fullscreen && typeof MutationObserver !== 'undefined' && document.body) {
       mo = new MutationObserver(scheduleSync);
-      mo.observe(document.body, { childList: true, subtree: true });
+      mo.observe(document.body, { childList: true, subtree: false });
     }
 
     return () => {
@@ -525,7 +548,12 @@ function SandboxIframe({
   const appId = useId();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const renderedRef = useRef(false);
+  const onSandboxRuntimeErrorRef = useRef(onSandboxRuntimeError);
   const [sandboxTimedOut, setSandboxTimedOut] = useState(false);
+
+  useEffect(() => {
+    onSandboxRuntimeErrorRef.current = onSandboxRuntimeError;
+  }, [onSandboxRuntimeError]);
 
   const effectiveHtml = preferNativePortal && frameUrl ? undefined : html;
   const useSandboxBridge = Boolean(effectiveHtml && shouldUseSandboxBridge());
@@ -569,16 +597,18 @@ function SandboxIframe({
         pushHtmlToSandbox();
       } else if (
         data.type === 'FOLIO_SANDBOX_RENDERED' &&
-        (fromOurFrame || data.appId === appId)
+        fromOurFrame &&
+        data.appId === appId
       ) {
         renderedRef.current = true;
         setSandboxTimedOut(false);
       } else if (
         data.type === 'FOLIO_SANDBOX_ERROR' &&
-        (fromOurFrame || data.appId === appId) &&
+        fromOurFrame &&
+        data.appId === appId &&
         typeof data.message === 'string'
       ) {
-        onSandboxRuntimeError?.(data.message);
+        onSandboxRuntimeErrorRef.current?.(data.message);
       }
     };
 
@@ -607,7 +637,7 @@ function SandboxIframe({
       window.removeEventListener('message', onMessage);
       window.clearInterval(retryTimer);
     };
-  }, [useSandboxBridge, effectiveHtml, htmlKey, reloadKey, appId, pushHtmlToSandbox, onSandboxRuntimeError]);
+  }, [useSandboxBridge, effectiveHtml, htmlKey, reloadKey, appId, pushHtmlToSandbox]);
 
   const inlineStyle = heightPx ? { height: `${heightPx}px` } : undefined;
   const isWebSandboxTest =
@@ -656,11 +686,11 @@ function SandboxIframe({
               </button>
               <button
                 type="button"
-                onClick={() => openHtmlInNewTab(effectiveHtml)}
+                onClick={() => openHtmlSafely(effectiveHtml, title)}
                 className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 cursor-pointer"
               >
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Im neuen Tab öffnen</span>
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Als HTML herunterladen</span>
               </button>
             </div>
           </div>
@@ -702,12 +732,16 @@ function SandboxIframe({
       );
     }
 
+    const frameSandbox = isSameOriginUrl(frameUrl)
+      ? 'allow-scripts allow-forms allow-popups'
+      : 'allow-scripts allow-same-origin allow-forms allow-popups';
+
     return (
       <iframe
         key={`url-${reloadKey}`}
         src={frameUrl}
         title={title}
-        sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+        sandbox={frameSandbox}
         referrerPolicy="no-referrer"
         data-testid="interactive-app-iframe"
         style={inlineStyle}
@@ -769,6 +803,8 @@ export function InteractiveAppCard({
   const [hydrateTimedOut, setHydrateTimedOut] = useState(false);
   const autoHydratedRef = useRef(false);
   const hydrateTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const triggerHydrateCanvas = useCallback(() => {
     if (!isExtensionMode()) return;
@@ -798,6 +834,11 @@ export function InteractiveAppCard({
       if (hydrateTimerRef.current !== null) {
         window.clearTimeout(hydrateTimerRef.current);
       }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
     };
   }, []);
 
@@ -827,7 +868,13 @@ export function InteractiveAppCard({
     try {
       await navigator.clipboard.writeText(sourceCode);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch {
       // Ignore clipboard denial
     }
@@ -845,25 +892,30 @@ export function InteractiveAppCard({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
   const handleStartResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startY = e.clientY;
     const startHeight = customHeight ?? 560;
     const onMove = (ev: PointerEvent) => {
       const next = Math.max(320, Math.min(1100, Math.round(startHeight + (ev.clientY - startY))));
       setCustomHeight(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   };
 
   if (isLoading && !hasPreview) {
@@ -1028,13 +1080,13 @@ export function InteractiveAppCard({
             </button>
           )}
 
-          {/* Open in new tab (prefer standalone HTML; never open blank *.scf.usercontent.goog shell) */}
+          {/* Open in new tab / download standalone HTML (never execute untrusted HTML in same-origin blob tab) */}
           {htmlCode ? (
             <button
               type="button"
-              onClick={() => openHtmlInNewTab(htmlCode)}
-              title="Interaktive Ansicht in neuem Tab öffnen"
-              aria-label="Interaktive Ansicht in neuem Tab öffnen"
+              onClick={() => openHtmlSafely(htmlCode, title)}
+              title="Als eigenständige HTML-Datei herunterladen"
+              aria-label="Als eigenständige HTML-Datei herunterladen"
               className="inline-flex h-7 w-7 items-center justify-center rounded-full text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700/80 dark:hover:text-white transition-colors cursor-pointer"
             >
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1096,25 +1148,36 @@ export function InteractiveAppCard({
         </div>
       ) : (
         <div className={fullscreenMode ? 'flex-1 min-h-0 bg-white' : 'relative bg-white'}>
-          <SandboxIframe
-            html={htmlCode}
-            frameUrl={frameUrl}
-            preferNativePortal={preferNativePortal}
-            onSandboxRuntimeError={(errMsg) => setRuntimeError(errMsg)}
-            title={title}
-            reloadKey={reloadKey}
-            onReload={() => {
-              setRuntimeError(null);
-              setReloadKey((k) => k + 1);
-            }}
-            heightClass={fullscreenMode ? 'h-full' : 'h-[560px]'}
-            heightPx={fullscreenMode ? undefined : customHeight}
-            fullscreen={fullscreenMode}
-            portalPaused={!fullscreenMode && isFullscreen}
-            onSyncCode={handleSyncCode}
-            onOpenInGemini={messageGeminiChatId ? handleOpenInGemini : undefined}
-            onPortalStatusChange={setPortalStatus}
-          />
+          {!fullscreenMode && isFullscreen ? (
+            <div
+              style={customHeight ? { height: `${customHeight}px` } : undefined}
+              className={`flex flex-col items-center justify-center gap-2 bg-slate-50 dark:bg-[#141923] text-xs text-slate-500 dark:text-slate-400 ${
+                customHeight ? '' : 'h-[560px]'
+              }`}
+            >
+              <span>Wird im Vollbildmodus angezeigt…</span>
+            </div>
+          ) : (
+            <SandboxIframe
+              html={htmlCode}
+              frameUrl={frameUrl}
+              preferNativePortal={preferNativePortal}
+              onSandboxRuntimeError={setRuntimeError}
+              title={title}
+              reloadKey={reloadKey}
+              onReload={() => {
+                setRuntimeError(null);
+                setReloadKey((k) => k + 1);
+              }}
+              heightClass={fullscreenMode ? 'h-full' : 'h-[560px]'}
+              heightPx={fullscreenMode ? undefined : customHeight}
+              fullscreen={fullscreenMode}
+              portalPaused={!fullscreenMode && isFullscreen}
+              onSyncCode={handleSyncCode}
+              onOpenInGemini={messageGeminiChatId ? handleOpenInGemini : undefined}
+              onPortalStatusChange={setPortalStatus}
+            />
+          )}
           {(canSwitchPortal || runtimeError) && !fullscreenMode && (
             <div className="px-3.5 py-1.5 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/90 dark:bg-[#181f2c] flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
               <span className="truncate">

@@ -67,7 +67,6 @@
     },
     {
       "matches": [
-        "https://*.scf.usercontent.goog/*",
         "https://*.usercontent.goog/*"
       ],
       "js": [
@@ -80,7 +79,6 @@
     },
     {
       "matches": [
-        "https://*.scf.usercontent.goog/*",
         "https://*.usercontent.goog/*"
       ],
       "js": [

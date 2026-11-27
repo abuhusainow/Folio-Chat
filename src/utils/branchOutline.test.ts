@@ -4,8 +4,9 @@ import {
   buildBranchOutline,
   computeEntryPointsLayout,
   searchConversationNodes,
+  type BranchEntry,
 } from './branchOutline';
-import { addNode, createEmptyConversation } from './treeOps';
+import { addNode, createEmptyConversation, updateNode } from './treeOps';
 
 describe('branchOutline & fuzzy search', () => {
   it('builds indented branch entry points (only branch starts, never intermediate turns)', () => {
@@ -94,5 +95,95 @@ describe('branchOutline & fuzzy search', () => {
     const currentHits = searchConversationNodes(conv, 'Mikrocontroller', 'current', b1m.node.id);
     assert.equal(currentHits.length, 1);
     assert.equal(currentHits[0].nodeId, b1m.node.id);
+  });
+
+  it('deduplicates merged outgoing branches so childBranchCount is never inflated', () => {
+    let conv = createEmptyConversation('Merge Dedup');
+    const u1 = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'Root Q', createdAt: 100 });
+    const m1 = addNode(u1.conversation, { id: 'm1', parentId: 'u1', role: 'model', content: 'Root A', createdAt: 101 });
+    // Merged branch referencing BOTH u1 and m1 in the same thread
+    const mergeU = addNode(m1.conversation, {
+      id: 'mergeU',
+      parentId: 'm1',
+      role: 'user',
+      content: 'Zusammenfassung',
+      isBranchStart: true,
+      mergeParentIds: ['m1'],
+      mergeSourceNodeIds: ['u1', 'm1'],
+      createdAt: 200,
+    });
+    conv = mergeU.conversation;
+
+    const outline = buildBranchOutline(conv);
+    assert.equal(outline.length, 2);
+    assert.equal(outline[0].rootNodeId, 'u1');
+    assert.equal(outline[0].childBranchCount, 1);
+  });
+
+  it('guards computeEntryPointsLayout against self-parents and cycles without dropping nodes', () => {
+    const makeEntry = (rootNodeId: string, parentBranchRootId: string | null): BranchEntry => ({
+      rootNodeId,
+      parentBranchRootId,
+      mergeParentBranchRootIds: [],
+      depth: 0,
+      title: rootNodeId,
+      threadNodes: [],
+      leafNodeId: rootNodeId,
+      messageCount: 1,
+      totalTokens: 10,
+      childBranchCount: 0,
+      color: null,
+      isAbandoned: false,
+    });
+
+    const entries: BranchEntry[] = [
+      makeEntry('self', 'self'),
+      makeEntry('cycA', 'cycB'),
+      makeEntry('cycB', 'cycA'),
+    ];
+
+    const layout = computeEntryPointsLayout(entries, 'vertical', 'cycA');
+    assert.equal(layout.nodes.length, 3);
+    assert.deepEqual(
+      layout.nodes.map((n) => n.entry.rootNodeId).sort(),
+      ['cycA', 'cycB', 'self']
+    );
+  });
+
+  it('maps matchIndex through leading whitespace/newlines in search snippets and handles empty queries', () => {
+    let conv = createEmptyConversation('Whitespace Snippet');
+    const u1 = addNode(conv, {
+      id: 'u1',
+      parentId: null,
+      role: 'user',
+      content: '\n\n\n     \t   \n\n   Kernaussage: Quantencomputer nutzen Qubits.',
+      createdAt: 100,
+    });
+    conv = u1.conversation;
+
+    const hits = searchConversationNodes(conv, 'Quantencomputer', 'all', 'u1');
+    assert.equal(hits.length, 1);
+    assert.ok(hits[0].snippet.includes('Quantencomputer'), `Snippet missed match: "${hits[0].snippet}"`);
+
+    assert.deepEqual(searchConversationNodes(conv, '   ', 'all', 'u1'), []);
+    assert.deepEqual(buildBranchOutline(createEmptyConversation('Leer')), []);
+  });
+
+  it('validates cached tokenCount in buildBranchOutline (rejecting NaN, negative, and stale 0 on non-empty content)', () => {
+    let conv = createEmptyConversation('Tokens');
+    const u1 = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'Erster Text mit Inhalt', createdAt: 100 });
+    const m1 = addNode(u1.conversation, { id: 'm1', parentId: 'u1', role: 'model', content: 'Zweiter Text mit Inhalt', createdAt: 101 });
+    const u2 = addNode(m1.conversation, { id: 'u2', parentId: 'm1', role: 'user', content: 'Dritter Text mit Inhalt', createdAt: 102 });
+    const m2 = addNode(u2.conversation, { id: 'm2', parentId: 'u2', role: 'model', content: '   ', createdAt: 103 });
+    conv = m2.conversation;
+    conv = updateNode(conv, 'u1', { tokenCount: Number.NaN });
+    conv = updateNode(conv, 'm1', { tokenCount: -50 });
+    conv = updateNode(conv, 'u2', { tokenCount: 0 });
+    conv = updateNode(conv, 'm2', { tokenCount: 0 });
+
+    const outline = buildBranchOutline(conv);
+    assert.equal(outline.length, 1);
+    assert.ok(Number.isFinite(outline[0].totalTokens));
+    assert.ok(outline[0].totalTokens > 0);
   });
 });

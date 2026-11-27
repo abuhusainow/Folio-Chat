@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { buildSmartBranchContext, estimateTokens } from './contextBuilder';
 import { createSeedConversations } from '../data/seedChats';
 import { resolveIntelligencePreset } from '../types/chat';
+import { addNode, createEmptyConversation, updateNode } from './treeOps';
 
 test('compact branch context significantly reduces tokens compared to full history', () => {
   const [seed] = createSeedConversations();
@@ -60,4 +61,60 @@ test('resolves intelligence presets including legacy stored model IDs', () => {
   );
   assert.equal(resolveIntelligencePreset('flash-max').thinkingLevel, 'XHIGH');
   assert.ok(estimateTokens('Hallo Welt') >= 2);
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateTokens('   \n\t '), 0);
+});
+
+test('handles empty/null parentNodeId and skips error/empty nodes in full and compact modes', () => {
+  let conv = createEmptyConversation('Edge Context');
+  const emptyRes = buildSmartBranchContext(conv, null, { nextUserMessage: 'Hallo' });
+  assert.deepEqual(emptyRes.history, []);
+  assert.equal(emptyRes.isBranched, false);
+  assert.equal(emptyRes.omittedMessagesCount, 0);
+  assert.equal(emptyRes.estimatedTokens, estimateTokens('Hallo'));
+
+  const u1 = addNode(conv, { id: 'u1', parentId: null, role: 'user', content: 'A'.repeat(400), createdAt: 100 });
+  const errNode = addNode(u1.conversation, {
+    id: 'm_err',
+    parentId: 'u1',
+    role: 'model',
+    content: 'Fehlerhafte Antwort',
+    createdAt: 101,
+  });
+  const withErr = updateNode(errNode.conversation, 'm_err', { error: 'Network error' });
+  const m1 = addNode(withErr, {
+    id: 'm1',
+    parentId: 'm_err',
+    role: 'model',
+    content: 'B'.repeat(400),
+    createdAt: 102,
+  });
+  conv = m1.conversation;
+
+  const fullRes = buildSmartBranchContext(conv, 'm1', { mode: 'full', nextUserMessage: 'C'.repeat(40) });
+  assert.equal(fullRes.history.length, 2);
+  // 400 + 400 + 40 = 840 chars -> Math.ceil(840 / 4) = 210 tokens
+  assert.equal(fullRes.estimatedTokens, 210);
+});
+
+test('compact mode keeps at most 4 recent verbatim turns and truncates very long verbatim messages', () => {
+  let conv = createEmptyConversation('Long Branch');
+  let parentId: string | null = null;
+  for (let i = 1; i <= 6; i++) {
+    const res = addNode(conv, {
+      id: `n${i}`,
+      parentId,
+      role: i % 2 === 1 ? 'user' : 'model',
+      content: i === 6 ? 'L'.repeat(1500) : `Nachricht ${i}`,
+      createdAt: 100 + i,
+    });
+    conv = res.conversation;
+    parentId = res.node.id;
+  }
+
+  const compactRes = buildSmartBranchContext(conv, 'n6', { mode: 'compact' });
+  assert.equal(compactRes.history.length, 4);
+  assert.equal(compactRes.omittedMessagesCount, 2);
+  assert.ok(compactRes.history[3].text.endsWith('… [gekürzt]'));
+  assert.ok(compactRes.history[3].text.length <= 1100);
 });

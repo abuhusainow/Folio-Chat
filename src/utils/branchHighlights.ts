@@ -439,14 +439,42 @@ export function findQuoteRange(
     }
   }
 
-  // Fallback 2: if a long quote (> 60 chars) crossed a skipped node (e.g. inline math),
-  // match the longest clean leading prefix (at least 24 chars)
+  // Fallback 2: if a long quote (> 60 chars) crossed a skipped node (e.g. inline math or <pre>),
+  // match from a clean leading prefix to a clean trailing suffix so the entire span stays highlighted.
   if (normQuote.length > 60) {
-    const prefix = normQuote.slice(0, 60).trim();
-    const prefixOccurrences = findAllOccurrences(normalizedText, prefix);
-    if (prefixOccurrences.length > 0) {
-      const idx = pickAnchoredOccurrence(normalizedText, prefixOccurrences, prefix.length, anchor);
-      return { start: idx, end: idx + prefix.length };
+    const candidateLens = [60, 36, 24];
+    let prefixFallback: { start: number; end: number } | null = null;
+    for (const prefixLen of candidateLens) {
+      const prefix = normQuote.slice(0, prefixLen).trim();
+      if (prefix.length < 24) continue;
+      const prefixOccurrences = findAllOccurrences(normalizedText, prefix);
+      if (prefixOccurrences.length === 0) continue;
+
+      const start = pickAnchoredOccurrence(normalizedText, prefixOccurrences, prefix.length, anchor);
+      const minSuffixPos = start + prefix.length;
+      const maxEnd = Math.min(normalizedText.length, start + normQuote.length + 128);
+      const remainingQuoteLen = normQuote.length - prefix.length;
+
+      for (const suffixLen of candidateLens) {
+        if (suffixLen > remainingQuoteLen) continue;
+        const suffix = normQuote.slice(-suffixLen).trim();
+        if (suffix.length < 24) continue;
+
+        const windowSlice = normalizedText.slice(minSuffixPos, maxEnd);
+        const relOccurrences = findAllOccurrences(windowSlice, suffix);
+        if (relOccurrences.length > 0) {
+          const lastRelPos = relOccurrences[relOccurrences.length - 1];
+          return { start, end: minSuffixPos + lastRelPos + suffix.length };
+        }
+      }
+
+      if (!prefixFallback) {
+        prefixFallback = { start, end: start + prefix.length };
+      }
+    }
+
+    if (prefixFallback) {
+      return prefixFallback;
     }
   }
 
@@ -496,9 +524,20 @@ export function applyBranchHighlightsToHast(
             charOrigins.push({ textNodeIndex, charStart: start, charEnd: i });
           }
         } else {
-          normalizedChars.push(ch.toLowerCase());
-          charOrigins.push({ textNodeIndex, charStart: i, charEnd: i + 1 });
-          i += 1;
+          const code = value.charCodeAt(i);
+          const isSurrogatePair =
+            code >= 0xd800 &&
+            code <= 0xdbff &&
+            i + 1 < value.length &&
+            value.charCodeAt(i + 1) >= 0xdc00 &&
+            value.charCodeAt(i + 1) <= 0xdfff;
+          const charEnd = isSurrogatePair ? i + 2 : i + 1;
+          const lowered = value.slice(i, charEnd).toLowerCase();
+          for (let k = 0; k < lowered.length; k += 1) {
+            normalizedChars.push(lowered[k]);
+            charOrigins.push({ textNodeIndex, charStart: i, charEnd });
+          }
+          i = charEnd;
         }
       }
       return;
@@ -591,9 +630,9 @@ export function applyBranchHighlightsToHast(
         continue;
       }
 
-      if (origin.textNodeIndex === curNodeIdx && origin.charStart >= curEnd) {
-        // Extend slice within the same text node (covers collapsed internal whitespace cleanly)
-        curEnd = origin.charEnd;
+      if (origin.textNodeIndex === curNodeIdx && origin.charStart >= curStart) {
+        // Extend slice within the same text node (covers collapsed internal whitespace & multi-code-unit origins cleanly)
+        curEnd = Math.max(curEnd, origin.charEnd);
       } else {
         flush();
         curNodeIdx = origin.textNodeIndex;

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  applyMultiNodeBranchColor,
+  applySingleNodeBranchColor,
   CLEAR_COLOR_SENTINEL,
   createDefaultColorPrefs,
   darkenHex,
@@ -180,5 +182,278 @@ describe('branchColors utilities', () => {
       '--note-hl-accent': '#FEF3C7',
       '--note-hl-solid': '#FEF3C7',
     });
+  });
+
+  it('multi-selection coloring colors only selected tiles and never bleeds into unselected siblings or descendants', () => {
+    let conv = createEmptyConversation('Multi-Color-Test');
+    const r = addNode(conv, { parentId: null, role: 'user', content: 'Root', createdAt: 100 });
+    const a = addNode(r.conversation, { parentId: r.node.id, role: 'model', content: 'A', createdAt: 101 });
+    const b = addNode(a.conversation, { parentId: a.node.id, role: 'user', content: 'B', createdAt: 102 });
+    const c = addNode(b.conversation, { parentId: b.node.id, role: 'model', content: 'C', createdAt: 103 });
+    // Unselected child below last selected tile
+    const d = addNode(c.conversation, { parentId: c.node.id, role: 'user', content: 'D', createdAt: 104 });
+    // Unselected sibling branch off A and sub-branch off B
+    const sibA = addNode(d.conversation, { parentId: a.node.id, role: 'user', content: 'SibA', isBranchStart: true, createdAt: 105 });
+    const sibB = addNode(sibA.conversation, { parentId: b.node.id, role: 'model', content: 'SibB', isBranchStart: true, createdAt: 106 });
+    conv = sibB.conversation;
+
+    const updatedNodes = applyMultiNodeBranchColor(
+      conv.nodes,
+      [a.node.id, b.node.id, c.node.id],
+      '#DBEAFE'
+    );
+    conv = { ...conv, nodes: updatedNodes };
+
+    // Selected tiles get the color with 'branch' scope
+    for (const id of [a.node.id, b.node.id, c.node.id]) {
+      assert.equal(conv.nodes[id].branchColor, '#DBEAFE');
+      assert.equal(conv.nodes[id].branchColorScope, 'branch');
+      assert.equal(resolveNodeBranchColor(conv, id)?.color, '#DBEAFE');
+    }
+
+    // Unselected root, sibling branches, and descendant below C stay neutral
+    assert.equal(resolveNodeBranchColor(conv, r.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, d.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, sibA.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, sibB.node.id), null);
+  });
+
+  it('multi-selection reset under neutral ancestors clears branchColor and branchColorScope to undefined', () => {
+    let conv = createEmptyConversation('Multi-Reset-Neutral');
+    const r = addNode(conv, { parentId: null, role: 'user', content: 'Root', createdAt: 100 });
+    const a = addNode(r.conversation, { parentId: r.node.id, role: 'model', content: 'A', createdAt: 101 });
+    const b = addNode(a.conversation, { parentId: a.node.id, role: 'user', content: 'B', createdAt: 102 });
+    conv = b.conversation;
+
+    // Color A as subtree and B as branch
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, a.node.id, '#DCFCE7', 'subtree'),
+    };
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, b.node.id, '#FEF3C7', 'branch'),
+    };
+
+    // Reset both A and B together (neither has an unselected colored ancestor)
+    conv = {
+      ...conv,
+      nodes: applyMultiNodeBranchColor(conv.nodes, [a.node.id, b.node.id], null),
+    };
+
+    assert.equal(conv.nodes[a.node.id].branchColor, undefined);
+    assert.equal(conv.nodes[a.node.id].branchColorScope, undefined);
+    assert.equal(conv.nodes[b.node.id].branchColor, undefined);
+    assert.equal(conv.nodes[b.node.id].branchColorScope, undefined);
+    assert.equal(resolveNodeBranchColor(conv, a.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, b.node.id), null);
+  });
+
+  it('multi-selection reset under a subtree-colored unselected ancestor neutralizes only selected tiles while unselected descendants still inherit', () => {
+    let conv = createEmptyConversation('Multi-Reset-Inherited');
+    const ancestor = addNode(conv, { parentId: null, role: 'user', content: 'Ancestor', createdAt: 100 });
+    const n1 = addNode(ancestor.conversation, { parentId: ancestor.node.id, role: 'model', content: 'N1', createdAt: 101 });
+    const n2 = addNode(n1.conversation, { parentId: n1.node.id, role: 'user', content: 'N2', createdAt: 102 });
+    const child = addNode(n2.conversation, { parentId: n2.node.id, role: 'model', content: 'Child', createdAt: 103 });
+    conv = child.conversation;
+
+    // Ancestor has subtree color; N1 has its own override
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, ancestor.node.id, '#DCFCE7', 'subtree'),
+    };
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, n1.node.id, '#FCE7F3', 'branch'),
+    };
+
+    // Reset N1 and N2 together
+    conv = {
+      ...conv,
+      nodes: applyMultiNodeBranchColor(conv.nodes, [n1.node.id, n2.node.id], null),
+    };
+
+    // Selected nodes get CLEAR_COLOR_SENTINEL with 'branch' scope and resolve to null
+    for (const id of [n1.node.id, n2.node.id]) {
+      assert.equal(conv.nodes[id].branchColor, CLEAR_COLOR_SENTINEL);
+      assert.equal(conv.nodes[id].branchColorScope, 'branch');
+      assert.equal(resolveNodeBranchColor(conv, id), null);
+    }
+
+    // Unselected descendant below N2 STILL inherits Ancestor's subtree color!
+    const childResolved = resolveNodeBranchColor(conv, child.node.id);
+    assert.equal(childResolved?.color, '#DCFCE7');
+    assert.equal(childResolved?.isInherited, true);
+    assert.equal(childResolved?.sourceNodeId, ancestor.node.id);
+  });
+
+  it('single-tile branch override under a subtree-colored parent overrides only that tile without affecting children', () => {
+    let conv = createEmptyConversation('Single-Override');
+    const parent = addNode(conv, { parentId: null, role: 'user', content: 'Parent', createdAt: 100 });
+    const mid = addNode(parent.conversation, { parentId: parent.node.id, role: 'model', content: 'Mid', createdAt: 101 });
+    const child = addNode(mid.conversation, { parentId: mid.node.id, role: 'user', content: 'Child', createdAt: 102 });
+    conv = child.conversation;
+
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, parent.node.id, '#DBEAFE', 'subtree'),
+    };
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, mid.node.id, '#FEF3C7', 'branch'),
+    };
+
+    assert.equal(resolveNodeBranchColor(conv, parent.node.id)?.color, '#DBEAFE');
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id)?.color, '#FEF3C7');
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id)?.isInherited, false);
+    // Child still inherits Parent's subtree color
+    const childResolved = resolveNodeBranchColor(conv, child.node.id);
+    assert.equal(childResolved?.color, '#DBEAFE');
+    assert.equal(childResolved?.isInherited, true);
+  });
+
+  it('single-tile clear under a subtree-colored parent resets immediately on 1st click while children still inherit', () => {
+    let conv = createEmptyConversation('Single-Clear-Inherited');
+    const parent = addNode(conv, { parentId: null, role: 'user', content: 'Parent', createdAt: 100 });
+    const mid = addNode(parent.conversation, { parentId: parent.node.id, role: 'model', content: 'Mid', createdAt: 101 });
+    const child = addNode(mid.conversation, { parentId: mid.node.id, role: 'user', content: 'Child', createdAt: 102 });
+    conv = child.conversation;
+
+    // Parent has subtree color; Mid has its own explicit color override
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, parent.node.id, '#DBEAFE', 'subtree'),
+    };
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, mid.node.id, '#FCE7F3', 'branch'),
+    };
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id)?.color, '#FCE7F3');
+
+    // 1st click clear on Mid with 'branch' scope -> must immediately resolve to null while Child still inherits Parent!
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, mid.node.id, null, 'branch'),
+    };
+    assert.equal(conv.nodes[mid.node.id].branchColor, CLEAR_COLOR_SENTINEL);
+    assert.equal(conv.nodes[mid.node.id].branchColorScope, 'branch');
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id), null);
+
+    // Child still inherits Parent's subtree color
+    const childResolved = resolveNodeBranchColor(conv, child.node.id);
+    assert.equal(childResolved?.color, '#DBEAFE');
+    assert.equal(childResolved?.isInherited, true);
+
+    // Re-applying subtree color on Parent overwrites older descendant overrides with the latest color
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, parent.node.id, '#DCFCE7', 'subtree'),
+    };
+    assert.equal(resolveNodeBranchColor(conv, parent.node.id)?.color, '#DCFCE7');
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id)?.color, '#DCFCE7');
+    assert.equal(resolveNodeBranchColor(conv, child.node.id)?.color, '#DCFCE7');
+
+    // Clearing Mid with 'subtree' scope neutralizes Mid AND Child while Parent keeps its color
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, mid.node.id, null, 'subtree'),
+    };
+    assert.equal(resolveNodeBranchColor(conv, parent.node.id)?.color, '#DCFCE7');
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, child.node.id), null);
+
+    // Clearing Parent with 'subtree' scope clears Parent and all descendants completely
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, parent.node.id, null, 'subtree'),
+    };
+    assert.equal(conv.nodes[parent.node.id].branchColor, undefined);
+    assert.equal(conv.nodes[parent.node.id].branchColorScope, undefined);
+    assert.equal(resolveNodeBranchColor(conv, parent.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, mid.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, child.node.id), null);
+  });
+
+  it('pairedHiddenUserId keeps hidden user node in sync without bleeding into sibling model branches', () => {
+    let conv = createEmptyConversation('Hidden-User-Pair');
+    const u0 = addNode(conv, { parentId: null, role: 'user', content: 'U0', createdAt: 100 });
+    const m0 = addNode(u0.conversation, { parentId: u0.node.id, role: 'model', content: 'M0', createdAt: 101 });
+    const u1 = addNode(m0.conversation, { parentId: m0.node.id, role: 'user', content: 'U1', createdAt: 102 });
+    const m1 = addNode(u1.conversation, { parentId: u1.node.id, role: 'model', content: 'M1', createdAt: 103 });
+    const m1Sib = addNode(m1.conversation, { parentId: u1.node.id, role: 'model', content: 'M1-Sibling', isBranchStart: true, createdAt: 104 });
+    const u2 = addNode(m1Sib.conversation, { parentId: m1.node.id, role: 'user', content: 'U2', createdAt: 105 });
+    const m2 = addNode(u2.conversation, { parentId: u2.node.id, role: 'model', content: 'M2', createdAt: 106 });
+    conv = m2.conversation;
+
+    // 1. Subtree color on M1 with pairedHiddenUserId = U1
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, m1.node.id, '#EDE9FE', 'subtree', u1.node.id),
+    };
+    assert.equal(conv.nodes[m1.node.id].branchColor, '#EDE9FE');
+    assert.equal(conv.nodes[m1.node.id].branchColorScope, 'subtree');
+    assert.equal(conv.nodes[u1.node.id].branchColor, '#EDE9FE');
+    assert.equal(conv.nodes[u1.node.id].branchColorScope, 'branch');
+    assert.equal(resolveNodeBranchColor(conv, u1.node.id)?.color, '#EDE9FE');
+    assert.equal(resolveNodeBranchColor(conv, m1.node.id)?.color, '#EDE9FE');
+    // Descendant of M1 inherits M1's subtree color
+    assert.equal(resolveNodeBranchColor(conv, m2.node.id)?.color, '#EDE9FE');
+    // Sibling model branch under shared U1 is NOT colored!
+    assert.equal(resolveNodeBranchColor(conv, m1Sib.node.id), null);
+
+    // 2. Branch-only color on M1 under a subtree-colored M0
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, m0.node.id, '#DBEAFE', 'subtree'),
+    };
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, m1.node.id, '#FEF3C7', 'branch', u1.node.id),
+    };
+    assert.equal(resolveNodeBranchColor(conv, u1.node.id)?.color, '#FEF3C7');
+    assert.equal(resolveNodeBranchColor(conv, m1.node.id)?.color, '#FEF3C7');
+    // Sibling M1Sib and descendant M2 still inherit M0's subtree color
+    assert.equal(resolveNodeBranchColor(conv, m1Sib.node.id)?.color, '#DBEAFE');
+    assert.equal(resolveNodeBranchColor(conv, m2.node.id)?.color, '#DBEAFE');
+
+    // 3. Clearing M1 with pairedHiddenUserId = U1 under subtree-colored M0
+    conv = {
+      ...conv,
+      nodes: applySingleNodeBranchColor(conv.nodes, m1.node.id, null, 'branch', u1.node.id),
+    };
+    assert.equal(conv.nodes[m1.node.id].branchColor, CLEAR_COLOR_SENTINEL);
+    assert.equal(conv.nodes[m1.node.id].branchColorScope, 'branch');
+    assert.equal(conv.nodes[u1.node.id].branchColor, CLEAR_COLOR_SENTINEL);
+    assert.equal(conv.nodes[u1.node.id].branchColorScope, 'branch');
+    assert.equal(resolveNodeBranchColor(conv, m1.node.id), null);
+    assert.equal(resolveNodeBranchColor(conv, u1.node.id), null);
+    // Sibling M1Sib and descendant M2 STILL inherit M0's subtree color!
+    assert.equal(resolveNodeBranchColor(conv, m1Sib.node.id)?.color, '#DBEAFE');
+    assert.equal(resolveNodeBranchColor(conv, m2.node.id)?.color, '#DBEAFE');
+  });
+
+  it('sanitizes corrupt/duplicate color prefs and handles missing/cyclic nodes safely', () => {
+    const fromNull = sanitizeColorPrefs(null);
+    assert.deepEqual(fromNull.savedColors, DEFAULT_PASTEL_COLORS);
+
+    const fromCorrupt = sanitizeColorPrefs({
+      savedColors: ['#dcfce7', '#DCFCE7', 'not-hex', '#123', 42],
+      recentColors: ['#dcfce7', 'bad'],
+      lastUsedHighlightColor: '#BAD',
+    });
+    assert.deepEqual(fromCorrupt.savedColors, ['#DCFCE7']);
+    assert.deepEqual(fromCorrupt.recentColors, ['#DCFCE7']);
+    assert.equal(fromCorrupt.lastUsedHighlightColor, undefined);
+
+    const conv = createEmptyConversation('Cyclic Color');
+    const cyclicConv = {
+      ...conv,
+      nodes: {
+        a: { id: 'a', parentId: 'b', role: 'user' as const, content: 'A', createdAt: 1 },
+        b: { id: 'b', parentId: 'a', role: 'model' as const, content: 'B', createdAt: 2 },
+      },
+    };
+    assert.equal(resolveNodeBranchColor(cyclicConv, 'missing'), null);
+    assert.equal(resolveNodeBranchColor(cyclicConv, 'a'), null);
   });
 });

@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Check,
   GitBranch,
@@ -52,6 +52,40 @@ export function Sidebar({
   const [searchQuery, setSearchQuery] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return true;
+    }
+    return window.matchMedia('(min-width: 1024px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const handleChange = (e: MediaQueryListEvent) => setIsDesktopViewport(e.matches);
+    setIsDesktopViewport(mq.matches);
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
+
+  useEffect(() => {
+    if (renamingId && !conversations.some((c) => c.id === renamingId)) {
+      setRenamingId(null);
+    }
+  }, [renamingId, conversations]);
+
+  useEffect(() => {
+    if (isDesktopViewport || !isOpenMobile) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !renamingId) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseMobile();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDesktopViewport, isOpenMobile, renamingId, onCloseMobile]);
 
   const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -164,6 +198,11 @@ export function Sidebar({
                       if (trimmed) onRenameConversation(conv.id, trimmed);
                       setRenamingId(null);
                     }}
+                    onBlur={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setRenamingId(null);
+                      }
+                    }}
                     className="flex flex-1 items-center gap-1 px-2.5 py-2"
                   >
                     <input
@@ -171,7 +210,11 @@ export function Sidebar({
                       value={renameDraft}
                       onChange={(e) => setRenameDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Escape') setRenamingId(null);
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setRenamingId(null);
+                        }
                       }}
                       autoFocus
                       aria-label="Chat-Titel umbenennen"
@@ -183,6 +226,14 @@ export function Sidebar({
                       className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-blue-600 text-white hover:bg-blue-700 shrink-0 cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRenamingId(null)}
+                      aria-label="Umbenennen abbrechen"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </form>
                 ) : (
@@ -225,7 +276,7 @@ export function Sidebar({
                       </div>
                     </button>
 
-                    <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                    <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-100 lg:opacity-0 lg:pointer-events-none lg:group-hover:opacity-100 lg:group-hover:pointer-events-auto lg:focus-within:opacity-100 lg:focus-within:pointer-events-auto transition-opacity">
                       {onTogglePinConversation && (
                         <button
                           type="button"
@@ -298,14 +349,19 @@ export function Sidebar({
 
   return (
     <>
-      {/* Desktop persistent sidebar (collapsible) */}
-      {!isCollapsedDesktop && (
+      {/* Desktop persistent sidebar (collapsible) — mounted only on lg+ viewports */}
+      {isDesktopViewport && !isCollapsedDesktop && (
         <aside className="hidden lg:block w-[264px] shrink-0 h-full">{content}</aside>
       )}
 
-      {/* Mobile slide-over drawer */}
-      {isOpenMobile && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+      {/* Mobile slide-over drawer — mounted only on < lg viewports so footerSlot/inputs never duplicate */}
+      {!isDesktopViewport && isOpenMobile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unterhaltungen"
+          className="fixed inset-0 z-50 lg:hidden flex"
+        >
           <button
             type="button"
             aria-label="Seitenleiste schließen"

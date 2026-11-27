@@ -179,7 +179,7 @@ function FolioMarkdownPre({
 
   if (isValidElement<{ className?: string; children?: ReactNode }>(firstChild)) {
     const className = firstChild.props.className ?? '';
-    const langMatch = className.match(/language-([a-z0-9_-]+)/i);
+    const langMatch = className.match(/language-([^\s]+)/i);
     const lang = (langMatch?.[1] ?? '').toLowerCase();
     const rawText = extractRawCodeText(firstChild.props.children).replace(/\n$/, '');
 
@@ -188,12 +188,26 @@ function FolioMarkdownPre({
       if (video) {
         return <GeminiVideoCard payload={video} />;
       }
+      if (isStreaming) {
+        return (
+          <div className="my-3 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-900/50 px-3.5 py-2.5 text-xs text-slate-500 dark:text-slate-400 animate-pulse">
+            Video wird geladen…
+          </div>
+        );
+      }
     }
 
     if (lang === 'folio-youtube') {
       const yt = parseFolioYouTubeBlock(rawText);
       if (yt) {
         return <GeminiYouTubeCard payload={yt} />;
+      }
+      if (isStreaming) {
+        return (
+          <div className="my-3 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-900/50 px-3.5 py-2.5 text-xs text-slate-500 dark:text-slate-400 animate-pulse">
+            YouTube-Video wird geladen…
+          </div>
+        );
       }
     }
 
@@ -202,6 +216,13 @@ function FolioMarkdownPre({
       if (audio) {
         return <GeminiAudioCard payload={audio} />;
       }
+      if (isStreaming) {
+        return (
+          <div className="my-3 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-900/50 px-3.5 py-2.5 text-xs text-slate-500 dark:text-slate-400 animate-pulse">
+            Audio wird geladen…
+          </div>
+        );
+      }
     }
 
     if (lang === 'folio-thoughts') {
@@ -209,6 +230,7 @@ function FolioMarkdownPre({
       if (cleaned) {
         return <GeminiThoughtsBlock thoughts={cleaned} />;
       }
+      return null;
     }
 
     if (lang === 'folio-app-loading') {
@@ -231,6 +253,15 @@ function FolioMarkdownPre({
             title={frame.title}
             frameUrl={frame.src}
             rawCode={frame.code}
+          />
+        );
+      }
+      if (isStreaming) {
+        return (
+          <InteractiveAppCard
+            title="Interaktive Visualisierung wird geladen…"
+            subtitle="Vorschau wird vorbereitet…"
+            isLoading
           />
         );
       }
@@ -394,16 +425,9 @@ function FolioMarkdownMark({
   }
   if (noteHl) {
     const noteColor = noteHl.color ?? DEFAULT_HIGHLIGHT_COLOR;
-    const isDark =
-      typeof document !== 'undefined' &&
-      document.documentElement.classList.contains('dark');
     const lightVars = getNoteHighlightCssVars(noteColor, false);
     const darkVars = getNoteHighlightCssVars(noteColor, true);
-    const activeVars = isDark ? darkVars : lightVars;
 
-    for (const [key, val] of Object.entries(activeVars)) {
-      customStyle[key as `--${string}`] = val;
-    }
     customStyle['--note-hl-bg-light'] = lightVars['--note-hl-bg'];
     customStyle['--note-hl-bg-hover-light'] = lightVars['--note-hl-bg-hover'];
     customStyle['--note-hl-border-light'] = lightVars['--note-hl-border'];

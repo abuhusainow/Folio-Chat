@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, Keyboard, RotateCcw, X } from 'lucide-react';
 import {
   SHORTCUT_ACTIONS,
@@ -29,9 +30,26 @@ export function ShortcutsMenu({
   const [isOpen, setIsOpen] = useState(false);
   const [recordingAction, setRecordingAction] = useState<ShortcutActionId | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
+  const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   const defaults = getDefaultShortcuts(isWindows);
   const isAllDefault = isShortcutMapDefault(shortcuts, isWindows);
+
+  const handleClose = useCallback(() => {
+    setRecordingAction(null);
+    setFeedback(null);
+    setIsOpen(false);
+    window.requestAnimationFrame(() => {
+      triggerButtonRef.current?.focus();
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      dialogRef.current?.focus();
+    }
+  }, [isOpen]);
 
   // Close modal on Escape when not recording; while recording, capture key combinations
   useEffect(() => {
@@ -48,13 +66,17 @@ export function ShortcutsMenu({
           return;
         }
 
-        // Ignore pure modifier presses while the user is holding them down
+        // Ignore pure modifier and lock keys while the user is holding them down
         if (
           e.key === 'Control' ||
           e.key === 'Alt' ||
           e.key === 'Shift' ||
           e.key === 'Meta' ||
-          e.key === 'AltGraph'
+          e.key === 'AltGraph' ||
+          e.key === 'OS' ||
+          e.key === 'CapsLock' ||
+          e.key === 'NumLock' ||
+          e.key === 'ScrollLock'
         ) {
           return;
         }
@@ -88,19 +110,14 @@ export function ShortcutsMenu({
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        setIsOpen(false);
+        e.stopPropagation();
+        handleClose();
       }
     };
 
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, recordingAction, shortcuts, isWindows, onChangeShortcut]);
-
-  const handleClose = () => {
-    setRecordingAction(null);
-    setFeedback(null);
-    setIsOpen(false);
-  };
+  }, [isOpen, recordingAction, shortcuts, isWindows, onChangeShortcut, handleClose]);
 
   const quickSummary = `${formatShortcut(shortcuts.queueBranch, isWindows)} · ${formatShortcut(
     shortcuts.highlightSelection,
@@ -111,6 +128,7 @@ export function ShortcutsMenu({
     <>
       {/* Compact sidebar trigger button */}
       <button
+        ref={triggerButtonRef}
         type="button"
         onClick={() => setIsOpen(true)}
         data-testid="sidebar-shortcuts-btn"
@@ -135,16 +153,20 @@ export function ShortcutsMenu({
       </button>
 
       {/* Shortcuts Settings Modal */}
-      {isOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="shortcuts-dialog-title"
-          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-[2px]"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) handleClose();
-          }}
-        >
+      {isOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={dialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shortcuts-dialog-title"
+            className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/45 backdrop-blur-[2px] focus:outline-none"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) handleClose();
+            }}
+          >
           <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11151E] shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
             {/* Header */}
             <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-slate-200/80 dark:border-slate-800/80">
@@ -226,7 +248,23 @@ export function ShortcutsMenu({
                           <button
                             type="button"
                             onClick={() => {
+                              const conflictId = findConflictingAction(
+                                shortcuts,
+                                action.id,
+                                defaultBinding
+                              );
+                              if (conflictId) {
+                                const conflictMeta = SHORTCUT_ACTIONS.find(
+                                  (a) => a.id === conflictId
+                                );
+                                setFeedback({
+                                  type: 'error',
+                                  message: `${formatShortcut(defaultBinding, isWindows)} ist bereits für „${conflictMeta?.label ?? conflictId}“ vergeben.`,
+                                });
+                                return;
+                              }
                               onChangeShortcut(action.id, defaultBinding);
+                              setRecordingAction(null);
                               setFeedback(null);
                             }}
                             title={`Auf Standard (${formatShortcut(defaultBinding, isWindows)}) zurücksetzen`}
@@ -283,8 +321,9 @@ export function ShortcutsMenu({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </>
   );
 }

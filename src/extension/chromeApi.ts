@@ -52,6 +52,9 @@ export interface ChromeLike {
       addListener: (
         listener: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void
       ) => void;
+      removeListener?: (
+        listener: (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void
+      ) => void;
     };
   };
   identity?: ChromeIdentityApi;
@@ -61,7 +64,15 @@ export interface ChromeLike {
     };
   };
   tabs?: {
-    sendMessage?: (tabId: number, message: unknown, callback?: (response?: unknown) => void) => void;
+    sendMessage?: {
+      (tabId: number, message: unknown, callback?: (response?: unknown) => void): void;
+      (
+        tabId: number,
+        message: unknown,
+        options: { frameId?: number },
+        callback?: (response?: unknown) => void
+      ): void;
+    };
     create?: (createProperties: { url: string }) => void;
     query?: (
       queryInfo: { url?: string | string[] },
@@ -76,29 +87,61 @@ export function getChromeApi(): ChromeLike | undefined {
 }
 
 export function hasChromeStorage(): boolean {
-  return Boolean(getChromeApi()?.storage?.local);
+  try {
+    return Boolean(getChromeApi()?.storage?.local);
+  } catch {
+    return false;
+  }
 }
 
-export function storageGet<T = unknown>(key: string): Promise<T | undefined> {
-  const area = getChromeApi()?.storage?.local;
-  if (!area) return Promise.resolve(undefined);
+export function storageGetChecked<T = unknown>(
+  key: string
+): Promise<{ ok: boolean; value?: T }> {
   return new Promise((resolve) => {
     try {
+      const area = getChromeApi()?.storage?.local;
+      if (!area) {
+        resolve({ ok: false });
+        return;
+      }
       area.get(key, (items) => {
-        resolve(items ? (items[key] as T | undefined) : undefined);
+        try {
+          if (getChromeApi()?.runtime?.lastError) {
+            resolve({ ok: false });
+            return;
+          }
+        } catch {
+          resolve({ ok: false });
+          return;
+        }
+        resolve({ ok: true, value: items ? (items[key] as T | undefined) : undefined });
       });
     } catch {
-      resolve(undefined);
+      resolve({ ok: false });
     }
   });
 }
 
+export function storageGet<T = unknown>(key: string): Promise<T | undefined> {
+  return storageGetChecked<T>(key).then((res) => (res.ok ? res.value : undefined));
+}
+
 export function storageSet(key: string, value: unknown): Promise<void> {
-  const area = getChromeApi()?.storage?.local;
-  if (!area) return Promise.resolve();
   return new Promise((resolve) => {
     try {
-      area.set({ [key]: value }, () => resolve());
+      const area = getChromeApi()?.storage?.local;
+      if (!area) {
+        resolve();
+        return;
+      }
+      area.set({ [key]: value }, () => {
+        try {
+          void getChromeApi()?.runtime?.lastError;
+        } catch {
+          // Extension context invalidated
+        }
+        resolve();
+      });
     } catch {
       resolve();
     }
@@ -106,11 +149,21 @@ export function storageSet(key: string, value: unknown): Promise<void> {
 }
 
 export function storageRemove(key: string): Promise<void> {
-  const area = getChromeApi()?.storage?.local;
-  if (!area) return Promise.resolve();
   return new Promise((resolve) => {
     try {
-      area.remove(key, () => resolve());
+      const area = getChromeApi()?.storage?.local;
+      if (!area) {
+        resolve();
+        return;
+      }
+      area.remove(key, () => {
+        try {
+          void getChromeApi()?.runtime?.lastError;
+        } catch {
+          // Extension context invalidated
+        }
+        resolve();
+      });
     } catch {
       resolve();
     }
@@ -128,15 +181,19 @@ export function isPlaceholderOAuthClientId(clientId?: string | null): boolean {
 }
 
 export function getManifestOAuthClientId(): string | undefined {
-  const manifest = getChromeApi()?.runtime?.getManifest?.();
-  const id = manifest?.oauth2?.client_id?.trim();
-  return id || undefined;
+  try {
+    const manifest = getChromeApi()?.runtime?.getManifest?.();
+    const id = manifest?.oauth2?.client_id?.trim();
+    return id || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function getDriveRedirectUrl(): string | undefined {
-  const identity = getChromeApi()?.identity;
-  if (!identity?.getRedirectURL) return undefined;
   try {
+    const identity = getChromeApi()?.identity;
+    if (!identity?.getRedirectURL) return undefined;
     return identity.getRedirectURL('oauth2');
   } catch {
     return undefined;
@@ -144,19 +201,28 @@ export function getDriveRedirectUrl(): string | undefined {
 }
 
 export function getDriveAuthToken(interactive: boolean): Promise<string> {
-  const chromeApi = getChromeApi();
-  const identity = chromeApi?.identity;
-  if (!identity?.getAuthToken) {
-    return Promise.reject(
-      new Error('chrome.identity.getAuthToken ist in diesem Browser nicht verfügbar.')
-    );
-  }
   return new Promise((resolve, reject) => {
     try {
-      identity.getAuthToken!(
+      const chromeApi = getChromeApi();
+      const identity = chromeApi?.identity;
+      if (!identity?.getAuthToken) {
+        reject(
+          new Error('chrome.identity.getAuthToken ist in diesem Browser nicht verfügbar.')
+        );
+        return;
+      }
+      identity.getAuthToken(
         { interactive, scopes: [DRIVE_APPDATA_SCOPE] },
         (rawToken) => {
-          const lastErr = chromeApi?.runtime?.lastError?.message;
+          let lastErr: string | undefined;
+          try {
+            const errObj = chromeApi?.runtime?.lastError;
+            if (errObj) {
+              lastErr = errObj.message || 'Unbekannter Chrome-Fehler';
+            }
+          } catch {
+            lastErr = 'Extension context invalidated';
+          }
           if (lastErr) {
             reject(new Error(lastErr));
             return;
@@ -181,13 +247,24 @@ export function getDriveAuthToken(interactive: boolean): Promise<string> {
 }
 
 export function removeDriveAuthToken(token: string): Promise<void> {
-  const identity = getChromeApi()?.identity;
-  if (!token || !identity?.removeCachedAuthToken) {
+  if (!token) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
     try {
-      identity.removeCachedAuthToken!({ token }, () => resolve());
+      const identity = getChromeApi()?.identity;
+      if (!identity?.removeCachedAuthToken) {
+        resolve();
+        return;
+      }
+      identity.removeCachedAuthToken({ token }, () => {
+        try {
+          void getChromeApi()?.runtime?.lastError;
+        } catch {
+          // Extension context invalidated
+        }
+        resolve();
+      });
     } catch {
       resolve();
     }
@@ -196,41 +273,56 @@ export function removeDriveAuthToken(token: string): Promise<void> {
 
 export function launchDriveWebAuthFlow(
   clientId: string,
-  interactive = true
+  interactive = true,
+  loginHint?: string
 ): Promise<{ token: string; expiresInSec?: number }> {
-  const chromeApi = getChromeApi();
-  const identity = chromeApi?.identity;
-  if (!identity?.launchWebAuthFlow || !identity?.getRedirectURL) {
-    return Promise.reject(
-      new Error('chrome.identity.launchWebAuthFlow ist in diesem Browser nicht verfügbar.')
-    );
-  }
-  const trimmedClientId = clientId.trim();
-  if (isPlaceholderOAuthClientId(trimmedClientId)) {
-    return Promise.reject(
-      new Error(
-        'Keine gültige Google OAuth Client-ID konfiguriert. Siehe DRIVE_SYNC_SETUP.md.'
-      )
-    );
-  }
-
-  const redirectUri = identity.getRedirectURL('oauth2');
-  const params = new URLSearchParams({
-    client_id: trimmedClientId,
-    redirect_uri: redirectUri,
-    response_type: 'token',
-    scope: DRIVE_APPDATA_SCOPE,
-    include_granted_scopes: 'true',
-  });
-  if (!interactive) {
-    params.set('prompt', 'none');
-  }
-  const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
-
   return new Promise((resolve, reject) => {
     try {
-      identity.launchWebAuthFlow!({ url: authUrl, interactive }, (responseUrl) => {
-        const lastErr = chromeApi?.runtime?.lastError?.message;
+      const chromeApi = getChromeApi();
+      const identity = chromeApi?.identity;
+      if (!identity?.launchWebAuthFlow || !identity?.getRedirectURL) {
+        reject(
+          new Error('chrome.identity.launchWebAuthFlow ist in diesem Browser nicht verfügbar.')
+        );
+        return;
+      }
+      const trimmedClientId = clientId.trim();
+      if (isPlaceholderOAuthClientId(trimmedClientId)) {
+        reject(
+          new Error(
+            'Keine gültige Google OAuth Client-ID konfiguriert. Siehe DRIVE_SYNC_SETUP.md.'
+          )
+        );
+        return;
+      }
+
+      const redirectUri = identity.getRedirectURL('oauth2');
+      const params = new URLSearchParams({
+        client_id: trimmedClientId,
+        redirect_uri: redirectUri,
+        response_type: 'token',
+        scope: DRIVE_APPDATA_SCOPE,
+        include_granted_scopes: 'true',
+      });
+      const trimmedLoginHint = loginHint?.trim();
+      if (trimmedLoginHint) {
+        params.set('login_hint', trimmedLoginHint);
+      }
+      if (!interactive) {
+        params.set('prompt', 'none');
+      }
+      const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+
+      identity.launchWebAuthFlow({ url: authUrl, interactive }, (responseUrl) => {
+        let lastErr: string | undefined;
+        try {
+          const errObj = chromeApi?.runtime?.lastError;
+          if (errObj) {
+            lastErr = errObj.message || 'Unbekannter Chrome-Fehler';
+          }
+        } catch {
+          lastErr = 'Extension context invalidated';
+        }
         if (lastErr) {
           reject(new Error(lastErr));
           return;

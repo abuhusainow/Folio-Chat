@@ -25,7 +25,6 @@ import {
   Minus,
   MousePointer,
   Plus,
-  Send,
   Trash2,
   X,
 } from 'lucide-react';
@@ -50,6 +49,7 @@ import {
   type PositionedEntryNode,
 } from '../utils/branchOutline';
 import {
+  CLEAR_COLOR_SENTINEL,
   darkenHex,
   hexToRgba,
   resolveNodeBranchColor,
@@ -57,13 +57,23 @@ import {
 } from '../utils/branchColors';
 import {
   buildMergedBranchContext,
+  countVisibleSelectedTiles,
   formatTokenCount,
-  getHierarchicalRangeNodeIds,
   getNodeTokenCount,
   getRangeFromNearestSelectedAncestor,
   getTileProvenance,
+  type MergeBranchOptions,
 } from '../utils/mergeContext';
+import {
+  expandIdsWithHiddenUser,
+  findIntersectingBoxes,
+  getEntryBranchRange,
+  getHierarchicalSelectionRange,
+  screenRectToWorldRect,
+  toggleSingleTileSelection,
+} from '../utils/treeSelection';
 import { NodeColorTitlePopover } from './NodeColorTitlePopover';
+import { MergeBranchPopover } from './MergeBranchPopover';
 import { GraphNavigationBubble } from './GraphNavigationBubble';
 
 interface BranchGraph2DProps {
@@ -72,6 +82,7 @@ interface BranchGraph2DProps {
   branchParentId: string | null;
   viewportMarkers?: ActiveViewportMarker[];
   colorPrefs?: BranchColorPrefs;
+  isStreaming?: boolean;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
   onOpenNodeAsWindow?: (nodeId: string) => void;
   onStartBranchFrom: (nodeId: string) => void;
@@ -79,15 +90,21 @@ interface BranchGraph2DProps {
     nodeId: string,
     color: string | undefined,
     scope: BranchColorScope,
+    persistAsDefault?: boolean,
+    pairedHiddenUserId?: string
+  ) => void;
+  onSetMultiBranchColor?: (
+    nodeIds: string[],
+    color: string | null,
     persistAsDefault?: boolean
   ) => void;
   onChangeDefaultColorScope?: (scope: BranchColorScope, nodeId?: string) => void;
   onDeleteSavedColor?: (color: string) => void;
   onRenameBranch?: (nodeId: string, label: string) => void;
   onCreateMergedBranch?: (
-    selectedNodeIds: string[],
+    selectedTileIds: string[],
     prompt: string,
-    options?: { branchLabel?: string; includeSummary?: boolean }
+    options?: MergeBranchOptions
   ) => void;
   onDeleteSubtree?: (nodeId: string) => void;
 }
@@ -102,10 +119,12 @@ export function BranchGraph2D({
   branchParentId,
   viewportMarkers = [],
   colorPrefs,
+  isStreaming = false,
   onSelectNode,
   onOpenNodeAsWindow,
   onStartBranchFrom,
   onSetBranchColor,
+  onSetMultiBranchColor,
   onChangeDefaultColorScope,
   onDeleteSavedColor,
   onRenameBranch,
@@ -171,19 +190,55 @@ export function BranchGraph2D({
   });
   const [transform, setTransform] = useState({ x: 40, y: 32, scale: 0.9 });
   const [isPanning, setIsPanning] = useState(false);
+  const [isCtrlPressed, setIsCtrlPressed] = useState(false);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [popoverState, setPopoverState] = useState<{
     nodeId: string;
     anchor: { x: number; y: number };
+    multiNodeIds?: string[];
+    selectedVisibleCount?: number;
   } | null>(null);
   const [selectedTileIds, setSelectedTileIds] = useState<string[]>([]);
   const [lastAltAnchorId, setLastAltAnchorId] = useState<string | null>(null);
+  const [isDarkDoc, setIsDarkDoc] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const root = document.documentElement;
+    const sync = () => setIsDarkDoc(root.classList.contains('dark'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+
   const [isProvenanceMode, setIsProvenanceMode] = useState(false);
   const [hoveredProvenanceNodeId, setHoveredProvenanceNodeId] = useState<string | null>(null);
   const [isMergePanelOpen, setIsMergePanelOpen] = useState(false);
-  const [mergePrompt, setMergePrompt] = useState('');
-  const [mergeLabel, setMergeLabel] = useState('');
-  const [mergeIncludeSummary, setMergeIncludeSummary] = useState(true);
-  const panOriginRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const panOriginRef = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    tx: number;
+    ty: number;
+    button: number;
+    maxDist: number;
+  } | null>(null);
+  const suppressNextContextMenuRef = useRef(false);
+  const marqueeRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    active: boolean;
+    additive: boolean;
+    initialSelectedIds: string[];
+  } | null>(null);
   const lastAutoFitKeyRef = useRef<string>('');
 
   // Close tile popover and clear multi-selection when switching conversations
@@ -191,106 +246,93 @@ export function BranchGraph2D({
     setPopoverState(null);
     setSelectedTileIds([]);
     setLastAltAnchorId(null);
+    setHoveredProvenanceNodeId(null);
     setIsMergePanelOpen(false);
+    setMarqueeRect(null);
+    marqueeRef.current = null;
   }, [conversation.id]);
 
+  // Prune deleted node IDs from active multi-selection and alt-anchor
+  useEffect(() => {
+    setSelectedTileIds((prev) => {
+      if (prev.length === 0) return prev;
+      const filtered = prev.filter((id) => Boolean(conversation.nodes[id]));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+    setLastAltAnchorId((prev) => (prev && !conversation.nodes[prev] ? null : prev));
+  }, [conversation.nodes]);
+
+  // Track Ctrl/Cmd key for visual crosshair cursor feedback during marquee selection
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta') {
+        setIsCtrlPressed(true);
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta') {
+        setIsCtrlPressed(e.ctrlKey || e.metaKey);
+      }
+    };
+
+    const handleBlur = () => {
+      setIsCtrlPressed(false);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
+    };
+  }, []);
+
+  // Press Escape to clear active tile selection (when no popover/menu is open)
+  useEffect(() => {
+    if (selectedTileIds.length === 0 && !marqueeRect) return;
+    if (popoverState || isMergePanelOpen || isLayoutMenuOpen) return;
+
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      setSelectedTileIds([]);
+      setLastAltAnchorId(null);
+      setMarqueeRect(null);
+      marqueeRef.current = null;
+    };
+
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [selectedTileIds.length, marqueeRect, popoverState, isMergePanelOpen, isLayoutMenuOpen]);
+
   const selectedTileSet = useMemo(() => new Set(selectedTileIds), [selectedTileIds]);
-
-  const handleAltSelectTile = useCallback(
-    (targetNodeId: string, useRange: boolean) => {
-      setPopoverState(null);
-
-      // When "Du" tiles are hidden, automatically include the hidden parent user prompt
-      // alongside its Gemini reply so the full Q&A turn is included in the merged chat!
-      const expandWithHiddenUser = (ids: string[]): string[] => {
-        if (showUserTiles) return ids;
-        const expanded = new Set<string>(ids);
-        for (const id of ids) {
-          const n = conversation.nodes[id];
-          if (n?.role === 'model' && n.parentId && conversation.nodes[n.parentId]?.role === 'user') {
-            expanded.add(n.parentId);
-          }
-        }
-        return Array.from(expanded);
-      };
-
-      // Select a hierarchical range when explicitly requested via Shift (Shift+Click or Shift+Alt+Click):
-      // 1) Try from the last anchor if set
-      // 2) Otherwise check if ANY hierarchically higher ancestor along this branch is already selected!
-      if (useRange) {
-        let rangeIds: string[] | null = null;
-        if (lastAltAnchorId && lastAltAnchorId !== targetNodeId) {
-          rangeIds = getHierarchicalRangeNodeIds(conversation, lastAltAnchorId, targetNodeId);
-        }
-        if (!rangeIds || rangeIds.length <= 1) {
-          rangeIds = getRangeFromNearestSelectedAncestor(conversation, targetNodeId, selectedTileSet);
-        }
-        if (rangeIds && rangeIds.length > 1) {
-          const fullRange = expandWithHiddenUser(rangeIds);
-          setSelectedTileIds((prev) => Array.from(new Set([...prev, ...fullRange])));
-          setLastAltAnchorId(targetNodeId);
-          return;
-        }
-      }
-
-      // Plain Alt+Click ALWAYS toggles ONLY this exact individual tile!
-      const targetPair = expandWithHiddenUser([targetNodeId]);
-      setSelectedTileIds((prev) => {
-        if (prev.includes(targetNodeId)) {
-          setLastAltAnchorId(null);
-          return prev.filter((id) => !targetPair.includes(id));
-        }
-        setLastAltAnchorId(targetNodeId);
-        return Array.from(new Set([...prev, ...targetPair]));
-      });
-    },
-    [conversation, lastAltAnchorId, selectedTileSet, showUserTiles]
-  );
-
-  const handleAltSelectBranchEntry = useCallback(
-    (entryRootId: string, threadNodeIds: string[], useRange: boolean) => {
-      setPopoverState(null);
-      if (useRange) {
-        const leafId = threadNodeIds[threadNodeIds.length - 1] ?? entryRootId;
-        let rangeIds: string[] | null = null;
-        if (lastAltAnchorId && lastAltAnchorId !== entryRootId) {
-          rangeIds = getHierarchicalRangeNodeIds(conversation, lastAltAnchorId, leafId);
-        }
-        if (!rangeIds || rangeIds.length <= 1) {
-          rangeIds = getRangeFromNearestSelectedAncestor(conversation, leafId, selectedTileSet);
-        }
-        if (rangeIds && rangeIds.length > 1) {
-          setSelectedTileIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
-          setLastAltAnchorId(leafId);
-          return;
-        }
-      }
-
-      setSelectedTileIds((prev) => {
-        const allAlreadySelected = threadNodeIds.every((id) => prev.includes(id));
-        if (allAlreadySelected) {
-          setLastAltAnchorId(null);
-          return prev.filter((id) => !threadNodeIds.includes(id));
-        }
-        setLastAltAnchorId(entryRootId);
-        return Array.from(new Set([...prev, ...threadNodeIds]));
-      });
-    },
-    [conversation, lastAltAnchorId, selectedTileSet]
-  );
 
   const activeProvenance = useMemo(() => {
     if (!isProvenanceMode || !hoveredProvenanceNodeId) return null;
     return getTileProvenance(conversation, hoveredProvenanceNodeId);
   }, [conversation, isProvenanceMode, hoveredProvenanceNodeId]);
 
+  const visibleSelectedCount = useMemo(
+    () => countVisibleSelectedTiles(conversation, selectedTileIds, showUserTiles),
+    [conversation, selectedTileIds, showUserTiles]
+  );
+
+  // Close merge popover if all selected tiles were deleted or cleared
+  useEffect(() => {
+    if (visibleSelectedCount === 0) {
+      setIsMergePanelOpen(false);
+    }
+  }, [visibleSelectedCount]);
+
   const mergePreview = useMemo(() => {
-    if (selectedTileIds.length === 0) return null;
-    return buildMergedBranchContext(conversation, selectedTileIds, mergePrompt, {
-      includeSummary: mergeIncludeSummary,
-      branchLabel: mergeLabel,
+    if (visibleSelectedCount === 0) return null;
+    return buildMergedBranchContext(conversation, selectedTileIds, '', {
+      showUserTiles,
     });
-  }, [conversation, selectedTileIds, mergePrompt, mergeIncludeSummary, mergeLabel]);
+  }, [conversation, selectedTileIds, showUserTiles, visibleSelectedCount]);
 
   const handleToggleShowUserTiles = useCallback((nextShow: boolean) => {
     setShowUserTiles(nextShow);
@@ -357,6 +399,117 @@ export function BranchGraph2D({
     [branchOutline, orientation, activeBranchRootId]
   );
 
+  const branchRangeEntries = useMemo(
+    () =>
+      branchOutline.map((entry) => ({
+        rootNodeId: entry.rootNodeId,
+        parentBranchRootId: entry.parentBranchRootId,
+        threadNodeIds: entry.threadNodes.map((n) => n.id),
+      })),
+    [branchOutline]
+  );
+
+  const handleAltSelectTile = useCallback(
+    (targetNodeId: string, useRange: boolean) => {
+      setPopoverState(null);
+
+      // Strg+Alt+Click: select hierarchical range from anchor (or nearest selected ancestor)
+      if (useRange) {
+        let rangeIds: string[] | null = null;
+        if (
+          lastAltAnchorId &&
+          lastAltAnchorId !== targetNodeId &&
+          conversation.nodes[lastAltAnchorId]
+        ) {
+          rangeIds = getHierarchicalSelectionRange(
+            conversation.nodes,
+            lastAltAnchorId,
+            targetNodeId
+          );
+        } else if (selectedTileSet.size > 0) {
+          rangeIds = getRangeFromNearestSelectedAncestor(
+            conversation,
+            targetNodeId,
+            selectedTileSet
+          );
+        }
+
+        if (rangeIds && rangeIds.length > 0) {
+          const fullRange = expandIdsWithHiddenUser(rangeIds, conversation.nodes, showUserTiles);
+          setSelectedTileIds((prev) => Array.from(new Set([...prev, ...fullRange])));
+          setLastAltAnchorId(targetNodeId);
+          return;
+        }
+      }
+
+      // Plain Alt+Click ALWAYS toggles ONLY this exact individual tile!
+      const { nextIds, added } = toggleSingleTileSelection(
+        selectedTileIds,
+        targetNodeId,
+        conversation.nodes,
+        showUserTiles
+      );
+      setSelectedTileIds(nextIds);
+      setLastAltAnchorId(added ? targetNodeId : null);
+    },
+    [conversation, lastAltAnchorId, selectedTileIds, selectedTileSet, showUserTiles]
+  );
+
+  const handleAltSelectBranchEntry = useCallback(
+    (entryRootId: string, threadNodeIds: string[], useRange: boolean) => {
+      setPopoverState(null);
+
+      if (useRange) {
+        const anchorRootId = lastAltAnchorId
+          ? branchRangeEntries.some((entry) => entry.rootNodeId === lastAltAnchorId)
+            ? lastAltAnchorId
+            : findBranchRootForNode(conversation, lastAltAnchorId)
+          : null;
+
+        if (anchorRootId && anchorRootId !== entryRootId) {
+          const rangeIds = getEntryBranchRange(branchRangeEntries, anchorRootId, entryRootId);
+          if (rangeIds.length > 0) {
+            setSelectedTileIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+            setLastAltAnchorId(entryRootId);
+            return;
+          }
+        }
+      }
+
+      const allAlreadySelected =
+        threadNodeIds.length > 0 && threadNodeIds.every((id) => selectedTileSet.has(id));
+      if (allAlreadySelected) {
+        const removeSet = new Set(threadNodeIds);
+        setSelectedTileIds(selectedTileIds.filter((id) => !removeSet.has(id)));
+        setLastAltAnchorId(null);
+      } else {
+        setSelectedTileIds(Array.from(new Set([...selectedTileIds, ...threadNodeIds])));
+        setLastAltAnchorId(entryRootId);
+      }
+    },
+    [branchRangeEntries, conversation, lastAltAnchorId, selectedTileIds, selectedTileSet]
+  );
+
+  const computeMarqueeMatchedIds = useCallback(
+    (worldRect: { minX: number; minY: number; maxX: number; maxY: number }): string[] => {
+      if (graphMode === 'entries') {
+        const hits = findIntersectingBoxes(worldRect, entryLayout.nodes);
+        const ids = new Set<string>();
+        for (const hit of hits) {
+          for (const n of hit.entry.threadNodes) {
+            ids.add(n.id);
+          }
+        }
+        return Array.from(ids);
+      }
+
+      const hits = findIntersectingBoxes(worldRect, layout.nodes);
+      const rawIds = hits.map((hit) => hit.node.id);
+      return expandIdsWithHiddenUser(rawIds, conversation.nodes, showUserTiles);
+    },
+    [conversation.nodes, entryLayout.nodes, graphMode, layout.nodes, showUserTiles]
+  );
+
   // Map live viewport markers to visible Detail tiles (gracefully mapping hidden user nodes to their visible model reply)
   const detailMarkersByNodeId = useMemo(() => {
     const map = new Map<string, ActiveViewportMarker[]>();
@@ -416,7 +569,7 @@ export function BranchGraph2D({
     const scaleX = (rect.width - 56) / contentWidth;
     const scaleY = (rect.height - 108) / contentHeight;
     const rawFit = Math.min(scaleX, scaleY);
-    const nextScale = Math.max(0.52, Math.min(1.05, rawFit));
+    const nextScale = Math.max(MIN_SCALE, Math.min(1.05, rawFit));
 
     const centerX = (activeBounds.minX + activeBounds.maxX) / 2;
     const centerY = (activeBounds.minY + activeBounds.maxY) / 2;
@@ -447,7 +600,13 @@ export function BranchGraph2D({
         return;
       }
 
-      const target = layout.nodes.find((n) => n.node.id === targetNodeId);
+      let target = layout.nodes.find((n) => n.node.id === targetNodeId);
+      if (!target && !showUserTiles) {
+        const raw = conversation.nodes[targetNodeId];
+        if (raw?.role === 'user') {
+          target = layout.nodes.find((n) => n.node.parentId === targetNodeId);
+        }
+      }
       if (!target) return;
       setTransform({
         x: rect.width / 2 - (target.x + target.width / 2) * nextScale,
@@ -455,7 +614,7 @@ export function BranchGraph2D({
         scale: nextScale,
       });
     },
-    [conversation, entryLayout.nodes, graphMode, layout.nodes, transform.scale]
+    [conversation, entryLayout.nodes, graphMode, layout.nodes, showUserTiles, transform.scale]
   );
 
   const focusActiveNode = useCallback(() => {
@@ -490,53 +649,189 @@ export function BranchGraph2D({
     return () => observer.disconnect();
   }, [fitToView]);
 
-  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    // Ignore drags initiated on interactive buttons or inside the tile popover
+  const handleMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    // Prevent browser middle-click autoscroll so middle-drag cleanly pans the canvas
+    if (e.button === 1) {
+      e.preventDefault();
+    }
+  };
+
+  const handleContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (
-      e.target instanceof Element &&
-      (e.target.closest('button') || e.target.closest('[data-node-popover="true"]'))
+      suppressNextContextMenuRef.current ||
+      (panOriginRef.current?.button === 2 && panOriginRef.current.maxDist > 3)
     ) {
+      e.preventDefault();
+      suppressNextContextMenuRef.current = false;
+    }
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const targetEl = e.target instanceof Element ? e.target : null;
+
+    // Ctrl/Cmd + Left-click drag on empty canvas initiates marquee selection
+    const isMarqueeTrigger = e.button === 0 && (e.ctrlKey || e.metaKey);
+
+    if (isMarqueeTrigger) {
+      if (
+        targetEl &&
+        targetEl.closest(
+          '[data-graph-tile="true"], button, input, textarea, [data-node-popover="true"], [data-testid="branch-merge-bar"]'
+        )
+      ) {
+        return;
+      }
+      setPopoverState(null);
+      marqueeRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        active: false,
+        additive: e.altKey || e.shiftKey,
+        initialSelectedIds: selectedTileIds,
+      };
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable
+      }
       return;
     }
-    setPopoverState(null);
-    setIsPanning(true);
-    panOriginRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      tx: transform.x,
-      ty: transform.y,
-    };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore if pointer capture is unavailable
+
+    // Plain Left-click drag (plus Middle/Right-click drag) pans the canvas freely
+    const isPanTrigger = e.button === 0 || e.button === 1 || e.button === 2;
+
+    if (isPanTrigger) {
+      if (
+        targetEl &&
+        (targetEl.closest('input, textarea, [data-node-popover="true"], [data-testid="branch-merge-bar"]') ||
+          (e.button === 0 && targetEl.closest('button')))
+      ) {
+        return;
+      }
+      if (e.button === 1) {
+        e.preventDefault();
+      }
+      suppressNextContextMenuRef.current = false;
+      setPopoverState(null);
+      setIsPanning(true);
+      panOriginRef.current = {
+        pointerId: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        tx: transform.x,
+        ty: transform.y,
+        button: e.button,
+        maxDist: 0,
+      };
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable
+      }
     }
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const origin = panOriginRef.current;
-    if (!isPanning || !origin) return;
-    const nextX = origin.tx + (e.clientX - origin.x);
-    const nextY = origin.ty + (e.clientY - origin.y);
-    setTransform((prev) => ({
-      ...prev,
-      x: nextX,
-      y: nextY,
-    }));
+    if (isPanning && origin) {
+      if (origin.pointerId !== e.pointerId) return;
+      const dx = e.clientX - origin.x;
+      const dy = e.clientY - origin.y;
+      origin.maxDist = Math.max(origin.maxDist, Math.hypot(dx, dy));
+      const nextX = origin.tx + dx;
+      const nextY = origin.ty + dy;
+      setTransform((prev) => ({
+        ...prev,
+        x: nextX,
+        y: nextY,
+      }));
+      return;
+    }
+
+    const marquee = marqueeRef.current;
+    if (!marquee || marquee.pointerId !== e.pointerId) return;
+
+    const dist = Math.hypot(
+      e.clientX - marquee.startClientX,
+      e.clientY - marquee.startClientY
+    );
+    if (!marquee.active && dist > 4) {
+      marquee.active = true;
+    }
+    if (!marquee.active) return;
+
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    setMarqueeRect({
+      left: Math.min(marquee.startClientX, e.clientX) - rect.left,
+      top: Math.min(marquee.startClientY, e.clientY) - rect.top,
+      width: Math.abs(e.clientX - marquee.startClientX),
+      height: Math.abs(e.clientY - marquee.startClientY),
+    });
+
+    const worldRect = screenRectToWorldRect(
+      { x: marquee.startClientX, y: marquee.startClientY },
+      { x: e.clientX, y: e.clientY },
+      rect,
+      transform
+    );
+    const matchedIds = computeMarqueeMatchedIds(worldRect);
+    const nextSelected = marquee.additive
+      ? Array.from(new Set([...marquee.initialSelectedIds, ...matchedIds]))
+      : matchedIds;
+    setSelectedTileIds(nextSelected);
   };
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isPanning) return;
-    setIsPanning(false);
-    panOriginRef.current = null;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if pointer capture already released
+    if (isPanning) {
+      const origin = panOriginRef.current;
+      if (origin && origin.pointerId !== e.pointerId) return;
+      if (origin && origin.button === 2 && origin.maxDist > 3) {
+        suppressNextContextMenuRef.current = true;
+      }
+      setIsPanning(false);
+      panOriginRef.current = null;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture already released
+      }
+      return;
+    }
+
+    const marquee = marqueeRef.current;
+    if (marquee && marquee.pointerId === e.pointerId) {
+      if (marquee.active) {
+        const el = containerRef.current;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          const worldRect = screenRectToWorldRect(
+            { x: marquee.startClientX, y: marquee.startClientY },
+            { x: e.clientX, y: e.clientY },
+            rect,
+            transform
+          );
+          const matchedIds = computeMarqueeMatchedIds(worldRect);
+          const nextSelected = marquee.additive
+            ? Array.from(new Set([...marquee.initialSelectedIds, ...matchedIds]))
+            : matchedIds;
+          setSelectedTileIds(nextSelected);
+        }
+        setMarqueeRect(null);
+      }
+      marqueeRef.current = null;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture already released
+      }
     }
   };
 
   const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    if (e.deltaY === 0) return;
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -548,10 +843,16 @@ export function BranchGraph2D({
       const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev.scale * zoomFactor));
       const worldX = (pointerX - prev.x) / prev.scale;
       const worldY = (pointerY - prev.y) / prev.scale;
+      const nextX = pointerX - worldX * nextScale;
+      const nextY = pointerY - worldY * nextScale;
+      if (panOriginRef.current) {
+        panOriginRef.current.tx += nextX - prev.x;
+        panOriginRef.current.ty += nextY - prev.y;
+      }
       return {
         scale: nextScale,
-        x: pointerX - worldX * nextScale,
-        y: pointerY - worldY * nextScale,
+        x: nextX,
+        y: nextY,
       };
     });
   };
@@ -1048,24 +1349,39 @@ export function BranchGraph2D({
           </div>
         </div>
       ) : (
-        /* Interactive Pan & Zoom Viewport */
+        /* Interactive Pan, Marquee Selection & Zoom Viewport */
         <div
           ref={containerRef}
+          onMouseDown={handleMouseDown}
+          onContextMenu={handleContextMenu}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
           onWheel={handleWheel}
-          className={`h-full w-full ${isPanning ? 'cursor-grabbing' : 'cursor-grab'}`}
+          className={`relative h-full w-full ${
+            isPanning
+              ? 'cursor-grabbing'
+              : marqueeRect || isCtrlPressed
+                ? 'cursor-crosshair'
+                : 'cursor-grab'
+          }`}
         >
           <div
             style={{
-              transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
-              transformOrigin: '0 0',
+              left: `${Math.round(transform.x)}px`,
+              top: `${Math.round(transform.y)}px`,
             }}
-            className="relative will-change-transform"
+            className="absolute"
           >
-            {/* SVG Thread Groups (Zweig-Säule) & Edges Layer */}
+            <div
+              style={{
+                zoom: transform.scale,
+              }}
+              className="relative"
+            >
+              {/* SVG Thread Groups (Zweig-Säule) & Edges Layer */}
             <svg
               width={svgWidth}
               height={svgHeight}
@@ -1076,9 +1392,6 @@ export function BranchGraph2D({
                 layoutStyle === 'column' &&
                 layout.threadGroups.map((group) => {
                   const groupColor = resolveNodeBranchColor(conversation, group.rootNodeId);
-                  const isDarkDoc =
-                    typeof document !== 'undefined' &&
-                    document.documentElement.classList.contains('dark');
                   const fillColor = groupColor
                     ? hexToRgba(groupColor.color, isDarkDoc ? 0.1 : 0.24)
                     : group.isRoot
@@ -1200,9 +1513,6 @@ export function BranchGraph2D({
               ? entryLayout.nodes.map((pEntry: PositionedEntryNode) => {
                   const { entry } = pEntry;
                   const resolvedColor = resolveNodeBranchColor(conversation, entry.rootNodeId);
-                  const isDarkDoc =
-                    typeof document !== 'undefined' &&
-                    document.documentElement.classList.contains('dark');
                   const cardStyle = resolvedColor
                     ? {
                         backgroundColor: isDarkDoc
@@ -1238,13 +1548,15 @@ export function BranchGraph2D({
                   return (
                     <div
                       key={entry.rootNodeId}
+                      data-graph-tile="true"
                       data-testid={`entry-node-${entry.rootNodeId}`}
                       style={{
-                        transform: `translate3d(${pEntry.x}px, ${pEntry.y}px, 0)`,
+                        left: `${Math.round(pEntry.x)}px`,
+                        top: `${Math.round(pEntry.y)}px`,
                         width: `${pEntry.width}px`,
                         height: `${pEntry.height}px`,
                       }}
-                      className={`absolute top-0 left-0 group transition-opacity ${
+                      className={`absolute group transition-opacity ${
                         isProvDimmed ? 'opacity-25' : 'opacity-100'
                       }`}
                     >
@@ -1259,27 +1571,53 @@ export function BranchGraph2D({
                         onClick={(e) => {
                           if (e.altKey) {
                             e.preventDefault();
-                            handleAltSelectBranchEntry(entry.rootNodeId, entryThreadIds, e.shiftKey);
+                            handleAltSelectBranchEntry(
+                              entry.rootNodeId,
+                              entryThreadIds,
+                              e.ctrlKey || e.metaKey
+                            );
                             return;
                           }
                           setPopoverState(null);
                           onSelectNode(entry.leafNodeId);
                         }}
                         onDoubleClick={(e) => {
+                          if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
                           e.stopPropagation();
                           if (colorPrefs && onSetBranchColor && onRenameBranch) {
                             const rect = e.currentTarget.getBoundingClientRect();
+                            const selectedEntriesCount = entryLayout.nodes.filter((pe) =>
+                              pe.entry.threadNodes.some((n) => selectedTileSet.has(n.id))
+                            ).length;
+                            const isThisEntrySelected =
+                              isEntryAltSelected ||
+                              entry.threadNodes.some((n) => selectedTileSet.has(n.id));
+                            const isMulti = isThisEntrySelected && selectedEntriesCount > 1;
                             setPopoverState({
                               nodeId: entry.rootNodeId,
                               anchor: {
                                 x: rect.left + rect.width / 2,
                                 y: rect.bottom + 8,
                               },
+                              multiNodeIds: isMulti ? [...selectedTileIds] : undefined,
+                              selectedVisibleCount: isMulti ? selectedEntriesCount : undefined,
                             });
                           }
                         }}
-                        title="Klick: zum Zweig · Doppelklick: Farbe & Titel · Alt+Klick: wählen · Shift+Alt+Klick: Bereich"
-                        style={isEntryAltSelected || isProvSource || isProvTarget ? undefined : cardStyle}
+                        title="Klick: zum Zweig · Doppelklick: Farbe & Titel · Alt+Klick: wählen · Strg+Alt+Klick: Bereich"
+                        style={
+                          isProvSource || isProvTarget
+                            ? undefined
+                            : isEntryAltSelected
+                              ? resolvedColor
+                                ? {
+                                    backgroundColor: isDarkDoc
+                                      ? hexToRgba(resolvedColor.color, 0.2)
+                                      : hexToRgba(resolvedColor.color, 0.55),
+                                  }
+                                : undefined
+                              : cardStyle
+                        }
                         className={`w-full h-full text-left rounded-xl border px-3.5 py-2.5 flex flex-col justify-between transition-all focus-visible:outline-2 focus-visible:outline-blue-600 ${
                           isProvSource
                             ? 'bg-emerald-50/95 dark:bg-emerald-950/55 border-emerald-500 ring-2 ring-emerald-500/45 shadow-md'
@@ -1295,9 +1633,21 @@ export function BranchGraph2D({
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <div className="flex items-center gap-1.5 min-w-0">
                             {isEntryAltSelected ? (
-                              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white shrink-0">
-                                <Check className="h-2.5 w-2.5" aria-hidden="true" />
-                              </span>
+                              <>
+                                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white shrink-0">
+                                  <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                                </span>
+                                {resolvedColor && (
+                                  <span
+                                    className="h-2.5 w-2.5 rounded-full shrink-0 border"
+                                    style={{
+                                      backgroundColor: resolvedColor.color,
+                                      borderColor: darkenHex(resolvedColor.color, 0.65),
+                                    }}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </>
                             ) : resolvedColor ? (
                               <span
                                 className="h-2.5 w-2.5 rounded-full shrink-0 border"
@@ -1392,9 +1742,6 @@ export function BranchGraph2D({
               const isBranchOrigin = branchParentId === node.id;
               const snippet = deriveBranchLabel(node.content || '…', 76);
               const resolvedColor = resolveNodeBranchColor(conversation, node.id);
-              const isDarkDoc =
-                typeof document !== 'undefined' &&
-                document.documentElement.classList.contains('dark');
 
               const cardStyle = resolvedColor
                 ? {
@@ -1451,7 +1798,7 @@ export function BranchGraph2D({
               const handleTileClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
                 if (e.altKey) {
                   e.preventDefault();
-                  handleAltSelectTile(node.id, e.shiftKey);
+                  handleAltSelectTile(node.id, e.ctrlKey || e.metaKey);
                   return;
                 }
                 setPopoverState(null);
@@ -1459,16 +1806,19 @@ export function BranchGraph2D({
               };
 
               const handleTileDoubleClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
-                if (e.altKey || e.shiftKey) return;
+                if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
                 e.stopPropagation();
                 if (colorPrefs && onSetBranchColor && onRenameBranch) {
                   const rect = e.currentTarget.getBoundingClientRect();
+                  const isMulti = selectedTileSet.has(node.id) && visibleSelectedCount > 1;
                   setPopoverState({
                     nodeId: node.id,
                     anchor: {
                       x: rect.left + rect.width / 2,
                       y: rect.bottom + 8,
                     },
+                    multiNodeIds: isMulti ? [...selectedTileIds] : undefined,
+                    selectedVisibleCount: isMulti ? visibleSelectedCount : undefined,
                   });
                 }
               };
@@ -1476,15 +1826,17 @@ export function BranchGraph2D({
               return (
                 <div
                   key={node.id}
+                  data-graph-tile="true"
                   data-testid={`graph-node-${node.id}`}
                   data-active={pNode.isOnActivePath ? 'true' : 'false'}
                   data-abandoned={pNode.isAbandoned ? 'true' : 'false'}
                   style={{
-                    transform: `translate3d(${pNode.x}px, ${pNode.y}px, 0)`,
+                    left: `${Math.round(pNode.x)}px`,
+                    top: `${Math.round(pNode.y)}px`,
                     width: `${pNode.width}px`,
                     height: `${pNode.height}px`,
                   }}
-                  className={`absolute top-0 left-0 group transition-opacity ${
+                  className={`absolute group transition-opacity ${
                     isProvDimmed ? 'opacity-25' : 'opacity-100'
                   }`}
                 >
@@ -1498,8 +1850,20 @@ export function BranchGraph2D({
                     }}
                     onClick={handleTileClick}
                     onDoubleClick={handleTileDoubleClick}
-                    title="Klick: zum Chat · Doppelklick: Farbe & Titel · Alt+Klick: einzelne Kachel · Shift+Alt+Klick: Bereich"
-                    style={isAltSelected || isProvSource || isProvTarget ? undefined : cardStyle}
+                    title="Klick: zum Chat · Doppelklick: Farbe & Titel · Alt+Klick: einzelne Kachel · Strg+Alt+Klick: Bereich"
+                    style={
+                      isProvSource || isProvTarget
+                        ? undefined
+                        : isAltSelected
+                          ? resolvedColor
+                            ? {
+                                backgroundColor: isDarkDoc
+                                  ? hexToRgba(resolvedColor.color, 0.2)
+                                  : hexToRgba(resolvedColor.color, 0.55),
+                              }
+                            : undefined
+                          : cardStyle
+                    }
                     aria-label={`${node.role === 'user' ? 'Du' : 'Gemini'}: ${
                       node.branchLabel ? `${node.branchLabel} — ` : ''
                     }${deriveBranchLabel(node.content, 40)}${
@@ -1528,9 +1892,21 @@ export function BranchGraph2D({
                     <div className="flex items-center justify-between gap-2 text-[11px] min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0">
                         {isAltSelected ? (
-                          <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white shrink-0">
-                            <Check className="h-2.5 w-2.5" aria-hidden="true" />
-                          </span>
+                          <>
+                            <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-violet-600 text-white shrink-0">
+                              <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                            </span>
+                            {resolvedColor && (
+                              <span
+                                className="h-2.5 w-2.5 rounded-full shrink-0 border"
+                                style={{
+                                  backgroundColor: resolvedColor.color,
+                                  borderColor: darkenHex(resolvedColor.color, 0.65),
+                                }}
+                                aria-hidden="true"
+                              />
+                            )}
+                          </>
                         ) : isMergeNode ? (
                           <GitMerge
                             className="h-3 w-3 text-violet-600 dark:text-violet-400 shrink-0"
@@ -1648,38 +2024,65 @@ export function BranchGraph2D({
                     </button>
                   )}
 
-                  {/* Delete Action ONLY on Branch Entry Point Nodes ("Einstiegspunkte": Hauptbranch or Branch starts) */}
-                  {onDeleteSubtree && isBranchEntryNode(conversation, node.id) && (
-                    <button
-                      type="button"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPopoverState(null);
-                        onDeleteSubtree(node.id);
-                      }}
-                      aria-label={
-                        node.parentId === null
-                          ? 'Gesamten Hauptchat und alle Sub-Branches löschen'
-                          : `Branch „${node.branchLabel || deriveBranchLabel(node.content, 24)}“ löschen`
-                      }
-                      title={
-                        node.parentId === null
-                          ? 'Gesamten Hauptchat inkl. aller Sub-Branches in Folio & Gemini löschen'
-                          : 'Diesen Branch (und zugehörigen Gemini-Chat) löschen'
-                      }
-                      data-testid={`delete-graph-node-${node.id}`}
-                      className={`absolute ${
-                        node.role === 'model' ? 'right-9 bottom-2' : 'right-2 bottom-2'
-                      } inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192030] text-slate-400 hover:bg-red-600 hover:text-white hover:border-red-600 transition-all shadow-xs opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  )}
+                  {/* Delete Action ONLY on Branch Entry Point Nodes ("Einstiegspunkte": Hauptbranch or Branch starts), also when user tiles are hidden */}
+                  {(() => {
+                    if (!onDeleteSubtree) return null;
+                    const deleteEntryTargetId = isBranchEntryNode(conversation, node.id)
+                      ? node.id
+                      : !showUserTiles &&
+                          parentUserNode &&
+                          isBranchEntryNode(conversation, parentUserNode.id)
+                        ? parentUserNode.id
+                        : null;
+                    if (!deleteEntryTargetId) return null;
+                    const deleteEntryNode = conversation.nodes[deleteEntryTargetId] ?? node;
+                    const isRootEntry = deleteEntryNode.parentId === null;
+                    return (
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPopoverState(null);
+                          onDeleteSubtree(deleteEntryTargetId);
+                        }}
+                        aria-label={
+                          isRootEntry
+                            ? 'Gesamten Hauptchat und alle Sub-Branches löschen'
+                            : `Branch „${deleteEntryNode.branchLabel || deriveBranchLabel(deleteEntryNode.content, 24)}“ inkl. aller Sub-Branches löschen`
+                        }
+                        title={
+                          isRootEntry
+                            ? 'Gesamten Hauptchat inkl. aller Sub-Branches in Folio & Gemini löschen'
+                            : 'Diesen Branch inkl. aller darunterliegenden Sub-Branches (und zugehöriger Gemini-Chats) löschen'
+                        }
+                        data-testid={`delete-graph-node-${node.id}`}
+                        className={`absolute ${
+                          node.role === 'model' ? 'right-9 bottom-2' : 'right-2 bottom-2'
+                        } inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#192030] text-slate-400 hover:bg-red-600 hover:text-white hover:border-red-600 transition-all shadow-xs opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    );
+                  })()}
                 </div>
               );
             })}
+            </div>
           </div>
+          {marqueeRect && (
+            <div
+              aria-hidden="true"
+              data-testid="graph-marquee-rect"
+              style={{
+                left: `${marqueeRect.left}px`,
+                top: `${marqueeRect.top}px`,
+                width: `${marqueeRect.width}px`,
+                height: `${marqueeRect.height}px`,
+              }}
+              className="pointer-events-none absolute z-30 rounded-sm border border-violet-500 bg-violet-500/15 dark:border-violet-400 dark:bg-violet-400/20"
+            />
+          )}
         </div>
       )}
 
@@ -1754,7 +2157,7 @@ export function BranchGraph2D({
       )}
 
       {/* Floating Multi-Selection & Branch Merge Bar (Alt+Click on tiles) */}
-      {selectedTileIds.length > 0 && mergePreview && onCreateMergedBranch && (
+      {visibleSelectedCount > 0 && mergePreview && onCreateMergedBranch && (
         <div
           data-testid="branch-merge-bar"
           onPointerDown={(e) => e.stopPropagation()}
@@ -1762,133 +2165,24 @@ export function BranchGraph2D({
           onWheel={(e) => e.stopPropagation()}
           className="absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-2 max-w-[calc(100%-24px)]"
         >
-          {isMergePanelOpen && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!mergePrompt.trim()) return;
-                onCreateMergedBranch(selectedTileIds, mergePrompt.trim(), {
-                  branchLabel: mergeLabel.trim() || undefined,
-                  includeSummary: mergeIncludeSummary,
-                });
-                setSelectedTileIds([]);
-                setLastAltAnchorId(null);
-                setIsMergePanelOpen(false);
-                setMergePrompt('');
-                setMergeLabel('');
-                setMergeIncludeSummary(true);
-              }}
-              className="w-[340px] max-w-[calc(100vw-32px)] rounded-2xl border border-violet-200 dark:border-violet-800/80 bg-white/98 dark:bg-[#151A25]/98 shadow-2xl p-3.5 space-y-2.5 text-xs backdrop-blur-md"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-display font-semibold text-slate-900 dark:text-slate-100">
-                  <GitMerge className="h-4 w-4 text-violet-600 dark:text-violet-400" aria-hidden="true" />
-                  <span>
-                    Neuer Merge-Branch ({mergePreview.branchGroups.length}{' '}
-                    {mergePreview.branchGroups.length === 1 ? 'Zweig' : 'Zweige'})
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsMergePanelOpen(false)}
-                  aria-label="Merge-Fenster schließen"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-
-              {mergePreview.exceedsHalfContext && (
-                <div className="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
-                  Auswahl überschreitet 50 % des Kontextfensters (~
-                  {formatTokenCount(mergePreview.totalSelectedTokens)} Tokens) – Zweige werden
-                  automatisch als kompakte Summaries zusammengeführt.
-                </div>
-              )}
-
-              <input
-                type="text"
-                value={mergeLabel}
-                onChange={(e) => setMergeLabel(e.target.value)}
-                placeholder="Optionaler Titel für Merge-Zweig..."
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/70 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-violet-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
-              />
-
-              <label className="flex items-start gap-2 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-2.5 py-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={mergeIncludeSummary}
-                  onChange={(e) => setMergeIncludeSummary(e.target.checked)}
-                  className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-violet-600 focus:ring-violet-500 cursor-pointer shrink-0"
-                />
-                <span className="text-[11px] leading-snug text-slate-700 dark:text-slate-300">
-                  {mergePreview.exceedsHalfContext ? (
-                    <>
-                      <strong className="font-medium">Zweig-Summaries mitgeben (&gt;50 %)</strong> –
-                      komprimierte Zusammenfassungen der gewählten Zweige
-                    </>
-                  ) : (
-                    <>
-                      <strong className="font-medium">Kompletten Chat-Kontext mitgeben</strong> –
-                      alle ausgewählten Chats vollständig (ungekürzt, ≤50 %)
-                    </>
-                  )}
-                </span>
-              </label>
-
-              <textarea
-                rows={3}
-                value={mergePrompt}
-                onChange={(e) => setMergePrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    e.currentTarget.form?.requestSubmit();
-                  }
-                }}
-                placeholder="Frage für den zusammengeführten neuen Chat..."
-                autoFocus
-                className="w-full resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/70 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-violet-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none leading-relaxed"
-              />
-
-              <div className="flex items-center justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setIsMergePanelOpen(false)}
-                  className="rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  Abbrechen
-                </button>
-                <button
-                  type="submit"
-                  disabled={!mergePrompt.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-violet-700 disabled:opacity-40 transition-colors cursor-pointer"
-                >
-                  <Send className="h-3 w-3" aria-hidden="true" />
-                  <span>Neuen Merge-Chat starten</span>
-                </button>
-              </div>
-            </form>
-          )}
-
           {/* Compact Selection Pill Bar */}
           <div className="inline-flex items-center gap-2 rounded-full border border-violet-300/90 dark:border-violet-700/80 bg-white/95 dark:bg-[#151A25]/95 pl-3.5 pr-1.5 py-1.5 text-xs shadow-lg backdrop-blur-md">
             <GitMerge className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400 shrink-0" aria-hidden="true" />
             <span className="font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap tabular-nums">
-              {selectedTileIds.length} {selectedTileIds.length === 1 ? 'Kachel' : 'Kacheln'}
+              {visibleSelectedCount} {visibleSelectedCount === 1 ? 'Kachel' : 'Kacheln'}
             </span>
             <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
             <span
               className={`font-mono text-[11px] whitespace-nowrap tabular-nums ${
-                mergePreview.exceedsHalfContext
+                mergePreview.forceSummaryAll
                   ? 'text-amber-600 dark:text-amber-400 font-semibold'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
-              title={`Summe: ~${mergePreview.totalSelectedTokens} Tokens (${mergePreview.contextUsagePercent.toFixed(1)} % des Kontextfensters)`}
+              title={`Summe: ~${mergePreview.rawTotalTokens} Tokens (${mergePreview.rawContextUsagePercent.toFixed(1)} % des Kontextfensters)`}
             >
-              ~{formatTokenCount(mergePreview.totalSelectedTokens)}t ({mergePreview.contextUsagePercent.toFixed(1)}%)
+              ~{formatTokenCount(mergePreview.rawTotalTokens)}t ({mergePreview.rawContextUsagePercent.toFixed(1)}%)
             </span>
-            {mergePreview.exceedsHalfContext && (
+            {mergePreview.forceSummaryAll && (
               <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap">
                 Auto-Summary
               </span>
@@ -1908,13 +2202,31 @@ export function BranchGraph2D({
                 setIsMergePanelOpen(false);
               }}
               aria-label="Auswahl aufheben"
-              title="Auswahl aufheben"
+              title="Auswahl aufheben (Esc)"
               className="inline-flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
         </div>
+      )}
+
+      {/* Draggable Merge-Branch Popover (rendered outside transformed containers for clean fixed positioning) */}
+      {isMergePanelOpen && visibleSelectedCount > 0 && onCreateMergedBranch && (
+        <MergeBranchPopover
+          conversation={conversation}
+          selectedTileIds={selectedTileIds}
+          showUserTiles={showUserTiles}
+          disabled={isStreaming}
+          onClose={() => setIsMergePanelOpen(false)}
+          onSubmit={(prompt, options) => {
+            if (isStreaming || !onCreateMergedBranch) return;
+            onCreateMergedBranch(selectedTileIds, prompt, options);
+            setSelectedTileIds([]);
+            setLastAltAnchorId(null);
+            setIsMergePanelOpen(false);
+          }}
+        />
       )}
 
       {/* Tile Click Popup: 5 Recent/Default Colors + 6th Palette Circle + Scope Toggle + Custom Title */}
@@ -1925,6 +2237,42 @@ export function BranchGraph2D({
         onDeleteSavedColor &&
         onRenameBranch &&
         conversation.nodes[popoverState.nodeId] && (() => {
+          const isMultiMode = Boolean(
+            popoverState.multiNodeIds && popoverState.multiNodeIds.length > 0
+          );
+          if (isMultiMode) {
+            const multiIds = popoverState.multiNodeIds!;
+            const resolvedColors = multiIds.map(
+              (id) => resolveNodeBranchColor(conversation, id)?.color ?? null
+            );
+            const hasAnyColor = resolvedColors.some(Boolean);
+            const firstColor = resolvedColors[0] ?? null;
+            const allSameColor =
+              firstColor !== null &&
+              resolvedColors.every((c) => c?.toUpperCase() === firstColor.toUpperCase());
+            return (
+              <NodeColorTitlePopover
+                anchor={popoverState.anchor}
+                currentTitle=""
+                currentColor={allSameColor ? firstColor : null}
+                hasOwnColor={hasAnyColor}
+                hasAnyColor={hasAnyColor}
+                isMultiSelect={true}
+                selectedCount={popoverState.selectedVisibleCount ?? multiIds.length}
+                colorPrefs={colorPrefs}
+                onApplyColor={(color, _scope, persistAsDefault) =>
+                  onSetMultiBranchColor?.(multiIds, color ?? null, persistAsDefault)
+                }
+                onChangeDefaultScope={(scope) =>
+                  onChangeDefaultColorScope(scope, popoverState.nodeId)
+                }
+                onDeleteSavedColor={onDeleteSavedColor}
+                onSaveTitle={() => {}}
+                onClose={() => setPopoverState(null)}
+              />
+            );
+          }
+
           const clickedNode = conversation.nodes[popoverState.nodeId];
           const parentUser =
             !showUserTiles && clickedNode.role === 'model' && clickedNode.parentId
@@ -1937,15 +2285,28 @@ export function BranchGraph2D({
             : findBranchRootForNode(conversation, popoverState.nodeId) ?? popoverState.nodeId;
           const titleTargetNode = conversation.nodes[titleTargetId] ?? clickedNode;
           const resolved = resolveNodeBranchColor(conversation, popoverState.nodeId);
+          const nodeOwnScope =
+            clickedNode.branchColor && clickedNode.branchColor !== CLEAR_COLOR_SENTINEL
+              ? (clickedNode.branchColorScope ?? 'subtree')
+              : undefined;
+          const popoverDeleteTargetId = isBranchEntryNode(conversation, popoverState.nodeId)
+            ? popoverState.nodeId
+            : !showUserTiles && parentUser && isBranchEntryNode(conversation, parentUser.id)
+              ? parentUser.id
+              : null;
+          const popoverIsRootBranch = Boolean(
+            popoverDeleteTargetId && conversation.nodes[popoverDeleteTargetId]?.parentId === null
+          );
           return (
             <NodeColorTitlePopover
               anchor={popoverState.anchor}
               currentTitle={titleTargetNode.branchLabel ?? ''}
               currentColor={resolved?.color ?? null}
               hasOwnColor={Boolean(resolved)}
+              nodeOwnScope={nodeOwnScope}
               colorPrefs={colorPrefs}
               onApplyColor={(color, scope, persistAsDefault) =>
-                onSetBranchColor(popoverState.nodeId, color, scope, persistAsDefault)
+                onSetBranchColor(popoverState.nodeId, color, scope, persistAsDefault, parentUser?.id)
               }
               onChangeDefaultScope={(scope) =>
                 onChangeDefaultColorScope(scope, popoverState.nodeId)
@@ -1955,6 +2316,12 @@ export function BranchGraph2D({
               onOpenAsOwnWindow={
                 onOpenNodeAsWindow ? () => onOpenNodeAsWindow(popoverState.nodeId) : undefined
               }
+              onDeleteBranch={
+                onDeleteSubtree && popoverDeleteTargetId
+                  ? () => onDeleteSubtree(popoverDeleteTargetId)
+                  : undefined
+              }
+              isRootBranch={popoverIsRootBranch}
               onClose={() => setPopoverState(null)}
             />
           );

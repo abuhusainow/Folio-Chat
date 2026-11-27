@@ -399,4 +399,269 @@ describe('notesOps utilities', () => {
       '# Doku\n\n> 💡 **Type Hinting**\n>\n> Type Hinting hilft MyPy.'
     );
   });
+
+  it('appendNoteHighlight handles whitespace id/emoji, invalid color formats, optional title, and anchor cloning', () => {
+    const anchor = { exact: 'Zitat', prefix: 'a ', suffix: ' b', occurrenceIndex: 2 };
+    const base = deepFreeze(createEmptyNotes('Mein Titel'));
+
+    const res = appendNoteHighlight(base, {
+      id: '   ',
+      nodeId: 'n1',
+      quote: 'Zitat',
+      anchor,
+      color: '#fff', // 3-digit hex is invalid -> fallback
+      emoji: '   ',
+      title: 'Kurz-Titel',
+      now: 500,
+    });
+
+    assert.equal(res.notes.docTitle, 'Mein Titel');
+    assert.ok(res.highlight.id.startsWith('hl_'));
+    assert.equal(res.highlight.color, DEFAULT_HIGHLIGHT_COLOR);
+    assert.equal(res.highlight.emoji, getDefaultEmojiForColor(DEFAULT_HIGHLIGHT_COLOR));
+    assert.equal(res.highlight.title, 'Kurz-Titel');
+
+    // Mutating the input anchor object must not affect stored highlight anchor
+    anchor.exact = 'MUTATED';
+    assert.equal(res.highlight.anchor?.exact, 'Zitat');
+
+    // Missing leading '#' in hex falls back to default color; omitted title stays undefined
+    const res2 = appendNoteHighlight(res.notes, {
+      nodeId: 'n2',
+      quote: 'Ohne Hash',
+      color: 'DBEAFE',
+      now: 600,
+    });
+    assert.equal(res2.highlight.color, DEFAULT_HIGHLIGHT_COLOR);
+    assert.equal('title' in res2.highlight, false);
+  });
+
+  it('updateNoteHighlight preserves custom emoji on color change, handles invalid color, clears fields, and preserves sibling/blocks refs', () => {
+    const r1 = appendNoteHighlight(undefined, {
+      id: 'hl_1',
+      nodeId: 'n1',
+      quote: 'Q1',
+      color: '#FEF3C7',
+      emoji: '🔥',
+      title: 'Alt',
+      note: 'Notiz',
+      now: 100,
+    });
+    const r2 = appendNoteHighlight(r1.notes, {
+      id: 'hl_2',
+      nodeId: 'n2',
+      quote: 'Q2',
+      color: '#DBEAFE',
+      now: 200,
+    });
+    const frozen = deepFreeze(r2.notes);
+
+    // Changing color without emoji keeps existing custom emoji; sibling highlight & blocks refs preserved
+    const recolored = updateNoteHighlight(frozen, 'hl_1', { color: '#DCFCE7' }, 300);
+    assert.equal(recolored.highlights[0].color, '#DCFCE7');
+    assert.equal(recolored.highlights[0].emoji, '🔥');
+    assert.equal(recolored.highlights[1], frozen.highlights[1]);
+    assert.equal(recolored.blocks, frozen.blocks);
+
+    // Invalid color patch falls back to DEFAULT_HIGHLIGHT_COLOR; empty string clears title/note; orphaned: false clears orphaned
+    const withOrphan = updateNoteHighlight(recolored, 'hl_1', { orphaned: true }, 350);
+    const cleared = updateNoteHighlight(
+      deepFreeze(withOrphan),
+      'hl_1',
+      { color: 'invalid', title: '', note: '', orphaned: false },
+      400
+    );
+    assert.equal(cleared.highlights[0].color, DEFAULT_HIGHLIGHT_COLOR);
+    assert.equal(cleared.highlights[0].title, '');
+    assert.equal(cleared.highlights[0].note, '');
+    assert.equal(cleared.highlights[0].orphaned, false);
+  });
+
+  it('deleteNoteHighlight cleans up dangling callout blocks when highlight is absent and preserves thought blocks', () => {
+    const base: ConversationNotes = deepFreeze({
+      docTitle: 'Dangling',
+      highlights: [],
+      blocks: [
+        { id: 't1', type: 'thought', content: 'Gedanke 1' },
+        { id: 'c_orphan', type: 'callout', highlightId: 'hl_gone' },
+        { id: 't2', type: 'thought', content: 'Gedanke 2' },
+      ],
+    });
+
+    const cleaned = deleteNoteHighlight(base, 'hl_gone');
+    assert.notEqual(cleaned, base);
+    assert.deepEqual(
+      cleaned.blocks.map((b) => b.id),
+      ['t1', 't2']
+    );
+  });
+
+  it('insertThoughtBlockAt handles fractional, Infinity, and empty-list indices', () => {
+    const empty = deepFreeze(createEmptyNotes());
+    const fromEmptyNeg = insertThoughtBlockAt(empty, -5, 'First');
+    assert.equal(fromEmptyNeg.notes.blocks.length, 1);
+
+    const fromEmptyPos = insertThoughtBlockAt(empty, 5, 'First');
+    assert.equal(fromEmptyPos.notes.blocks.length, 1);
+
+    const base: ConversationNotes = deepFreeze({
+      docTitle: 'Clamp',
+      highlights: [],
+      blocks: [
+        { id: 'b0', type: 'thought', content: '0' },
+        { id: 'b1', type: 'thought', content: '1' },
+      ],
+    });
+
+    const frac = insertThoughtBlockAt(base, 1.9, 'Mid');
+    assert.equal(frac.notes.blocks[1].id, frac.blockId);
+
+    const negInf = insertThoughtBlockAt(base, Number.NEGATIVE_INFINITY, 'Start');
+    assert.equal(negInf.notes.blocks[0].id, negInf.blockId);
+
+    const posInf = insertThoughtBlockAt(base, Number.POSITIVE_INFINITY, 'End');
+    assert.equal(posInf.notes.blocks[2].id, posInf.blockId);
+  });
+
+  it('moveNoteBlock and reorderNoteBlock handle empty/single lists, non-integer indices, and mixed block types', () => {
+    const empty = deepFreeze(createEmptyNotes());
+    assert.equal(moveNoteBlock(empty, 0, 'up'), empty);
+    assert.equal(moveNoteBlock(empty, 0, 'down'), empty);
+    assert.equal(reorderNoteBlock(empty, 0, 0), empty);
+
+    const single: ConversationNotes = deepFreeze({
+      docTitle: 'Single',
+      highlights: [],
+      blocks: [{ id: 'only', type: 'thought', content: 'solo' }],
+    });
+    assert.equal(moveNoteBlock(single, 0, 'up'), single);
+    assert.equal(moveNoteBlock(single, 0, 'down'), single);
+    assert.equal(reorderNoteBlock(single, 0, 0), single);
+
+    const mixed: ConversationNotes = deepFreeze({
+      docTitle: 'Mixed',
+      highlights: [],
+      blocks: [
+        { id: 't0', type: 'thought', content: 'A' },
+        { id: 'c1', type: 'callout', highlightId: 'hl_1' },
+        { id: 't2', type: 'thought', content: 'B' },
+      ],
+    });
+
+    // Non-integer / NaN / Infinity indices are no-ops
+    assert.equal(moveNoteBlock(mixed, 0.5, 'down'), mixed);
+    assert.equal(moveNoteBlock(mixed, Number.NaN, 'up'), mixed);
+    assert.equal(moveNoteBlock(mixed, Number.POSITIVE_INFINITY, 'up'), mixed);
+    assert.equal(reorderNoteBlock(mixed, Number.NaN, 1), mixed);
+    assert.equal(reorderNoteBlock(mixed, 0, Number.POSITIVE_INFINITY), mixed);
+
+    const moved = reorderNoteBlock(mixed, 1, 2);
+    assert.deepEqual(
+      moved.blocks.map((b) => b.id),
+      ['t0', 't2', 'c1']
+    );
+    assert.deepEqual(moved.blocks[2], { id: 'c1', type: 'callout', highlightId: 'hl_1' });
+  });
+
+  it('markOrphanedHighlights handles empty highlights, empty existingNodeIds, and generator iterables', () => {
+    const empty = deepFreeze(createEmptyNotes());
+    assert.equal(markOrphanedHighlights(empty, new Set(['n1'])), empty);
+
+    const r1 = appendNoteHighlight(undefined, { id: 'hl_1', nodeId: 'n1', quote: 'Q1', now: 100 });
+    const r2 = appendNoteHighlight(r1.notes, { id: 'hl_2', nodeId: 'n2', quote: 'Q2', now: 200 });
+    const frozen = deepFreeze(r2.notes);
+
+    const allOrphaned = markOrphanedHighlights(frozen, []);
+    assert.equal(allOrphaned.highlights[0].orphaned, true);
+    assert.equal(allOrphaned.highlights[1].orphaned, true);
+    assert.equal(allOrphaned.blocks, frozen.blocks);
+
+    function* genIds() {
+      yield 'n2';
+    }
+    const partial = markOrphanedHighlights(deepFreeze(allOrphaned), genIds());
+    assert.equal(partial.highlights[0].orphaned, true);
+    assert.equal(partial.highlights[1].orphaned, false);
+  });
+
+  it('compileNotesDocumentToMarkdown handles CRLF, blank quote lines, blank emoji, removed-from-doc highlights, and collapses header/title/branch newlines (NOTES-14)', () => {
+    // Empty doc & whitespace convTitle fallback
+    assert.equal(compileNotesDocumentToMarkdown(createEmptyNotes('   '), '   '), '# Notizen');
+
+    // CRLF + blank line in quote + title + branch + note + blank emoji cases + removed highlight excluded
+    const h1 = appendNoteHighlight(createEmptyNotes('System\nDesign'), {
+      id: 'hl_1',
+      nodeId: 'n1',
+      quote: 'Zeile 1\r\n\r\nZeile 3',
+      title: 'My\r\nTitle',
+      sourceBranchLabel: 'Branch\nAlpha',
+      note: 'Notiz darunter.',
+      emoji: '🔖',
+      now: 100,
+    });
+    const h2 = appendNoteHighlight(h1.notes, {
+      id: 'hl_2',
+      nodeId: 'n2',
+      quote: 'Wird entfernt',
+      now: 200,
+    });
+    // Remove h2's callout block from document -> should not appear in markdown
+    let notes = removeHighlightBlockFromDoc(h2.notes, h2.block.id);
+
+    // Manually construct highlights with empty emoji (with and without title) and empty quote
+    notes = {
+      ...notes,
+      highlights: [
+        ...notes.highlights,
+        {
+          id: 'hl_no_emoji_titled',
+          nodeId: 'n3',
+          quote: 'Ohne Emoji mit Titel',
+          color: '#FEF3C7',
+          emoji: '   ',
+          title: 'Titel',
+          note: '',
+          createdAt: 300,
+          updatedAt: 300,
+        },
+        {
+          id: 'hl_no_emoji_plain',
+          nodeId: 'n4',
+          quote: 'Ohne Emoji ohne Titel',
+          color: '#FEF3C7',
+          emoji: '',
+          note: '',
+          createdAt: 400,
+          updatedAt: 400,
+        },
+        {
+          id: 'hl_empty_quote',
+          nodeId: 'n5',
+          quote: '',
+          color: '#FEF3C7',
+          emoji: '💡',
+          note: '',
+          createdAt: 500,
+          updatedAt: 500,
+        },
+      ],
+      blocks: [
+        ...notes.blocks,
+        { id: 'b_ne1', type: 'callout', highlightId: 'hl_no_emoji_titled' },
+        { id: 'b_ne2', type: 'callout', highlightId: 'hl_no_emoji_plain' },
+        { id: 'b_eq', type: 'callout', highlightId: 'hl_empty_quote' },
+      ],
+    };
+
+    const md = compileNotesDocumentToMarkdown(notes);
+    const expected = [
+      '# System Design',
+      '> 🔖 **My Title**\n>\n> Zeile 1\n>\n> Zeile 3\n>\n> — *Branch Alpha*\n\nNotiz darunter.',
+      '> **Titel**\n>\n> Ohne Emoji mit Titel',
+      '> Ohne Emoji ohne Titel',
+      '> 💡',
+    ].join('\n\n');
+
+    assert.equal(md, expected);
+  });
 });

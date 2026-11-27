@@ -4,14 +4,18 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   attrMatchesGeminiChatId,
+  clearCapturedHtmlInMainWorld,
+  clearCapturedScfHtmlCache,
   discoverGeminiToolsFromDrawer,
   elementToMarkdown,
   extractMathTex,
   extractTextFromTurn,
   extractUrlFromJslog,
   extractYouTubeVideoId,
+  findCapturedScfHtmlFallback,
   findEditButtonOnUserTurn,
   findGeminiToolsDrawerButton,
+  findMiniAppControlScope,
   findModifyResponseButtonOnTurn,
   findRegenerateButtonOnTurn,
   findRegenerateMenuOption,
@@ -19,13 +23,20 @@ import {
   hasGeneratingMedia,
   hasGeneratingMiniApp,
   hasUnhydratedMiniAppInDocument,
+  hydrateMiniAppCodesInDocument,
   hydrateMiniAppCodesInTurn,
   isCitationElement,
+  isMiniAppGenerating,
   mergeEditorLineSlices,
+  normalizeScfOriginKey,
+  openCanvasEntryChip,
   querySidebarChatElement,
+  registerCapturedScfHtml,
   resetCachedGeminiUiState,
   resolveImageSrc,
   scrapeGeminiUiState,
+  startGeminiDictation,
+  stopGeminiDictation,
   syncOrSelectGeminiModel,
   toggleGeminiToolByLabel,
 } from '../extension/geminiDom';
@@ -41,6 +52,13 @@ import {
   parseFolioAppFrameBlock,
 } from '../components/InteractiveAppCard';
 import { syncScrapedGeminiChat } from './geminiSync';
+import {
+  getManifestOAuthClientId,
+  hasChromeStorage,
+  storageGet,
+  storageRemove,
+  storageSet,
+} from '../extension/chromeApi';
 
 // Minimal DOM node mock sufficient to exercise elementToMarkdown / extractMathTex / querySidebarChatElement in Node
 if (typeof (globalThis as { Node?: unknown }).Node === 'undefined') {
@@ -68,6 +86,19 @@ class MockElement implements MockNode {
   childNodes: MockNode[];
   shadowRoot: MockElement | null = null;
   parentElement: MockElement | null = null;
+  host: MockElement | null = null;
+
+  get parentNode(): MockElement | null {
+    return this.parentElement;
+  }
+
+  getRootNode(): MockElement {
+    let curr: MockElement = this;
+    while (curr.parentElement) {
+      curr = curr.parentElement;
+    }
+    return curr;
+  }
 
   constructor(
     tagName: string,
@@ -230,6 +261,14 @@ class MockElement implements MockNode {
   click(): void {
     this.onClick?.();
   }
+}
+
+function h(
+  tag: string,
+  attrs: Record<string, string> = {},
+  children: Array<MockNode | string> = []
+): MockElement {
+  return new MockElement(tag, attrs, children);
 }
 
 describe('geminiDom math extraction & sidebar chat matching', () => {
@@ -1264,5 +1303,637 @@ describe('geminiDom math extraction & sidebar chat matching', () => {
         (globalThis as { document: unknown }).document = prevDoc;
       }
     }
+  });
+
+  it('does not classify rendered inline preview with short toolbar text or iframe as still generating', () => {
+    const toolbarApp = h('mini-app', {}, [
+      h('div', { class: 'mini-app-header' }, [
+        h('button', {}, ['Code']),
+        h('button', {}, ['Vorschau']),
+        h('button', {}, ['Exportieren']),
+        h('button', {}, ['Vollbild']),
+      ]),
+    ]);
+    assert.equal(
+      isMiniAppGenerating(toolbarApp as unknown as Element),
+      false,
+      'inline preview with Code/Vorschau/Exportieren/Vollbild toolbar (< 180 chars) must not be treated as generating'
+    );
+
+    const srcdocApp = h('web-preview', {}, [
+      h('iframe', { src: 'about:srcdoc', sandbox: 'allow-scripts' }),
+    ]);
+    assert.equal(
+      isMiniAppGenerating(srcdocApp as unknown as Element),
+      false,
+      'inline preview with mounted about:srcdoc iframe must not be treated as generating'
+    );
+
+    const emptyShell = h('mini-app', {}, ['Wird erstellt…']);
+    assert.equal(
+      isMiniAppGenerating(emptyShell as unknown as Element),
+      true,
+      'empty mini-app shell with no controls or iframe should still be classified as generating'
+    );
+  });
+
+  it('extractTextFromTurn detects Shadow DOM inline mini-apps and standalone preview iframes inside <model-response>', () => {
+    const sampleHtml =
+      '<!DOCTYPE html><html><head><title>Schrödinger Simulator</title></head><body><canvas id="wave"></canvas><script>console.log(1);</script></body></html>';
+
+    // Case 1: Inline <web-preview> mounted inside a custom element's ShadowRoot outside .markdown-main-panel
+    const shadowMiniApp = h('web-preview', { 'data-folio-extracted-code': sampleHtml }, [
+      h('div', { class: 'mini-app-title' }, ['Schrödinger Simulator']),
+    ]);
+    const shadowRoot = h('shadow-root', {}, [shadowMiniApp]);
+    const hostEl = h('custom-preview-host', {});
+    shadowRoot.host = hostEl;
+    hostEl.shadowRoot = shadowRoot;
+
+    const turnWithShadowApp = h('model-response', {}, [
+      h('div', { class: 'markdown-main-panel' }, [h('p', {}, ['Hier ist deine Simulation:'])]),
+      hostEl,
+    ]);
+
+    const mdShadow = extractTextFromTurn('model', turnWithShadowApp as unknown as Element);
+    assert.ok(mdShadow.includes('```folio-app'), 'expected folio-app block from Shadow DOM mini-app');
+    assert.ok(mdShadow.includes('Schrödinger Simulator'));
+    assert.ok(!mdShadow.includes('```folio-app-loading'));
+
+    // Case 2: Standalone preview <iframe> rendered directly inside <model-response> outside .markdown-main-panel
+    const standaloneIframe = h('iframe', {
+      src: 'https://abc123.scf.usercontent.goog/preview/index.html',
+      'data-folio-extracted-code': sampleHtml,
+    });
+    const turnWithStandaloneIframe = h('model-response', {}, [
+      h('div', { class: 'markdown-main-panel' }, [h('p', {}, ['Interaktive Ansicht:'])]),
+      h('div', { class: 'inline-wrapper' }, [standaloneIframe]),
+    ]);
+
+    const mdIframe = extractTextFromTurn('model', turnWithStandaloneIframe as unknown as Element);
+    assert.ok(
+      mdIframe.includes('```folio-app'),
+      'expected folio-app block from standalone preview iframe inside <model-response>'
+    );
+    assert.ok(!mdIframe.includes('```folio-app-loading'));
+  });
+
+  it('matches SCF-captured HTML by titleHint or single-entry fallback without cross-contaminating distinct apps', async () => {
+    clearCapturedScfHtmlCache();
+    try {
+      // Verify synthetic srcdoc: origin key normalization
+      assert.deepEqual(normalizeScfOriginKey('srcdoc:solar-system'), {
+        origin: 'srcdoc:solar-system',
+        hostname: 'srcdoc:solar-system',
+      });
+
+      const htmlA =
+        '<!DOCTYPE html><html><head><title>Solar System</title></head><body><h1>Solar System</h1><canvas id="c1"></canvas></body></html>';
+      const htmlB =
+        '<!DOCTYPE html><html><head><title>Pendulum Lab</title></head><body><h1>Pendulum Lab</h1><canvas id="c2"></canvas></body></html>';
+
+      // Single unhydrated app with generic title + single SCF entry -> matches via single-entry fallback
+      registerCapturedScfHtml({
+        scfOrigin: 'srcdoc:solar-system',
+        html: htmlA,
+        title: 'Solar System',
+        source: 'scf-dom-fallback',
+      });
+
+      const singleContainer = h('model-response', {}, [
+        h('mini-app', {}, [h('button', {}, ['Code']), h('button', {}, ['Vorschau'])]),
+      ]);
+      const hydratedSingle = await hydrateMiniAppCodesInTurn(singleContainer as unknown as Element, {
+        force: true,
+      });
+      assert.equal(hydratedSingle, true);
+      assert.equal(
+        singleContainer.querySelector('mini-app')?.getAttribute('data-folio-extracted-code'),
+        htmlA
+      );
+
+      // Two distinct unhydrated apps with only App A in SCF cache -> App A matches by titleHint, App B stays untouched!
+      const appA = h('mini-app', {}, [
+        h('div', { class: 'mini-app-title' }, ['Solar System']),
+        h('button', {}, ['Code']),
+      ]);
+      const appB = h('mini-app', {}, [
+        h('div', { class: 'mini-app-title' }, ['Pendulum Lab']),
+        h('button', {}, ['Code']),
+      ]);
+      const twoAppTurn = h('model-response', {}, [appA, appB]);
+
+      const hydratedTwo = await hydrateMiniAppCodesInTurn(twoAppTurn as unknown as Element, {
+        force: true,
+      });
+      assert.equal(hydratedTwo, true);
+      assert.equal(appA.getAttribute('data-folio-extracted-code'), htmlA);
+      assert.equal(
+        appB.getAttribute('data-folio-extracted-code'),
+        null,
+        'App B must NOT be cross-contaminated with App A HTML'
+      );
+
+      // Direct unit check on findCapturedScfHtmlFallback with conflicting titles
+      const conflict = findCapturedScfHtmlFallback({
+        titleHint: 'Completely Different App',
+        unhydratedAppCount: 1,
+      });
+      assert.equal(conflict, null, 'conflicting explicit titles must not match');
+
+      // Once App B is also captured, App B matches cleanly by titleHint
+      registerCapturedScfHtml({
+        scfOrigin: 'https://def456.scf.usercontent.goog',
+        html: htmlB,
+        title: 'Pendulum Lab',
+        source: 'scf-main-blob',
+      });
+      const hydratedSecond = await hydrateMiniAppCodesInTurn(twoAppTurn as unknown as Element, {
+        force: true,
+      });
+      assert.equal(hydratedSecond, true);
+      assert.equal(appB.getAttribute('data-folio-extracted-code'), htmlB);
+    } finally {
+      clearCapturedScfHtmlCache();
+    }
+  });
+
+  it('findMiniAppControlScope crosses ShadowRoot boundaries to locate Code/Vorschau toolbar controls', () => {
+    const innerApp = h('web-preview', {}, [h('iframe', { src: 'about:srcdoc' })]);
+    const innerShadow = h('shadow-root', {}, [innerApp]);
+    const shadowHost = h('preview-shell', {});
+    innerShadow.host = shadowHost;
+    shadowHost.shadowRoot = innerShadow;
+
+    const cardWrapper = h('div', { class: 'interactive-card-wrapper' }, [
+      h('div', { class: 'toolbar' }, [
+        h('button', {}, ['Code']),
+        h('button', {}, ['Vorschau']),
+        h('button', {}, ['Vollbild']),
+      ]),
+      shadowHost,
+    ]);
+    const responseRoot = h('model-response', {}, [cardWrapper]);
+    assert.ok(responseRoot);
+
+    const scope = findMiniAppControlScope(
+      innerApp as unknown as HTMLElement,
+      [innerApp as unknown as HTMLElement]
+    );
+    assert.equal(
+      scope,
+      cardWrapper as unknown as Element,
+      'findMiniAppControlScope must cross ShadowRoot host boundary to find toolbar in parent wrapper'
+    );
+  });
+
+  it('guards against premature hydration, cross-origin SCF mismatch, and shadowing historical Canvas chips', async () => {
+    clearCapturedScfHtmlCache();
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    try {
+      // 1. Disabled buttons & empty sandbox/srcdoc iframes must NOT mark a generating shell as ready
+      const disabledToolbarShell = h('mini-app', {}, [
+        h('button', { disabled: '' }, ['Code']),
+        h('button', { 'aria-disabled': 'true' }, ['Vorschau']),
+      ]);
+      assert.equal(
+        isMiniAppGenerating(disabledToolbarShell as unknown as Element),
+        true,
+        'disabled toolbar buttons must not bypass isMiniAppGenerating'
+      );
+
+      const emptyIframeShell = h('web-preview', {}, [
+        h('iframe', { sandbox: 'allow-scripts', srcdoc: '' }),
+      ]);
+      assert.equal(
+        isMiniAppGenerating(emptyIframeShell as unknown as Element),
+        true,
+        'empty <iframe sandbox srcdoc=""> must not be treated as a mounted preview'
+      );
+
+      // 2. Actively spinning app must NOT click Code tab even when force: true
+      let codeClicked = false;
+      const codeBtn = h('button', {}, ['Code']);
+      codeBtn.onClick = () => {
+        codeClicked = true;
+      };
+      const spinningApp = h('mini-app', {}, [
+        h('mat-progress-spinner', {}),
+        codeBtn,
+      ]);
+      const spinningTurn = h('model-response', {}, [spinningApp]);
+      await hydrateMiniAppCodesInTurn(spinningTurn as unknown as Element, { force: true });
+      assert.equal(codeClicked, false, 'force: true must never click Code tab while spinner is active');
+
+      // 3. Known-origin SCF iframe must NOT receive another origin's cached HTML via fallback
+      const htmlOtherOrigin =
+        '<!DOCTYPE html><html><head><title>Other App</title></head><body><h1>Other App</h1><canvas></canvas></body></html>';
+      registerCapturedScfHtml({
+        scfOrigin: 'https://origin-a.scf.usercontent.goog',
+        html: htmlOtherOrigin,
+        title: 'Other App',
+        source: 'scf-main-blob',
+      });
+      const differentOriginApp = h('web-preview', {}, [
+        h('iframe', { src: 'https://origin-b.scf.usercontent.goog/index.html' }),
+      ]);
+      const differentOriginTurn = h('model-response', {}, [differentOriginApp]);
+      await hydrateMiniAppCodesInTurn(differentOriginTurn as unknown as Element, { force: true });
+      assert.equal(
+        differentOriginApp.getAttribute('data-folio-extracted-code'),
+        null,
+        'known-origin SCF iframe must not be stamped with another origin HTML via fallback'
+      );
+
+      // 4. openCanvasEntryChip("Pendulum Lab") must NOT be shadowed by an unrelated inline app ("Solar System")
+      const htmlSolar =
+        '<!DOCTYPE html><html><head><title>Solar System</title></head><body><h1>Solar System</h1><canvas></canvas></body></html>';
+      const inlineSolar = h('mini-app', { 'data-folio-extracted-code': htmlSolar }, [
+        h('div', { class: 'mini-app-title' }, ['Solar System']),
+      ]);
+      let pendulumChipClicked = false;
+      const pendulumChipBtn = h('button', {}, ['Öffnen']);
+      const pendulumChip = h('immersive-entry-chip', {}, [
+        h('span', {}, ['Pendulum Lab']),
+        pendulumChipBtn,
+      ]);
+      const body = h('body', {}, [
+        h('model-response', {}, [inlineSolar]),
+        h('model-response', {}, [pendulumChip]),
+      ]);
+      pendulumChipBtn.onClick = () => {
+        pendulumChipClicked = true;
+        // Mount an open Canvas panel outside <model-response> so openCanvasEntryChip resolves immediately
+        const openPanel = h(
+          'code-immersive-panel',
+          { 'data-folio-extracted-code': htmlOtherOrigin },
+          [h('div', { class: 'immersive-title' }, ['Pendulum Lab'])]
+        );
+        body.appendChild(openPanel);
+      };
+      (globalThis as { document: unknown }).document = { body };
+
+      const opened = await openCanvasEntryChip('Pendulum Lab');
+      assert.equal(opened, true);
+      assert.equal(
+        pendulumChipClicked,
+        true,
+        'openCanvasEntryChip("Pendulum Lab") must click the matching historical chip instead of being shadowed by inline Solar System app'
+      );
+    } finally {
+      clearCapturedScfHtmlCache();
+      if (prevDoc === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document: unknown }).document = prevDoc;
+      }
+    }
+  });
+
+  it('handles null document.body safely in hasUnhydratedMiniAppInDocument and hydrateMiniAppCodesInDocument', async () => {
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    try {
+      (globalThis as { document: unknown }).document = { body: null };
+      assert.equal(hasUnhydratedMiniAppInDocument(), false);
+      assert.equal(await hydrateMiniAppCodesInDocument({ force: true }), false);
+    } finally {
+      if (prevDoc === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document: unknown }).document = prevDoc;
+      }
+    }
+  });
+
+  it('handles non-string className (e.g. SVGAnimatedString) in model overlay menu entries without throwing', async () => {
+    resetCachedGeminiUiState();
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    try {
+      const overlayPane = h('div', { class: 'cdk-overlay-pane' }, []);
+      const switcherBtn = h('button', { 'aria-label': 'Pro' }, ['Pro']);
+      const modeSwitcher = h('bard-mode-switcher', {}, [switcherBtn]);
+      const body = h('body', {}, [modeSwitcher, overlayPane]);
+
+      switcherBtn.onClick = () => {
+        const svgLikeItem = h('button', { role: 'menuitem', class: 'selected-option' }, [
+          h('span', { class: 'mode-title' }, ['Pro']),
+        ]);
+        // Simulate SVGAnimatedString where className is an object, not a string
+        Object.defineProperty(svgLikeItem, 'className', {
+          get: () => ({ baseVal: 'selected-option', animVal: 'selected-option' }),
+        });
+        overlayPane.appendChild(svgLikeItem);
+      };
+
+      (globalThis as { document: unknown }).document = {
+        body,
+        querySelector: (sel: string) => body.querySelector(sel),
+        querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+      };
+      (globalThis as { window: unknown }).window = {
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+
+      const uiState = await syncOrSelectGeminiModel();
+      assert.ok(uiState.models.some((m) => m.label === 'Pro' && m.active));
+    } finally {
+      resetCachedGeminiUiState();
+      if (prevDoc === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document: unknown }).document = prevDoc;
+      }
+      if (prevWin === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = prevWin;
+      }
+    }
+  });
+
+  it('handles invalidated chrome.storage and chrome.runtime getters without throwing', async () => {
+    const g = globalThis as unknown as { chrome?: unknown };
+    const prevChrome = g.chrome;
+    try {
+      const throwingChrome = {};
+      Object.defineProperty(throwingChrome, 'storage', {
+        get() {
+          throw new Error('Extension context invalidated.');
+        },
+      });
+      Object.defineProperty(throwingChrome, 'runtime', {
+        get() {
+          throw new Error('Extension context invalidated.');
+        },
+      });
+      g.chrome = throwingChrome;
+
+      assert.equal(hasChromeStorage(), false);
+      assert.equal(await storageGet('folio_test_key'), undefined);
+      await assert.doesNotReject(async () => storageSet('folio_test_key', { ok: true }));
+      await assert.doesNotReject(async () => storageRemove('folio_test_key'));
+      assert.equal(getManifestOAuthClientId(), undefined);
+    } finally {
+      if (prevChrome === undefined) {
+        delete g.chrome;
+      } else {
+        g.chrome = prevChrome;
+      }
+    }
+  });
+
+  it('DOM-11: clearCapturedHtmlInMainWorld dispatches CLEAR_CAPTURED_HTML event and safely no-ops without window', () => {
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevCE = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+    try {
+      // Safe no-op when window is undefined
+      delete (globalThis as { window?: unknown }).window;
+      assert.doesNotThrow(() => clearCapturedHtmlInMainWorld());
+
+      // Dispatches CustomEvent('folio-main-req') with action: 'CLEAR_CAPTURED_HTML'
+      const dispatched: Array<{ type: string; detail: Record<string, unknown> }> = [];
+      class FakeCustomEvent {
+        type: string;
+        detail: Record<string, unknown>;
+        constructor(type: string, init?: { detail?: Record<string, unknown> }) {
+          this.type = type;
+          this.detail = init?.detail ?? {};
+        }
+      }
+      (globalThis as { CustomEvent: unknown }).CustomEvent = FakeCustomEvent;
+      (globalThis as { window: unknown }).window = {
+        dispatchEvent: (ev: FakeCustomEvent) => {
+          dispatched.push({ type: ev.type, detail: ev.detail });
+          return true;
+        },
+      };
+
+      clearCapturedHtmlInMainWorld();
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].type, 'folio-main-req');
+      assert.equal(dispatched[0].detail.action, 'CLEAR_CAPTURED_HTML');
+      assert.equal(typeof dispatched[0].detail.reqId, 'string');
+    } finally {
+      if (prevWin === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = prevWin;
+      }
+      if (prevCE === undefined) {
+        delete (globalThis as { CustomEvent?: unknown }).CustomEvent;
+      } else {
+        (globalThis as { CustomEvent: unknown }).CustomEvent = prevCE;
+      }
+    }
+  });
+
+  it('DOM-12: stopGeminiDictation(true) clicks mic button only when active, never when idle', () => {
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevHtmlBtn = (globalThis as { HTMLButtonElement?: unknown }).HTMLButtonElement;
+    const prevMO = (globalThis as { MutationObserver?: unknown }).MutationObserver;
+    try {
+      let clicks = 0;
+      const micBtn = h('button', { 'aria-label': 'Mikrofon', 'aria-pressed': 'false' }, [
+        h('mat-icon', { fonticon: 'mic' }, ['mic']),
+      ]);
+      micBtn.onClick = () => {
+        clicks += 1;
+      };
+      const inputArea = h('input-area-v2', {}, [micBtn]);
+      const body = h('body', {}, [inputArea]);
+      (globalThis as { HTMLButtonElement: unknown }).HTMLButtonElement = MockElement;
+      (globalThis as { MutationObserver: unknown }).MutationObserver = class {
+        observe() {}
+        disconnect() {}
+      };
+      (globalThis as { document: unknown }).document = {
+        body,
+        querySelector: (sel: string) => body.querySelector(sel),
+        querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+      };
+      let nextTimerId = 1;
+      (globalThis as { window: unknown }).window = {
+        setInterval: () => nextTimerId++,
+        clearInterval: () => {},
+        setTimeout: () => nextTimerId++,
+        clearTimeout: () => {},
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      };
+
+      // 1. Start dictation (clicks mic once to start), then stop while mic is IDLE -> must NOT click mic again
+      const started1 = startGeminiDictation({ onText: () => {}, onState: () => {} });
+      assert.equal(started1, true);
+      assert.equal(clicks, 1);
+      micBtn.setAttribute('aria-pressed', 'false');
+      stopGeminiDictation(true);
+      assert.equal(clicks, 1, 'idle mic button must NOT be clicked by stopGeminiDictation(true)');
+
+      // 2. Start a second session (clears prior stopping session), mark mic ACTIVE -> stopGeminiDictation(true) MUST click it
+      const started2 = startGeminiDictation({ onText: () => {}, onState: () => {} });
+      assert.equal(started2, true);
+      assert.equal(clicks, 2);
+      micBtn.setAttribute('aria-pressed', 'true');
+      stopGeminiDictation(true);
+      assert.equal(clicks, 3, 'active mic button must be clicked by stopGeminiDictation(true)');
+
+      // Clean up active stopping session without leaking timers
+      startGeminiDictation({ onText: () => {}, onState: () => {} });
+      stopGeminiDictation(false);
+    } finally {
+      if (prevDoc === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document: unknown }).document = prevDoc;
+      }
+      if (prevWin === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = prevWin;
+      }
+      if (prevHtmlBtn === undefined) {
+        delete (globalThis as { HTMLButtonElement?: unknown }).HTMLButtonElement;
+      } else {
+        (globalThis as { HTMLButtonElement: unknown }).HTMLButtonElement = prevHtmlBtn;
+      }
+      if (prevMO === undefined) {
+        delete (globalThis as { MutationObserver?: unknown }).MutationObserver;
+      } else {
+        (globalThis as { MutationObserver: unknown }).MutationObserver = prevMO;
+      }
+    }
+  });
+
+  it('DOM-13: decodes multi-byte UTF-8 data:text/html;base64 iframe payloads without mojibake', () => {
+    const utf8Html =
+      '<!DOCTYPE html><html><head><title>Übung 🚀</title></head><body><h1>Äpfel, Öl &amp; Straße</h1><canvas id="c"></canvas></body></html>';
+    const b64 = Buffer.from(utf8Html, 'utf8').toString('base64');
+    const preview = h('web-preview', {}, [
+      h('iframe', { src: `data:text/html;charset=utf-8;base64,${b64}` }),
+    ]);
+
+    const md = elementToMarkdown(preview as unknown as Element);
+    assert.ok(md.includes('```folio-app\n'), `expected folio-app in: ${md}`);
+    assert.ok(md.includes('Übung 🚀'), `expected decoded UTF-8 title/emoji in: ${md}`);
+    assert.ok(md.includes('Äpfel, Öl &amp; Straße'), `expected decoded German umlauts in: ${md}`);
+  });
+
+  it('DOM-14: uses longer code fences when code-block, pre, or model-thoughts contain triple backticks', () => {
+    const nestedMd = 'Example:\n```ts\nconst x = 1;\n```\nEnd';
+    const panel = h('div', { class: 'markdown-main-panel' }, [
+      h('code-block', {}, [
+        h('div', { class: 'code-block-decoration' }, [h('span', {}, ['markdown'])]),
+        h('pre', {}, [h('code', {}, [nestedMd])]),
+      ]),
+      h('pre', {}, [h('code', { class: 'language-md' }, ['````\nquad\n````'])]),
+    ]);
+
+    const md = elementToMarkdown(panel as unknown as Element);
+    assert.ok(md.includes('````markdown\n' + nestedMd + '\n````'), `expected 4-backtick fence in: ${md}`);
+    assert.ok(md.includes('`````md\n````\nquad\n````\n`````'), `expected 5-backtick fence in: ${md}`);
+
+    const thoughts = h('model-thoughts', {}, [
+      h('div', { class: 'thoughts-content' }, [
+        'Thinking about markdown:\n```js\nconsole.log(1);\n```\nLooks good!',
+      ]),
+    ]);
+    const turn = h('model-response', {}, [
+      thoughts,
+      h('div', { class: 'markdown-main-panel' }, [h('p', {}, ['Answer.'])]),
+    ]);
+    const turnMd = extractTextFromTurn('model', turn as unknown as Element);
+    assert.ok(
+      turnMd.includes('````folio-thoughts\n') && turnMd.includes('\n````\n\nAnswer.'),
+      `expected 4-backtick folio-thoughts fence in: ${turnMd}`
+    );
+  });
+
+  it('DOM-16: hydrateMiniAppCodesInTurn re-queries replacement Preview button in finally if original detached', async () => {
+    const sampleHtml =
+      '<!DOCTYPE html><html><head><title>Requery Test</title></head><body><canvas id="c"></canvas><script>console.log(1)</script></body></html>';
+
+    const toolbar = h('div', { class: 'card-toolbar' }, []);
+    const codeContainer = h('div', { class: 'code-view-slot' }, []);
+    const codeBtn = h('button', { type: 'button' }, ['Code']);
+    const originalPreviewBtn = h('button', { type: 'button' }, ['Preview']);
+    const replacementPreviewBtn = h('button', { type: 'button' }, ['Preview']);
+
+    let originalPreviewClicks = 0;
+    let replacementPreviewClicks = 0;
+    originalPreviewBtn.onClick = () => {
+      originalPreviewClicks += 1;
+    };
+    replacementPreviewBtn.onClick = () => {
+      replacementPreviewClicks += 1;
+    };
+    // Simulate DOM isConnected on mock buttons
+    Object.defineProperty(originalPreviewBtn, 'isConnected', {
+      get: () => originalPreviewBtn.parentElement !== null,
+      configurable: true,
+    });
+    Object.defineProperty(replacementPreviewBtn, 'isConnected', {
+      get: () => replacementPreviewBtn.parentElement !== null,
+      configurable: true,
+    });
+
+    toolbar.appendChild(codeBtn);
+    toolbar.appendChild(originalPreviewBtn);
+
+    codeBtn.onClick = () => {
+      // Clicking Code detaches originalPreviewBtn and mounts replacementPreviewBtn
+      originalPreviewBtn.remove();
+      toolbar.appendChild(replacementPreviewBtn);
+      codeContainer.appendChild(h('pre', {}, [h('code', {}, [sampleHtml])]));
+    };
+
+    const webPreview = h('web-preview', {}, [
+      h('iframe', { src: 'https://requery.scf.usercontent.goog/preview' }),
+    ]);
+    const cardWrapper = h('div', { class: 'interactive-card-shell' }, [
+      toolbar,
+      webPreview,
+      codeContainer,
+    ]);
+    const turn = h('model-response', {}, [cardWrapper]);
+
+    const hydrated = await hydrateMiniAppCodesInTurn(turn as unknown as Element);
+    assert.equal(hydrated, true);
+    assert.equal(originalPreviewClicks, 0, 'detached original Preview button should not be clicked');
+    assert.equal(replacementPreviewClicks, 1, 're-queried connected Preview button must be clicked');
+  });
+
+  it('covers extractYouTubeVideoId variants, normalizeScfOriginKey blob/invalid URLs, and hasGeneratingMedia blob decode state', () => {
+    // YouTube variants & invalid URLs
+    assert.equal(extractYouTubeVideoId('https://www.youtube.com/shorts/abcDEF12345'), 'abcDEF12345');
+    assert.equal(extractYouTubeVideoId('https://m.youtube.com/live/xyz98765432'), 'xyz98765432');
+    assert.equal(extractYouTubeVideoId('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+    assert.equal(extractYouTubeVideoId('https://example.com/watch?v=dQw4w9WgXcQ'), null);
+    assert.equal(extractYouTubeVideoId('not a url'), null);
+
+    // normalizeScfOriginKey with blob: and invalid schemes
+    assert.deepEqual(normalizeScfOriginKey('blob:https://abc.scf.usercontent.goog/1111-2222'), {
+      origin: 'https://abc.scf.usercontent.goog',
+      hostname: 'abc.scf.usercontent.goog',
+    });
+    assert.equal(normalizeScfOriginKey('javascript:alert(1)'), null);
+    assert.equal(normalizeScfOriginKey(''), null);
+
+    // hasGeneratingMedia detects undecoded blob: <img> and clears once decoded
+    const blobImg = h('img', { src: 'blob:https://gemini.google.com/live-img-1' }) as unknown as HTMLImageElement & {
+      complete: boolean;
+      naturalWidth: number;
+      naturalHeight: number;
+    };
+    blobImg.complete = false;
+    blobImg.naturalWidth = 0;
+    blobImg.naturalHeight = 0;
+    const turn = h('model-response', {}, [blobImg as unknown as MockElement]);
+    assert.equal(hasGeneratingMedia(turn as unknown as Element), true);
+
+    blobImg.complete = true;
+    blobImg.naturalWidth = 256;
+    blobImg.naturalHeight = 256;
+    assert.equal(hasGeneratingMedia(turn as unknown as Element), false);
   });
 });

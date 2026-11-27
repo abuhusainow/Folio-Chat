@@ -28,24 +28,100 @@ import { getChromeApi } from './chromeApi';
   const MAX_HTML_BYTES = 3 * 1024 * 1024;
   const chromeApi = getChromeApi();
 
+  function isGeminiReferrer(ref: string): boolean {
+    if (!ref) return false;
+    try {
+      return new URL(ref).origin.toLowerCase() === 'https://gemini.google.com';
+    } catch {
+      return false;
+    }
+  }
+
   function resolveScfOrigin(): string {
+    try {
+      const ancestors = window.location.ancestorOrigins;
+      if (ancestors && ancestors.length > 0) {
+        for (let i = 0; i < ancestors.length; i++) {
+          if (/^chrome-extension:/i.test(ancestors[i])) {
+            return '';
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
     try {
       if (window.location.origin && /^https:\/\/[^/]+\.usercontent\.goog$/i.test(window.location.origin)) {
         return window.location.origin.toLowerCase();
       }
       const raw = window.location.href.replace(/^blob:/i, '');
       const parsed = new URL(raw);
-      if (/\.usercontent\.goog$/i.test(parsed.hostname)) {
+      if (parsed.protocol === 'https:' && /\.usercontent\.goog$/i.test(parsed.hostname)) {
         return parsed.origin.toLowerCase();
       }
     } catch {
       // Ignore
     }
+    try {
+      const ref = (document.referrer ?? '').trim();
+      if (ref) {
+        const refParsed = new URL(ref);
+        if (refParsed.protocol === 'https:' && /\.usercontent\.goog$/i.test(refParsed.hostname)) {
+          return refParsed.origin.toLowerCase();
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    const hrefLower = (window.location.href || '').toLowerCase();
+    const isVirtualDocUrl =
+      hrefLower === 'about:srcdoc' ||
+      hrefLower === 'about:blank' ||
+      hrefLower.startsWith('blob:') ||
+      hrefLower.startsWith('data:');
+    if (isVirtualDocUrl) {
+      let isGeminiContext = false;
+      try {
+        const ancestors = window.location.ancestorOrigins;
+        if (ancestors && ancestors.length > 0) {
+          for (let i = 0; i < ancestors.length; i++) {
+            const orig = ancestors[i];
+            if (/^https:\/\/[^/]+\.usercontent\.goog$/i.test(orig)) {
+              return orig.toLowerCase();
+            }
+            if (/^https:\/\/gemini\.google\.com$/i.test(orig)) {
+              isGeminiContext = true;
+            }
+          }
+        }
+      } catch {
+        // Ignore
+      }
+      if (!isGeminiContext && isGeminiReferrer((document.referrer ?? '').trim())) {
+        isGeminiContext = true;
+      }
+      if (isGeminiContext) {
+        const slug = (document.title || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 48);
+        return `srcdoc:${slug || 'gemini-preview'}`;
+      }
+    }
     return '';
   }
 
-  const scfOrigin = resolveScfOrigin();
-  if (!scfOrigin) return;
+  const initialScfOrigin = resolveScfOrigin();
+  if (!initialScfOrigin) return;
+
+  function getCurrentScfOrigin(): string {
+    if (initialScfOrigin.startsWith('srcdoc:')) {
+      return resolveScfOrigin() || initialScfOrigin;
+    }
+    return initialScfOrigin;
+  }
 
   function computeSimpleHash(str: string): string {
     let hash = 5381;
@@ -139,57 +215,95 @@ import { getChromeApi } from './chromeApi';
 
   let lastSentKey = '';
   let latestPristineHtml = '';
+  let latestPristineSource: 'scf-main-blob' | 'scf-blob-fetch' | '' = '';
+  const retryTimers: number[] = [];
+
+  function clearRetryTimers(): void {
+    while (retryTimers.length > 0) {
+      const id = retryTimers.pop();
+      if (id !== undefined) {
+        window.clearTimeout(id);
+      }
+    }
+  }
 
   function sendCapturedHtml(html: string, source: string, force = false): void {
     const trimmed = html.trim();
     if (!looksLikeRenderableHtml(trimmed)) return;
 
+    const runtime = chromeApi?.runtime;
+    if (typeof runtime?.sendMessage !== 'function') return;
+
     const sig = `${window.location.href}::${computeSimpleHash(trimmed)}`;
     if (!force && sig === lastSentKey) return;
+    const prevSentKey = lastSentKey;
     lastSentKey = sig;
 
     const title = extractTitle(trimmed);
+    const currentScfOrigin = getCurrentScfOrigin();
     try {
-      chromeApi?.runtime?.sendMessage?.(
+      runtime.sendMessage(
         {
           type: 'FOLIO_SCF_HTML_CAPTURED',
-          scfOrigin,
+          scfOrigin: currentScfOrigin,
           frameUrl: window.location.href,
           html: trimmed,
           title: title || undefined,
           source,
         },
         () => {
-          void chromeApi?.runtime?.lastError;
+          const lastErr = chromeApi?.runtime?.lastError;
+          if (lastErr) {
+            if (lastSentKey === sig) {
+              lastSentKey = prevSentKey;
+            }
+            return;
+          }
+          if (source !== 'scf-dom-fallback') {
+            clearRetryTimers();
+          }
         }
       );
     } catch {
-      // Ignore runtime messaging failures when extension reloads
+      if (lastSentKey === sig) {
+        lastSentKey = prevSentKey;
+      }
     }
   }
 
   async function runCapturePipeline(force = false): Promise<void> {
     // Tier 1: Pristine pre-execution HTML from MAIN-world URL.createObjectURL hook
     if (latestPristineHtml) {
-      sendCapturedHtml(latestPristineHtml, 'scf-main-blob', force);
+      sendCapturedHtml(latestPristineHtml, latestPristineSource || 'scf-main-blob', force);
       return;
     }
     const fromMain = await requestMainWorldCapturedHtml();
+    if (latestPristineHtml) {
+      sendCapturedHtml(latestPristineHtml, latestPristineSource || 'scf-main-blob', force);
+      return;
+    }
     if (fromMain && looksLikeRenderableHtml(fromMain)) {
       latestPristineHtml = fromMain;
+      latestPristineSource = 'scf-main-blob';
       sendCapturedHtml(fromMain, 'scf-main-blob', force);
       return;
     }
 
     // Tier 2: Same-origin fetch(location.href) inside blob:https://*.scf.usercontent.goog/<uuid>
     const fromBlobFetch = await captureFromBlobLocation();
+    if (latestPristineHtml) {
+      sendCapturedHtml(latestPristineHtml, latestPristineSource || 'scf-main-blob', force);
+      return;
+    }
     if (fromBlobFetch) {
       latestPristineHtml = fromBlobFetch;
+      latestPristineSource = 'scf-blob-fetch';
       sendCapturedHtml(fromBlobFetch, 'scf-blob-fetch', force);
       return;
     }
 
-    // Tier 3: Live DOM fallback (only when actual visualization content is mounted)
+    // Tier 3: Live DOM fallback (only when no pristine HTML exists and actual content is mounted)
+    if (latestPristineHtml) return;
     const fromDom = captureFromLiveDom();
     if (fromDom) {
       sendCapturedHtml(fromDom, 'scf-dom-fallback', force);
@@ -198,9 +312,10 @@ import { getChromeApi } from './chromeApi';
 
   // Live listener for MAIN-world blob captures that occur after document_idle
   window.addEventListener('folio-scf-blob-captured', (ev: Event) => {
-    const detail = (ev as CustomEvent<{ html?: string }>).detail;
-    if (detail?.html && looksLikeRenderableHtml(detail.html)) {
+    const detail = (ev as CustomEvent<{ html?: unknown }>).detail;
+    if (typeof detail?.html === 'string' && looksLikeRenderableHtml(detail.html)) {
       latestPristineHtml = detail.html.trim();
+      latestPristineSource = 'scf-main-blob';
       sendCapturedHtml(latestPristineHtml, 'scf-main-blob', false);
     }
   });
@@ -209,20 +324,26 @@ import { getChromeApi } from './chromeApi';
   chromeApi?.runtime?.onMessage?.addListener((rawMsg, _sender, sendResponse) => {
     const msg = rawMsg as { type?: string } | null;
     if (msg?.type === 'FOLIO_REQUEST_SCF_CAPTURE') {
-      void runCapturePipeline(true).finally(() => {
-        try {
-          sendResponse({ ok: true, scfOrigin });
-        } catch {
-          // Ignore
-        }
-      });
+      void runCapturePipeline(true)
+        .catch(() => {
+          // Ignore unexpected capture errors
+        })
+        .finally(() => {
+          try {
+            sendResponse({ ok: true, scfOrigin: getCurrentScfOrigin() });
+          } catch {
+            // Ignore
+          }
+        });
       return true;
     }
     return undefined;
   });
 
+  window.addEventListener('pagehide', clearRetryTimers, { once: true });
+
   // Initial capture + staggered retries for late-hydrating visualizations
   void runCapturePipeline(false);
-  window.setTimeout(() => void runCapturePipeline(false), 600);
-  window.setTimeout(() => void runCapturePipeline(false), 2000);
+  retryTimers.push(window.setTimeout(() => void runCapturePipeline(false), 600));
+  retryTimers.push(window.setTimeout(() => void runCapturePipeline(false), 2000));
 })();

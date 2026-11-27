@@ -10,16 +10,20 @@ const scrollPositions = new Map<string, number>();
 const openColumnsByConv = new Map<string, string[]>();
 const consumedJumpTimestamps = new Map<string, number>();
 
+function setBounded<T>(map: Map<string, T>, key: string, value: T): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  if (map.size > MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
 export function saveScrollPosition(key: string, offset: number): void {
   if (!Number.isFinite(offset) || offset < 0) return;
-  if (scrollPositions.has(key)) {
-    scrollPositions.delete(key);
-  }
-  scrollPositions.set(key, offset);
-  if (scrollPositions.size > MAX_ENTRIES) {
-    const oldest = scrollPositions.keys().next().value;
-    if (oldest !== undefined) scrollPositions.delete(oldest);
-  }
+  setBounded(scrollPositions, key, offset);
 }
 
 export function getScrollPosition(key: string): number | undefined {
@@ -27,11 +31,12 @@ export function getScrollPosition(key: string): number | undefined {
 }
 
 export function saveOpenColumns(convId: string, rootIds: string[]): void {
-  openColumnsByConv.set(convId, [...rootIds]);
+  setBounded(openColumnsByConv, convId, [...rootIds]);
 }
 
 export function getOpenColumns(convId: string): string[] | undefined {
-  return openColumnsByConv.get(convId);
+  const cols = openColumnsByConv.get(convId);
+  return cols ? [...cols] : undefined;
 }
 
 /**
@@ -39,10 +44,10 @@ export function getOpenColumns(convId: string): string[] | undefined {
  * already handled for `scope` (prevents stale jump events from replaying on remount).
  */
 export function consumeFreshJump(scope: string, triggeredAt: number | undefined): boolean {
-  if (!triggeredAt) return false;
+  if (!triggeredAt || !Number.isFinite(triggeredAt)) return false;
   const last = consumedJumpTimestamps.get(scope) ?? 0;
   if (triggeredAt <= last) return false;
-  consumedJumpTimestamps.set(scope, triggeredAt);
+  setBounded(consumedJumpTimestamps, scope, triggeredAt);
   return true;
 }
 

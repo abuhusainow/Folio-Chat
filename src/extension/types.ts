@@ -351,6 +351,32 @@ export interface BackgroundDriveSyncBroadcast {
   tombstones?: ConversationTombstones;
 }
 
+export interface BackgroundFetchMediaRequest {
+  type: 'FOLIO_FETCH_MEDIA';
+  url: string;
+}
+
+export type BackgroundFetchMediaResponse =
+  | { ok: true; dataUrl: string; mimeType: string; status: number }
+  | { ok: false; error: string; status?: number };
+
+export interface BackgroundRequestScfCaptureMessage {
+  type: 'FOLIO_REQUEST_SCF_CAPTURE';
+}
+
+export interface BackgroundScfHtmlCapturedMessage {
+  type: 'FOLIO_SCF_HTML_CAPTURED';
+  scfOrigin: string;
+  frameUrl?: string;
+  html: string;
+  title?: string;
+  source?: string;
+}
+
+export interface BackgroundToggleOverlayMessage {
+  type: 'FOLIO_TOGGLE_OVERLAY';
+}
+
 export const CHROME_STORAGE_KEYS = {
   CONVERSATIONS: 'folio_chat_conversations_v1',
   CONVERSATION_TOMBSTONES: 'folio_chat_tombstones_v1',
