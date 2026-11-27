@@ -10,6 +10,7 @@ interface FloatingGraphWindowProps {
   branchParentId: string | null;
   viewportMarkers?: ActiveViewportMarker[];
   colorPrefs?: BranchColorPrefs;
+  graphBgColor?: string | null;
   isStreaming?: boolean;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
   onOpenNodeAsWindow?: (nodeId: string) => void;
@@ -82,6 +83,7 @@ export function FloatingGraphWindow({
   branchParentId,
   viewportMarkers,
   colorPrefs,
+  graphBgColor,
   isStreaming,
   onSelectNode,
   onOpenNodeAsWindow,
@@ -348,6 +350,7 @@ export function FloatingGraphWindow({
           branchParentId={branchParentId}
           viewportMarkers={viewportMarkers}
           colorPrefs={colorPrefs}
+          graphBgColor={graphBgColor}
           isStreaming={isStreaming}
           onSelectNode={onSelectNode}
           onOpenNodeAsWindow={onOpenNodeAsWindow}

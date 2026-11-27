@@ -82,6 +82,7 @@ interface BranchGraph2DProps {
   branchParentId: string | null;
   viewportMarkers?: ActiveViewportMarker[];
   colorPrefs?: BranchColorPrefs;
+  graphBgColor?: string | null;
   isStreaming?: boolean;
   onSelectNode: (nodeId: string, searchQuery?: string) => void;
   onOpenNodeAsWindow?: (nodeId: string) => void;
@@ -114,12 +115,23 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.65;
 const SHOW_USER_TILES_KEY = 'folio_graph_show_user_tiles_v1';
 
+function isDarkHexColor(hex: string): boolean {
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance < 0.5;
+}
+
 export function BranchGraph2D({
   conversation,
   selectedNodeId,
   branchParentId,
   viewportMarkers = [],
   colorPrefs,
+  graphBgColor = null,
   isStreaming = false,
   onSelectNode,
   onOpenNodeAsWindow,
@@ -975,10 +987,26 @@ export function BranchGraph2D({
     );
   };
 
+  const customBgColor =
+    graphBgColor && /^#[0-9a-fA-F]{6}$/.test(graphBgColor.trim())
+      ? graphBgColor.trim()
+      : null;
+  const customBgIsDark = customBgColor ? isDarkHexColor(customBgColor) : null;
+  const canvasStyle = customBgColor
+    ? {
+        backgroundColor: customBgColor,
+        backgroundImage: customBgIsDark
+          ? 'radial-gradient(circle, rgba(226, 232, 240, 0.13) 1px, transparent 1px)'
+          : 'radial-gradient(circle, rgba(15, 23, 42, 0.12) 1px, transparent 1px)',
+        backgroundSize: '24px 24px',
+      }
+    : undefined;
+
   return (
     <section
       aria-label="2D-Baumansicht der Konversation"
       data-testid="branch-graph-2d"
+      style={canvasStyle}
       className="relative flex-1 h-full overflow-hidden bg-[#F5F7FA] dark:bg-[#0B0E14] branch-canvas-grid select-none"
     >
       {/* Unified Top Toolbar: Left (Navigation + Provenance) & Right (View Mode + Orientation) — never collides! */}
@@ -1341,10 +1369,26 @@ export function BranchGraph2D({
             <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141821] text-slate-500 dark:text-slate-400">
               <GitBranch className="h-5 w-5" aria-hidden="true" />
             </div>
-            <h3 className="mt-3 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <h3
+              className={`mt-3 font-display text-sm font-semibold ${
+                customBgIsDark === null
+                  ? 'text-slate-900 dark:text-slate-100'
+                  : customBgIsDark
+                    ? 'text-slate-100'
+                    : 'text-slate-900'
+              }`}
+            >
               Noch kein Verzweigungsbaum
             </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            <p
+              className={`mt-1 text-xs leading-relaxed ${
+                customBgIsDark === null
+                  ? 'text-slate-500 dark:text-slate-400'
+                  : customBgIsDark
+                    ? 'text-slate-300'
+                    : 'text-slate-600'
+              }`}
+            >
               Sende deine erste Nachricht im Chat. Jeder neue Branch und Sub-Branch erscheint hier
               sofort als interaktiver 2D-Knoten.
             </p>

@@ -16,6 +16,8 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Columns2,
   Copy,
   ExternalLink,
   FileText,
@@ -24,10 +26,13 @@ import {
   GitMerge,
   Link2,
   Mail,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Pencil,
   Quote,
   RotateCcw,
+  Rows2,
   Send,
   ShieldCheck,
   Sparkles,
@@ -177,9 +182,12 @@ interface FolioColumnsViewProps {
   isWindows?: boolean;
 }
 
-type ColumnLayoutPreset = 'default' | 2 | 3 | 4;
+type ColumnLayoutPreset = 'default' | 1 | 2 | 3 | 4;
+type NonFocusLayoutPreset = 'default' | 2 | 3 | 4;
+type SplitOrientation = 'vertical' | 'horizontal';
 
 const COLUMNS_PRESET_KEY = 'folio_columns_layout_preset_v1';
+const COLUMNS_ORIENTATION_KEY = 'folio_columns_split_orientation_v1';
 
 interface OpenWindowModel {
   rootId: string;
@@ -307,6 +315,7 @@ export function FolioColumnsView({
   const [layoutPreset, setLayoutPreset] = useState<ColumnLayoutPreset>(() => {
     try {
       const saved = window.localStorage.getItem(COLUMNS_PRESET_KEY);
+      if (saved === '1') return 1;
       if (saved === '2') return 2;
       if (saved === '3') return 3;
       if (saved === '4') return 4;
@@ -315,14 +324,82 @@ export function FolioColumnsView({
     }
     return 'default';
   });
+  const lastNonFocusPresetRef = useRef<NonFocusLayoutPreset>(
+    layoutPreset === 1 ? 'default' : layoutPreset
+  );
+  const [focusBarExpanded, setFocusBarExpanded] = useState(false);
+  const [splitOrientation, setSplitOrientation] = useState<SplitOrientation>(() => {
+    try {
+      const saved = window.localStorage.getItem(COLUMNS_ORIENTATION_KEY);
+      if (saved === 'horizontal') return 'horizontal';
+    } catch {
+      // Ignore storage errors
+    }
+    return 'vertical';
+  });
   const [customWidths, setCustomWidths] = useState<Record<string, number>>({});
+  const [customHeights, setCustomHeights] = useState<Record<string, number>>({});
   const [resizingWindowId, setResizingWindowId] = useState<string | null>(null);
 
-  const handleSelectLayoutPreset = useCallback((nextPreset: ColumnLayoutPreset) => {
-    setLayoutPreset(nextPreset);
-    setCustomWidths({});
+  const isFocusMode = layoutPreset === 1;
+  const isHorizontal = splitOrientation === 'horizontal';
+  const layoutPresetRef = useRef<ColumnLayoutPreset>(layoutPreset);
+  layoutPresetRef.current = layoutPreset;
+  const splitOrientationRef = useRef<SplitOrientation>(splitOrientation);
+  splitOrientationRef.current = splitOrientation;
+
+  const persistLayoutPreset = useCallback((nextPreset: ColumnLayoutPreset) => {
     try {
       window.localStorage.setItem(COLUMNS_PRESET_KEY, String(nextPreset));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleSelectLayoutPreset = useCallback(
+    (nextPreset: ColumnLayoutPreset) => {
+      if (nextPreset === 1) {
+        if (layoutPresetRef.current !== 1) {
+          lastNonFocusPresetRef.current = layoutPresetRef.current;
+        }
+      } else {
+        lastNonFocusPresetRef.current = nextPreset;
+      }
+      setLayoutPreset(nextPreset);
+      setFocusBarExpanded(false);
+      setCustomWidths({});
+      setCustomHeights({});
+      persistLayoutPreset(nextPreset);
+    },
+    [persistLayoutPreset]
+  );
+
+  const handleEnterFocusMode = useCallback(
+    (rootId?: string) => {
+      if (rootId) {
+        setFocusedWindowRootId(rootId);
+      }
+      if (layoutPresetRef.current !== 1) {
+        lastNonFocusPresetRef.current = layoutPresetRef.current;
+      }
+      setLayoutPreset(1);
+      setFocusBarExpanded(false);
+      persistLayoutPreset(1);
+    },
+    [persistLayoutPreset]
+  );
+
+  const handleExitFocusMode = useCallback(() => {
+    const restorePreset = lastNonFocusPresetRef.current ?? 'default';
+    setLayoutPreset(restorePreset);
+    setFocusBarExpanded(false);
+    persistLayoutPreset(restorePreset);
+  }, [persistLayoutPreset]);
+
+  const handleSelectSplitOrientation = useCallback((nextOrientation: SplitOrientation) => {
+    setSplitOrientation(nextOrientation);
+    try {
+      window.localStorage.setItem(COLUMNS_ORIENTATION_KEY, nextOrientation);
     } catch {
       // Ignore storage errors
     }
@@ -425,14 +502,21 @@ export function FolioColumnsView({
     }
   }, [conversation.id, openWindowRootIds]);
 
-  // Synchronously restore exact horizontal track scrollLeft AND each column's vertical scrollTop
-  // BEFORE first paint whenever Spalten mounts or switches conversations — zero motion!
+  // Synchronously restore exact track scroll position AND each column's vertical scrollTop
+  // BEFORE first paint whenever Spalten mounts, switches conversations, or changes orientation — zero motion!
   useLayoutEffect(() => {
     const track = scrollContainerRef.current;
-    if (track) {
-      const savedLeft = getScrollPosition(`columns-x:${conversation.id}`);
-      if (savedLeft !== undefined) {
-        track.scrollLeft = savedLeft;
+    if (track && !isFocusMode) {
+      if (isHorizontal) {
+        const savedTop = getScrollPosition(`columns-y:${conversation.id}`);
+        if (savedTop !== undefined) {
+          track.scrollTop = savedTop;
+        }
+      } else {
+        const savedLeft = getScrollPosition(`columns-x:${conversation.id}`);
+        if (savedLeft !== undefined) {
+          track.scrollLeft = savedLeft;
+        }
       }
     }
     for (const rootId of openWindowRootIds) {
@@ -443,7 +527,7 @@ export function FolioColumnsView({
         colScroller.scrollTop = savedTop;
       }
     }
-  }, [conversation.id, openWindowRootIds]);
+  }, [conversation.id, openWindowRootIds, isFocusMode, isHorizontal]);
 
   const inlineQuoteWindowRootId = useMemo(
     () => (inlineQuote ? findBranchRootForNode(conversation, inlineQuote.nodeId) : null),
@@ -504,15 +588,24 @@ export function FolioColumnsView({
     const runScrollAndPulse = () => {
       const track = scrollContainerRef.current;
       const winEl = windowRefs.current[targetBranchRoot!];
-      if (track && winEl) {
+      if (track && winEl && layoutPresetRef.current !== 1) {
         const trackRect = track.getBoundingClientRect();
         const winRect = winEl.getBoundingClientRect();
-        const nextLeft = Math.max(
-          0,
-          track.scrollLeft + (winRect.left - trackRect.left) - (trackRect.width - winRect.width) / 2
-        );
-        track.scrollLeft = nextLeft;
-        saveScrollPosition(`columns-x:${conv.id}`, nextLeft);
+        if (splitOrientationRef.current === 'horizontal') {
+          const nextTop = Math.max(
+            0,
+            track.scrollTop + (winRect.top - trackRect.top) - (trackRect.height - winRect.height) / 2
+          );
+          track.scrollTop = nextTop;
+          saveScrollPosition(`columns-y:${conv.id}`, nextTop);
+        } else {
+          const nextLeft = Math.max(
+            0,
+            track.scrollLeft + (winRect.left - trackRect.left) - (trackRect.width - winRect.width) / 2
+          );
+          track.scrollLeft = nextLeft;
+          saveScrollPosition(`columns-x:${conv.id}`, nextLeft);
+        }
       }
 
       const colScroller = columnScrollRefs.current[targetBranchRoot!];
@@ -591,18 +684,28 @@ export function FolioColumnsView({
 
   const scrollToWindow = useCallback(
     (rootId: string) => {
+      if (layoutPresetRef.current === 1) return;
       window.requestAnimationFrame(() => {
         const track = scrollContainerRef.current;
         const el = windowRefs.current[rootId];
         if (track && el) {
           const trackRect = track.getBoundingClientRect();
           const elRect = el.getBoundingClientRect();
-          const nextLeft = Math.max(
-            0,
-            track.scrollLeft + (elRect.left - trackRect.left) - (trackRect.width - elRect.width) / 2
-          );
-          track.scrollTo({ left: nextLeft, behavior: 'auto' });
-          saveScrollPosition(`columns-x:${conversation.id}`, nextLeft);
+          if (splitOrientationRef.current === 'horizontal') {
+            const nextTop = Math.max(
+              0,
+              track.scrollTop + (elRect.top - trackRect.top) - (trackRect.height - elRect.height) / 2
+            );
+            track.scrollTo({ top: nextTop, behavior: 'auto' });
+            saveScrollPosition(`columns-y:${conversation.id}`, nextTop);
+          } else {
+            const nextLeft = Math.max(
+              0,
+              track.scrollLeft + (elRect.left - trackRect.left) - (trackRect.width - elRect.width) / 2
+            );
+            track.scrollTo({ left: nextLeft, behavior: 'auto' });
+            saveScrollPosition(`columns-x:${conversation.id}`, nextLeft);
+          }
         }
       });
     },
@@ -931,6 +1034,7 @@ export function FolioColumnsView({
   }, [closeTarget, handleCloseWindow]);
 
   // Keyboard navigation between open parallel windows (configurable: Strg+←/→ on Windows, Alt+←/→ on macOS)
+  // and Escape to exit Focus Mode when no input/popover/menu is active.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -939,6 +1043,20 @@ export function FolioColumnsView({
         target instanceof HTMLTextAreaElement ||
         (target instanceof HTMLElement && target.isContentEditable);
       if (isEditable) return;
+
+      if (
+        e.key === 'Escape' &&
+        isFocusMode &&
+        !openRetryMenuNodeId &&
+        !openMoreMenuNodeId &&
+        !highlightPopover &&
+        !renamingWindowRootId &&
+        !editingUserNodeId
+      ) {
+        e.preventDefault();
+        handleExitFocusMode();
+        return;
+      }
 
       if (matchesShortcut(e, activeShortcuts.prevColumn)) {
         e.preventDefault();
@@ -950,7 +1068,18 @@ export function FolioColumnsView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeShortcuts.prevColumn, activeShortcuts.nextColumn, handleStepWindow]);
+  }, [
+    activeShortcuts.prevColumn,
+    activeShortcuts.nextColumn,
+    editingUserNodeId,
+    handleExitFocusMode,
+    handleStepWindow,
+    highlightPopover,
+    isFocusMode,
+    openMoreMenuNodeId,
+    openRetryMenuNodeId,
+    renamingWindowRootId,
+  ]);
 
   // Reset Draft Branch Pane inputs whenever a new draft opens (checkbox defaults to ON)
   useEffect(() => {
@@ -1091,13 +1220,18 @@ export function FolioColumnsView({
 
   const renderDraftPane = () => {
     if (!draftBranch) return null;
+    const isStackedDraft = !isFocusMode && isHorizontal;
     return (
       <aside
         key="folio-draft-branch-pane"
         ref={draftPaneRef}
         aria-label="Neues Branch-Fenster"
         data-testid="folio-draft-branch-pane"
-        className="flex flex-col h-full w-[88vw] sm:w-[440px] lg:w-[470px] xl:w-[500px] shrink-0 bg-white dark:bg-[#11151E] ring-2 ring-inset ring-blue-500/40"
+        className={`flex flex-col shrink-0 bg-white dark:bg-[#11151E] ring-2 ring-inset ring-blue-500/40 ${
+          isStackedDraft
+            ? 'w-full h-[52vh] min-h-[320px] border-b border-slate-200/90 dark:border-slate-800/90'
+            : 'h-full w-[88vw] sm:w-[440px] lg:w-[470px] xl:w-[500px]'
+        }`}
       >
         <div className="px-4 py-3 border-b border-slate-200/80 dark:border-slate-800/90 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -1261,13 +1395,49 @@ export function FolioColumnsView({
     );
   };
 
+  const visibleWindows = isFocusMode
+    ? openWindows[focusedIdx]
+      ? [{ win: openWindows[focusedIdx], winIdx: focusedIdx }]
+      : []
+    : openWindows.map((win, winIdx) => ({ win, winIdx }));
+
+  const focusedWindow = openWindows[focusedIdx] ?? null;
+  const focusedWindowColor = focusedWindow
+    ? resolveNodeBranchColor(conversation, focusedWindow.rootId)
+    : null;
+
+  const prevWindowAriaLabel = isFocusMode
+    ? `Zum vorherigen Fenster wechseln (${prevColumnLabel})`
+    : isHorizontal
+      ? `Zum oberen Fenster wechseln (${prevColumnLabel})`
+      : `Zum linken Fenster wechseln (${prevColumnLabel})`;
+  const prevWindowTitle = isFocusMode
+    ? `Vorheriges Fenster (${prevColumnLabel})`
+    : isHorizontal
+      ? `Oberes Fenster (${prevColumnLabel})`
+      : `Linkes Fenster (${prevColumnLabel})`;
+  const nextWindowAriaLabel = isFocusMode
+    ? `Zum nächsten Fenster wechseln (${nextColumnLabel})`
+    : isHorizontal
+      ? `Zum unteren Fenster wechseln (${nextColumnLabel})`
+      : `Zum rechten Fenster wechseln (${nextColumnLabel})`;
+  const nextWindowTitle = isFocusMode
+    ? `Nächstes Fenster (${nextColumnLabel})`
+    : isHorizontal
+      ? `Unteres Fenster (${nextColumnLabel})`
+      : `Rechtes Fenster (${nextColumnLabel})`;
+
   return (
     <div
       className={`flex flex-1 flex-col h-full min-w-0 overflow-hidden bg-[#F4F6FA] dark:bg-[#0B0E14] ${
-        resizingWindowId ? 'select-none cursor-col-resize' : ''
+        resizingWindowId
+          ? isHorizontal
+            ? 'select-none cursor-row-resize'
+            : 'select-none cursor-col-resize'
+          : ''
       }`}
     >
-      {/* Multi-Window Navigation Strip + Layout Preset Switcher (Standard | 2 | 3 | 4 Fenster) */}
+      {/* Multi-Window Navigation Strip + Layout Preset Switcher (Standard | 1 | 2 | 3 | 4) + Split Orientation */}
       <div
         aria-label="Offene parallele Fenster und Fenstergröße"
         className="h-10 shrink-0 border-b border-slate-200/80 dark:border-slate-800/90 bg-white/90 dark:bg-[#10141D]/90 px-3 flex items-center justify-between gap-3"
@@ -1279,8 +1449,8 @@ export function FolioColumnsView({
                 type="button"
                 onClick={() => handleStepWindow(-1)}
                 disabled={focusedIdx <= 0}
-                aria-label={`Zum linken Fenster wechseln (${prevColumnLabel})`}
-                title={`Linkes Fenster (${prevColumnLabel})`}
+                aria-label={prevWindowAriaLabel}
+                title={prevWindowTitle}
                 className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
               >
                 <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1289,8 +1459,8 @@ export function FolioColumnsView({
                 type="button"
                 onClick={() => handleStepWindow(1)}
                 disabled={focusedIdx >= openWindows.length - 1}
-                aria-label={`Zum rechten Fenster wechseln (${nextColumnLabel})`}
-                title={`Rechtes Fenster (${nextColumnLabel})`}
+                aria-label={nextWindowAriaLabel}
+                title={nextWindowTitle}
                 className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
               >
                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1350,51 +1520,113 @@ export function FolioColumnsView({
           </div>
         </div>
 
-        {/* Column Count / Width Preset Switcher */}
-        <div
-          role="group"
-          aria-label="Anzahl sichtbarer Fenster"
-          className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#141821] p-0.5 text-[11px] shrink-0"
-        >
-          {(
-            [
-              { id: 'default', label: 'Standard', title: 'Standard-Fensterbreite' },
-              { id: 2, label: '2', title: '2 Fenster im Bild zentrieren' },
-              { id: 3, label: '3', title: '3 Fenster im Bild zentrieren' },
-              { id: 4, label: '4', title: '4 Fenster im Bild zentrieren' },
-            ] as Array<{ id: ColumnLayoutPreset; label: string; title: string }>
-          ).map((opt) => {
-            const active = layoutPreset === opt.id && Object.keys(customWidths).length === 0;
-            return (
-              <button
-                key={String(opt.id)}
-                type="button"
-                onClick={() => handleSelectLayoutPreset(opt.id)}
-                aria-pressed={active}
-                title={opt.title}
-                data-testid={`columns-preset-${opt.id}`}
-                className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  active
-                    ? 'bg-white dark:bg-[#1E2636] text-blue-700 dark:text-blue-300 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Column Count / Width Preset Switcher */}
+          <div
+            role="group"
+            aria-label="Anzahl sichtbarer Fenster"
+            className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#141821] p-0.5 text-[11px] shrink-0"
+          >
+            {(
+              [
+                {
+                  id: 'default',
+                  label: 'Standard',
+                  title: isHorizontal ? 'Standard-Fensterhöhe' : 'Standard-Fensterbreite',
+                },
+                { id: 1, label: '1', title: 'Fokus-Modus (1 Fenster vollflächig)' },
+                { id: 2, label: '2', title: '2 Fenster im Bild zentrieren' },
+                { id: 3, label: '3', title: '3 Fenster im Bild zentrieren' },
+                { id: 4, label: '4', title: '4 Fenster im Bild zentrieren' },
+              ] as Array<{ id: ColumnLayoutPreset; label: string; title: string }>
+            ).map((opt) => {
+              const hasCustomSize = isHorizontal
+                ? Object.keys(customHeights).length > 0
+                : Object.keys(customWidths).length > 0;
+              const active =
+                opt.id === 1 ? layoutPreset === 1 : layoutPreset === opt.id && !hasCustomSize;
+              return (
+                <button
+                  key={String(opt.id)}
+                  type="button"
+                  onClick={() => handleSelectLayoutPreset(opt.id)}
+                  aria-pressed={active}
+                  title={opt.title}
+                  data-testid={`columns-preset-${opt.id}`}
+                  className={`rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-white dark:bg-[#1E2636] text-blue-700 dark:text-blue-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Direct Split Orientation Switch (Vertikal | Horizontal) */}
+          <div
+            role="group"
+            aria-label="Teilungsrichtung"
+            className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-[#141821] p-0.5 text-[11px] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => handleSelectSplitOrientation('vertical')}
+              aria-pressed={splitOrientation === 'vertical'}
+              title="Vertikal teilen (nebeneinander)"
+              data-testid="columns-orientation-vertical"
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                splitOrientation === 'vertical'
+                  ? 'bg-white dark:bg-[#1E2636] text-blue-700 dark:text-blue-300 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Columns2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Vertikal</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectSplitOrientation('horizontal')}
+              aria-pressed={splitOrientation === 'horizontal'}
+              title="Horizontal teilen (untereinander)"
+              data-testid="columns-orientation-horizontal"
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                splitOrientation === 'horizontal'
+                  ? 'bg-white dark:bg-[#1E2636] text-blue-700 dark:text-blue-300 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Rows2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Horizontal</span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Horizontally Scrollable Parallel Windows */}
+      {/* Parallel Windows (Vertical columns, Horizontal stack, or Focus Mode) */}
       <section
         ref={scrollContainerRef}
-        onScroll={(e) => saveScrollPosition(`columns-x:${conversation.id}`, e.currentTarget.scrollLeft)}
+        onScroll={(e) => {
+          if (isFocusMode) return;
+          if (isHorizontal) {
+            saveScrollPosition(`columns-y:${conversation.id}`, e.currentTarget.scrollTop);
+          } else {
+            saveScrollPosition(`columns-x:${conversation.id}`, e.currentTarget.scrollLeft);
+          }
+        }}
         aria-label="Folio-Spalten-Ansicht"
         data-testid="folio-columns-view"
-        className="flex flex-1 min-h-0 overflow-x-auto overflow-y-hidden"
+        className={`flex flex-1 min-h-0 ${
+          isFocusMode
+            ? 'flex-row overflow-hidden'
+            : isHorizontal
+              ? 'flex-col overflow-y-auto overflow-x-hidden'
+              : 'flex-row overflow-x-auto overflow-y-hidden'
+        }`}
       >
-        {openWindows.map((win, winIdx) => {
+        {visibleWindows.map(({ win, winIdx }) => {
           const lastNode = win.nodes[win.nodes.length - 1];
           const isColumnAbandoned = lastNode?.status === 'abandoned';
           const isFocused = winIdx === focusedIdx;
@@ -1404,15 +1636,28 @@ export function FolioColumnsView({
           const resolvedColor = resolveNodeBranchColor(conversation, win.rootId);
           const isRenamingThis = renamingWindowRootId === win.rootId;
           const customW = customWidths[win.rootId];
-          const columnStyle = customW
-            ? { width: `${customW}px`, minWidth: '240px' }
-            : layoutPreset === 2
-              ? { width: '50%', minWidth: '280px' }
-              : layoutPreset === 3
-                ? { width: '33.3333%', minWidth: '260px' }
-                : layoutPreset === 4
-                  ? { width: '25%', minWidth: '240px' }
-                  : undefined;
+          const customH = customHeights[win.rootId];
+          const columnStyle = isFocusMode
+            ? undefined
+            : isHorizontal
+              ? customH
+                ? { height: `${customH}px`, minHeight: '180px' }
+                : layoutPreset === 2
+                  ? { height: '50%', minHeight: '220px' }
+                  : layoutPreset === 3
+                    ? { height: '33.3333%', minHeight: '200px' }
+                    : layoutPreset === 4
+                      ? { height: '25%', minHeight: '180px' }
+                      : undefined
+              : customW
+                ? { width: `${customW}px`, minWidth: '240px' }
+                : layoutPreset === 2
+                  ? { width: '50%', minWidth: '280px' }
+                  : layoutPreset === 3
+                    ? { width: '33.3333%', minWidth: '260px' }
+                    : layoutPreset === 4
+                      ? { width: '25%', minWidth: '240px' }
+                      : undefined;
 
           return (
             <div key={win.rootId} className="contents">
@@ -1423,71 +1668,147 @@ export function FolioColumnsView({
                 onMouseDown={() => setFocusedWindowRootId(win.rootId)}
                 data-testid={`folio-column-${winIdx}`}
                 style={columnStyle}
-                className={`relative flex flex-col h-full shrink-0 border-r border-slate-200/90 dark:border-slate-800/90 bg-[#FAFAFB] dark:bg-[#0D1017] transition-shadow ${
-                  columnStyle ? '' : 'w-[88vw] sm:w-[420px] lg:w-[440px] xl:w-[460px]'
+                className={`relative flex flex-col bg-[#FAFAFB] dark:bg-[#0D1017] transition-shadow ${
+                  isFocusMode
+                    ? `flex-1 min-w-0 h-full ${
+                        draftBranch ? 'border-r border-slate-200/90 dark:border-slate-800/90' : ''
+                      }`
+                    : isHorizontal
+                      ? `w-full shrink-0 border-b border-slate-200/90 dark:border-slate-800/90 ${
+                          columnStyle ? '' : 'h-[52vh] min-h-[300px]'
+                        }`
+                      : `h-full shrink-0 border-r border-slate-200/90 dark:border-slate-800/90 ${
+                          columnStyle ? '' : 'w-[88vw] sm:w-[420px] lg:w-[440px] xl:w-[460px]'
+                        }`
                 } ${
-                  isFocused && openWindows.length > 1
+                  !isFocusMode && isFocused && openWindows.length > 1
                     ? 'ring-2 ring-inset ring-blue-500/35'
                     : ''
                 }`}
               >
-                {/* Draggable Right-Edge Resize Handle */}
-                <div
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label={`Breite von Fenster „${win.title}“ anpassen`}
-                  title="Ziehen zum Anpassen · Doppelklick zum Zurücksetzen"
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    setCustomWidths((prev) => {
-                      const next = { ...prev };
-                      delete next[win.rootId];
-                      return next;
-                    });
-                  }}
-                  onPointerDown={(e) => {
-                    if (e.button !== 0) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const colEl = windowRefs.current[win.rootId];
-                    if (!colEl) return;
-                    resizeCleanupRef.current?.();
-                    const pointerId = e.pointerId;
-                    const startX = e.clientX;
-                    const startWidth = colEl.getBoundingClientRect().width;
-                    setResizingWindowId(win.rootId);
+                {/* Draggable Resize Handle (Right-Edge for Vertical, Bottom-Edge for Horizontal, hidden in Focus Mode) */}
+                {!isFocusMode &&
+                  (isHorizontal ? (
+                    <div
+                      role="separator"
+                      aria-orientation="horizontal"
+                      aria-label={`Höhe von Fenster „${win.title}“ anpassen`}
+                      title="Ziehen zum Anpassen · Doppelklick zum Zurücksetzen"
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setCustomHeights((prev) => {
+                          const next = { ...prev };
+                          delete next[win.rootId];
+                          return next;
+                        });
+                      }}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const colEl = windowRefs.current[win.rootId];
+                        if (!colEl) return;
+                        resizeCleanupRef.current?.();
+                        const pointerId = e.pointerId;
+                        const startY = e.clientY;
+                        const startHeight = colEl.getBoundingClientRect().height;
+                        setResizingWindowId(win.rootId);
 
-                    const onMove = (ev: PointerEvent) => {
-                      if (ev.pointerId !== pointerId) return;
-                      const nextW = Math.max(240, Math.min(960, Math.round(startWidth + (ev.clientX - startX))));
-                      setCustomWidths((prev) => ({ ...prev, [win.rootId]: nextW }));
-                    };
-                    const cleanup = () => {
-                      setResizingWindowId(null);
-                      window.removeEventListener('pointermove', onMove);
-                      window.removeEventListener('pointerup', onUp);
-                      window.removeEventListener('pointercancel', onUp);
-                      window.removeEventListener('blur', cleanup);
-                      if (resizeCleanupRef.current === cleanup) {
-                        resizeCleanupRef.current = null;
-                      }
-                    };
-                    const onUp = (ev: PointerEvent) => {
-                      if (ev.pointerId !== pointerId) return;
-                      cleanup();
-                    };
-                    resizeCleanupRef.current = cleanup;
-                    window.addEventListener('pointermove', onMove);
-                    window.addEventListener('pointerup', onUp);
-                    window.addEventListener('pointercancel', onUp);
-                    window.addEventListener('blur', cleanup);
-                  }}
-                  className={`absolute top-0 right-0 bottom-0 w-1.5 z-20 cursor-col-resize transition-colors ${
-                    resizingWindowId === win.rootId
-                      ? 'bg-blue-500/45'
-                      : 'hover:bg-blue-500/25'
-                  }`}
-                />
+                        const onMove = (ev: PointerEvent) => {
+                          if (ev.pointerId !== pointerId) return;
+                          const nextH = Math.max(
+                            180,
+                            Math.min(1200, Math.round(startHeight + (ev.clientY - startY)))
+                          );
+                          setCustomHeights((prev) => ({ ...prev, [win.rootId]: nextH }));
+                        };
+                        const cleanup = () => {
+                          setResizingWindowId(null);
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                          window.removeEventListener('pointercancel', onUp);
+                          window.removeEventListener('blur', cleanup);
+                          if (resizeCleanupRef.current === cleanup) {
+                            resizeCleanupRef.current = null;
+                          }
+                        };
+                        const onUp = (ev: PointerEvent) => {
+                          if (ev.pointerId !== pointerId) return;
+                          cleanup();
+                        };
+                        resizeCleanupRef.current = cleanup;
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                        window.addEventListener('pointercancel', onUp);
+                        window.addEventListener('blur', cleanup);
+                      }}
+                      className={`absolute left-0 right-0 bottom-0 h-1.5 z-20 cursor-row-resize transition-colors ${
+                        resizingWindowId === win.rootId
+                          ? 'bg-blue-500/45'
+                          : 'hover:bg-blue-500/25'
+                      }`}
+                    />
+                  ) : (
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={`Breite von Fenster „${win.title}“ anpassen`}
+                      title="Ziehen zum Anpassen · Doppelklick zum Zurücksetzen"
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setCustomWidths((prev) => {
+                          const next = { ...prev };
+                          delete next[win.rootId];
+                          return next;
+                        });
+                      }}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const colEl = windowRefs.current[win.rootId];
+                        if (!colEl) return;
+                        resizeCleanupRef.current?.();
+                        const pointerId = e.pointerId;
+                        const startX = e.clientX;
+                        const startWidth = colEl.getBoundingClientRect().width;
+                        setResizingWindowId(win.rootId);
+
+                        const onMove = (ev: PointerEvent) => {
+                          if (ev.pointerId !== pointerId) return;
+                          const nextW = Math.max(
+                            240,
+                            Math.min(960, Math.round(startWidth + (ev.clientX - startX)))
+                          );
+                          setCustomWidths((prev) => ({ ...prev, [win.rootId]: nextW }));
+                        };
+                        const cleanup = () => {
+                          setResizingWindowId(null);
+                          window.removeEventListener('pointermove', onMove);
+                          window.removeEventListener('pointerup', onUp);
+                          window.removeEventListener('pointercancel', onUp);
+                          window.removeEventListener('blur', cleanup);
+                          if (resizeCleanupRef.current === cleanup) {
+                            resizeCleanupRef.current = null;
+                          }
+                        };
+                        const onUp = (ev: PointerEvent) => {
+                          if (ev.pointerId !== pointerId) return;
+                          cleanup();
+                        };
+                        resizeCleanupRef.current = cleanup;
+                        window.addEventListener('pointermove', onMove);
+                        window.addEventListener('pointerup', onUp);
+                        window.addEventListener('pointercancel', onUp);
+                        window.addEventListener('blur', cleanup);
+                      }}
+                      className={`absolute top-0 right-0 bottom-0 w-1.5 z-20 cursor-col-resize transition-colors ${
+                        resizingWindowId === win.rootId
+                          ? 'bg-blue-500/45'
+                          : 'hover:bg-blue-500/25'
+                      }`}
+                    />
+                  ))}
                 {/* Window Header */}
                 <div
                   style={
@@ -1589,6 +1910,39 @@ export function FolioColumnsView({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isFocusMode) {
+                            handleExitFocusMode();
+                          } else {
+                            handleEnterFocusMode(win.rootId);
+                          }
+                        }}
+                        aria-label={
+                          isFocusMode
+                            ? 'Fokus-Modus beenden'
+                            : `Fenster „${win.title}“ im Fokus-Modus öffnen`
+                        }
+                        title={
+                          isFocusMode
+                            ? 'Fokus-Modus beenden (Esc)'
+                            : 'Fokus-Modus (Fenster maximieren)'
+                        }
+                        data-testid={`folio-column-focus-toggle-${winIdx}`}
+                        className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer ${
+                          isFocusMode
+                            ? 'bg-blue-50 text-blue-600 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-400 dark:hover:bg-blue-900/60'
+                            : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {isFocusMode ? (
+                          <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -2360,14 +2714,133 @@ export function FolioColumnsView({
               </div>
 
               {/* Render Draft Branch Pane right beside its parent window WITHOUT closing windows to the right */}
-              {draftBranch && winIdx === draftInsertAfterIdx && renderDraftPane()}
+              {!isFocusMode && draftBranch && winIdx === draftInsertAfterIdx && renderDraftPane()}
             </div>
           );
         })}
 
-        {/* Fallback if draft parent wasn't matched in openWindows */}
-        {draftBranch && draftInsertAfterIdx === -1 && renderDraftPane()}
+        {/* Draft Pane in Focus Mode or fallback if draft parent wasn't matched in openWindows */}
+        {draftBranch && (isFocusMode || draftInsertAfterIdx === -1) && renderDraftPane()}
       </section>
+
+      {/* Collapsible Bottom Tab Bar (Option C) — shown ONLY when Focus Mode is active */}
+      {isFocusMode && focusedWindow && (
+        <div
+          aria-label="Fokus-Modus Branch-Leiste"
+          data-testid="focus-mode-bottom-bar"
+          className="shrink-0 border-t border-slate-200/80 dark:border-slate-800/90 bg-white/95 dark:bg-[#10141D]/95 backdrop-blur-sm"
+        >
+          {!focusBarExpanded ? (
+            <div className="flex items-center justify-center px-3 py-1">
+              <button
+                type="button"
+                onClick={() => setFocusBarExpanded(true)}
+                aria-expanded={false}
+                aria-label="Branch-Leiste aufklappen"
+                title="Branch-Leiste aufklappen"
+                data-testid="focus-bar-toggle"
+                className="inline-flex items-center gap-2 rounded-full border border-slate-200/90 dark:border-slate-800 bg-slate-50/90 dark:bg-[#141821] px-3 py-0.5 text-xs text-slate-700 dark:text-slate-200 hover:border-blue-400/70 hover:bg-blue-50/50 dark:hover:border-blue-600/70 dark:hover:bg-blue-950/30 transition-colors cursor-pointer max-w-full"
+              >
+                {focusedWindowColor && (
+                  <span
+                    className="h-2 w-2 rounded-full shrink-0 border"
+                    style={{
+                      backgroundColor: focusedWindowColor.color,
+                      borderColor: darkenHex(focusedWindowColor.color, 0.65),
+                    }}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="font-mono text-[10px] font-medium text-blue-600 dark:text-blue-400 tabular-nums shrink-0">
+                  {String(focusedIdx + 1).padStart(2, '0')}
+                </span>
+                <span className="font-medium truncate max-w-[200px] sm:max-w-[320px]">
+                  {focusedWindow.title}
+                </span>
+                <span className="text-slate-400 dark:text-slate-500 shrink-0" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap shrink-0">
+                  {openWindows.length} {openWindows.length === 1 ? 'Branch' : 'Branches'}
+                </span>
+                <ChevronUp
+                  className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+              <div
+                role="tablist"
+                aria-label="Offene Branches"
+                className="flex items-center gap-1.5 min-w-0 overflow-x-auto"
+              >
+                {openWindows.map((win, idx) => {
+                  const isActive = idx === focusedIdx;
+                  const winColor = resolveNodeBranchColor(conversation, win.rootId);
+                  return (
+                    <button
+                      key={win.rootId}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => {
+                        setFocusedWindowRootId(win.rootId);
+                        setFocusBarExpanded(false);
+                      }}
+                      data-testid={`focus-bar-tab-${idx}`}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isActive
+                          ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-200'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#141821] text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      <span className="font-mono text-[10px] opacity-60 tabular-nums">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      {winColor && (
+                        <span
+                          className="h-2 w-2 rounded-full shrink-0 border"
+                          style={{
+                            backgroundColor: winColor.color,
+                            borderColor: darkenHex(winColor.color, 0.65),
+                          }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="max-w-[160px] truncate">{win.title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExitFocusMode}
+                  data-testid="focus-exit-button"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#161C29] px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700 dark:hover:border-blue-600 dark:hover:bg-blue-950/40 dark:hover:text-blue-300 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Minimize2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Fokus beenden</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFocusBarExpanded(false)}
+                  aria-expanded={true}
+                  aria-label="Branch-Leiste einklappen"
+                  title="Leiste einklappen"
+                  data-testid="focus-bar-collapse"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 dark:text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100 transition-colors cursor-pointer"
+                >
+                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       <BranchHighlightPopover
         state={highlightPopover}

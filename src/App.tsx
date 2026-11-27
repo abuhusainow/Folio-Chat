@@ -143,8 +143,15 @@ import {
 const STORAGE_KEY = 'folio_chat_conversations_v1';
 const TOMBSTONES_STORAGE_KEY = 'folio_chat_tombstones_v1';
 const THEME_STORAGE_KEY = 'folio_chat_theme_v1';
+const GRAPH_BG_COLOR_KEY = 'folio_graph_bg_color_v1';
 const SIDEBAR_COLLAPSED_KEY = 'folio_chat_sidebar_collapsed_v1';
 const SPLIT_RATIO_KEY = 'folio_chat_split_ratio_v1';
+
+function sanitizeHexColor(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toUpperCase() : null;
+}
 
 function sanitizeTombstones(raw: unknown): ConversationTombstones {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -426,6 +433,28 @@ export default function App() {
       return false;
     }
   });
+
+  const [graphBgColor, setGraphBgColor] = useState<string | null>(() => {
+    try {
+      return sanitizeHexColor(window.localStorage.getItem(GRAPH_BG_COLOR_KEY));
+    } catch {
+      return null;
+    }
+  });
+
+  const handleChangeGraphBgColor = useCallback((color: string | null) => {
+    const normalized = sanitizeHexColor(color);
+    setGraphBgColor(normalized);
+    try {
+      if (normalized) {
+        window.localStorage.setItem(GRAPH_BG_COLOR_KEY, normalized);
+      } else {
+        window.localStorage.removeItem(GRAPH_BG_COLOR_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
 
   const extensionMode = useMemo(() => isExtensionMode(), []);
   const [geminiStatusText, setGeminiStatusText] = useState<string | null>(null);
@@ -3216,6 +3245,9 @@ export default function App() {
             <ShortcutsMenu
               shortcuts={shortcuts}
               isWindows={isWindows}
+              isDark={isDark}
+              graphBgColor={graphBgColor}
+              onChangeGraphBgColor={handleChangeGraphBgColor}
               onChangeShortcut={handleChangeShortcut}
               onResetShortcuts={handleResetShortcuts}
             />
@@ -3465,6 +3497,7 @@ export default function App() {
                 branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
                 viewportMarkers={activeViewportMarkers}
                 colorPrefs={colorPrefs}
+                graphBgColor={graphBgColor}
                 isStreaming={isStreaming}
                 onSelectNode={handleSelectGraphNode}
                 onOpenNodeAsWindow={handleOpenNodeAsWindow}
@@ -3603,6 +3636,7 @@ export default function App() {
           branchParentId={branchParentId ?? draftBranch?.parentId ?? null}
           viewportMarkers={activeViewportMarkers}
           colorPrefs={colorPrefs}
+          graphBgColor={graphBgColor}
           isStreaming={isStreaming}
           onSelectNode={handleSelectGraphNode}
           onOpenNodeAsWindow={handleOpenNodeAsWindow}
