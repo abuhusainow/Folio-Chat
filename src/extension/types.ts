@@ -1,5 +1,9 @@
 import type { Conversation } from '../types/chat';
 import type {
+  CloudImportResult,
+  CloudSyncConfig,
+  CloudSyncState,
+  CloudSyncSummary,
   ConversationTombstones,
   DriveSyncState,
   DriveSyncSummary,
@@ -7,6 +11,10 @@ import type {
 import type { PortalClipRect, PortalViewportRect } from '../utils/portalGeometry';
 
 export type {
+  CloudImportResult,
+  CloudSyncConfig,
+  CloudSyncState,
+  CloudSyncSummary,
   ConversationTombstones,
   DriveSyncState,
   DriveSyncSummary,
@@ -351,6 +359,22 @@ export interface BackgroundDriveSyncBroadcast {
   tombstones?: ConversationTombstones;
 }
 
+export type BackgroundCloudSyncRequest =
+  | { type: 'CLOUD_SYNC_GET_STATUS' }
+  | { type: 'CLOUD_SYNC_SAVE_CONFIG'; config: CloudSyncConfig }
+  | { type: 'CLOUD_SYNC_DISCONNECT' }
+  | { type: 'CLOUD_SYNC_NOW' }
+  | { type: 'CLOUD_SYNC_MIGRATE' };
+
+export interface BackgroundCloudSyncResponse {
+  ok: boolean;
+  config: CloudSyncConfig;
+  state: CloudSyncState;
+  summary?: CloudSyncSummary;
+  result?: CloudImportResult | null;
+  error?: string;
+}
+
 export interface BackgroundFetchMediaRequest {
   type: 'FOLIO_FETCH_MEDIA';
   url: string;
@@ -382,6 +406,8 @@ export const CHROME_STORAGE_KEYS = {
   CONVERSATION_TOMBSTONES: 'folio_chat_tombstones_v1',
   DRIVE_SYNC_STATE: 'folio_drive_sync_state_v1',
   DRIVE_WEB_AUTH_TOKEN: 'folio_drive_web_auth_token_v1',
+  CLOUD_SYNC_CONFIG: 'folio_cloud_sync_config_v1',
+  CLOUD_SYNC_STATE: 'folio_cloud_sync_state_v1',
   THEME: 'folio_chat_theme_v1',
   SIDEBAR_COLLAPSED: 'folio_chat_sidebar_collapsed_v1',
   PENDING_ACTION: 'folio_pending_gemini_action_v1',

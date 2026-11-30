@@ -23,7 +23,8 @@
     "https://*.ggpht.com/*",
     "https://*.googleapis.com/*",
     "https://*.google.com/*",
-    "https://*.gstatic.com/*"
+    "https://*.gstatic.com/*",
+    "https://*.workers.dev/*"
   ],
   "icons": {
     "16": "icons/icon16.png",

@@ -1,6 +1,11 @@
 import type { Conversation } from '../types/chat';
 import {
+  DEFAULT_CLOUD_SYNC_STATE,
   DEFAULT_DRIVE_SYNC_STATE,
+  type CloudImportResult,
+  type CloudSyncConfig,
+  type CloudSyncState,
+  type CloudSyncSummary,
   type ConversationTombstones,
   type DriveSyncState,
   type DriveSyncStatusResponse,
@@ -14,6 +19,8 @@ import {
 } from '../utils/mediaCache';
 import {
   CHROME_STORAGE_KEYS,
+  type BackgroundCloudSyncRequest,
+  type BackgroundCloudSyncResponse,
   type BackgroundDriveSyncRequest,
   type BackgroundDriveSyncResponse,
   type ContentToFolioMessage,
@@ -740,4 +747,161 @@ export function subscribeToDriveSyncUpdates(
       storageListener = null;
     }
   };
+}
+
+// ============================================================================
+// Cloudflare Worker Cloud Sync Bridge
+// ============================================================================
+
+const DEFAULT_CLOUD_SYNC_CONFIG: CloudSyncConfig = {
+  apiBaseUrl: '',
+  enabled: false,
+};
+
+function sendCloudSyncRequest(
+  request: BackgroundCloudSyncRequest,
+  timeoutMs: number
+): Promise<BackgroundCloudSyncResponse> {
+  if (typeof window === 'undefined' || !isExtensionMode()) {
+    return Promise.resolve({
+      ok: false,
+      config: DEFAULT_CLOUD_SYNC_CONFIG,
+      state: DEFAULT_CLOUD_SYNC_STATE,
+    });
+  }
+
+  const fallbackConfig: CloudSyncConfig =
+    request.type === 'CLOUD_SYNC_SAVE_CONFIG' ? request.config : DEFAULT_CLOUD_SYNC_CONFIG;
+
+  const buildErrorResponse = (errorMessage: string): BackgroundCloudSyncResponse => ({
+    ok: false,
+    config: fallbackConfig,
+    state: {
+      ...DEFAULT_CLOUD_SYNC_STATE,
+      apiBaseUrl: fallbackConfig.apiBaseUrl,
+      status: 'error',
+      lastError: errorMessage,
+    },
+    error: errorMessage,
+  });
+
+  let runtimeObj: NonNullable<ReturnType<typeof getChromeApi>>['runtime'];
+  let sendMessage:
+    | ((message: unknown, callback?: (response: unknown) => void) => void)
+    | undefined;
+  try {
+    runtimeObj = getChromeApi()?.runtime;
+    sendMessage = runtimeObj?.sendMessage;
+  } catch {
+    runtimeObj = undefined;
+    sendMessage = undefined;
+  }
+
+  if (!runtimeObj || !sendMessage) {
+    return Promise.resolve(buildErrorResponse('Cloud Sync konnte nicht erreicht werden.'));
+  }
+
+  return new Promise<BackgroundCloudSyncResponse>((resolve) => {
+    let settled = false;
+    const finish = (response: BackgroundCloudSyncResponse) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      resolve(response);
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      finish(buildErrorResponse('Zeitüberschreitung bei der Cloud-Synchronisierung.'));
+    }, timeoutMs);
+
+    try {
+      sendMessage!.call(runtimeObj, request, (rawResp: unknown) => {
+        let lastErr: string | undefined;
+        try {
+          const errObj = getChromeApi()?.runtime?.lastError;
+          if (errObj) {
+            lastErr = errObj.message || 'Unbekannter Chrome-Fehler';
+          }
+        } catch {
+          lastErr = 'Extension context invalidated';
+        }
+
+        const resp = rawResp as Partial<BackgroundCloudSyncResponse> | undefined;
+        if (lastErr || !resp || !resp.state || !resp.config) {
+          finish(
+            buildErrorResponse(
+              lastErr || resp?.error || 'Cloud Sync konnte nicht erreicht werden.'
+            )
+          );
+          return;
+        }
+
+        finish({
+          ok: Boolean(resp.ok),
+          config: resp.config,
+          state: resp.state,
+          summary: resp.summary,
+          result: resp.result,
+          error: resp.error,
+        });
+      });
+    } catch (err) {
+      finish(
+        buildErrorResponse(
+          err instanceof Error ? err.message : 'Cloud Sync fehlgeschlagen.'
+        )
+      );
+    }
+  });
+}
+
+export function getCloudSyncStatus(): Promise<{
+  config: CloudSyncConfig;
+  state: CloudSyncState;
+}> {
+  return sendCloudSyncRequest({ type: 'CLOUD_SYNC_GET_STATUS' }, 15_000).then(
+    ({ config, state }) => ({ config, state })
+  );
+}
+
+export function saveCloudSyncConfig(config: CloudSyncConfig): Promise<{
+  config: CloudSyncConfig;
+  state: CloudSyncState;
+}> {
+  return sendCloudSyncRequest({ type: 'CLOUD_SYNC_SAVE_CONFIG', config }, 45_000).then(
+    ({ config: nextConfig, state }) => ({ config: nextConfig, state })
+  );
+}
+
+export function disconnectCloudSync(): Promise<{
+  config: CloudSyncConfig;
+  state: CloudSyncState;
+}> {
+  return sendCloudSyncRequest({ type: 'CLOUD_SYNC_DISCONNECT' }, 15_000).then(
+    ({ config, state }) => ({ config, state })
+  );
+}
+
+export function triggerCloudSync(): Promise<{
+  config: CloudSyncConfig;
+  state: CloudSyncState;
+  summary?: CloudSyncSummary;
+}> {
+  return sendCloudSyncRequest({ type: 'CLOUD_SYNC_NOW' }, 45_000).then(
+    ({ config, state, summary }) => ({ config, state, summary })
+  );
+}
+
+export function migrateLocalToCloud(): Promise<{
+  config: CloudSyncConfig;
+  state: CloudSyncState;
+  result: CloudImportResult | null;
+}> {
+  return sendCloudSyncRequest({ type: 'CLOUD_SYNC_MIGRATE' }, 120_000).then(
+    ({ config, state, result }) => ({
+      config,
+      state,
+      result: result ?? null,
+    })
+  );
 }

@@ -30,6 +30,7 @@ interface SidebarProps {
   onRenameConversation?: (id: string, newTitle: string) => void;
   onTogglePinConversation?: (id: string) => void;
   onToggleTheme: () => void;
+  cloudSyncSlot?: ReactNode;
   footerSlot?: ReactNode;
 }
 
@@ -47,6 +48,7 @@ export function Sidebar({
   onRenameConversation,
   onTogglePinConversation,
   onToggleTheme,
+  cloudSyncSlot,
   footerSlot,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -326,8 +328,9 @@ export function Sidebar({
         )}
       </nav>
 
-      {/* Footer: Optional slot + Theme toggle */}
+      {/* Footer: Optional slots + Theme toggle */}
       <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 shrink-0 space-y-1">
+        {cloudSyncSlot}
         {footerSlot}
         <button
           type="button"

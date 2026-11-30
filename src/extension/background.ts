@@ -1,10 +1,22 @@
 import type { Conversation } from '../types/chat';
 import {
+  DEFAULT_CLOUD_SYNC_STATE,
   DEFAULT_DRIVE_SYNC_STATE,
+  type CloudImportResult,
+  type CloudSyncConfig,
+  type CloudSyncState,
+  type CloudSyncSummary,
   type ConversationTombstones,
   type DriveSyncState,
   type DriveSyncSummary,
 } from '../types/sync';
+import {
+  checkCloudHealth,
+  importToCloud,
+  normalizeApiBaseUrl,
+  syncWithCloud,
+} from '../utils/cloudSync';
+import { offloadConversationAttachments } from '../utils/cloudMedia';
 import {
   DriveAuthError,
   fetchGoogleUserProfile,
@@ -26,6 +38,8 @@ import {
 } from './chromeApi';
 import {
   CHROME_STORAGE_KEYS,
+  type BackgroundCloudSyncRequest,
+  type BackgroundCloudSyncResponse,
   type BackgroundDriveSyncBroadcast,
   type BackgroundDriveSyncRequest,
   type BackgroundDriveSyncResponse,
@@ -542,6 +556,50 @@ function formatSyncError(err: unknown): string {
   return 'Google Drive Sync fehlgeschlagen.';
 }
 
+/** Losslessly merges remote sync results with concurrent local edits made while the sync request was in flight. */
+function mergeConcurrentLocalChanges(
+  remoteConversations: Conversation[],
+  remoteTombstones: ConversationTombstones,
+  latestConvs: Conversation[],
+  latestTombs: ConversationTombstones
+): { conversations: Conversation[]; tombstones: ConversationTombstones } {
+  const mergedTombs: ConversationTombstones = { ...remoteTombstones };
+  for (const [id, ts] of Object.entries(latestTombs)) {
+    mergedTombs[id] = Math.max(mergedTombs[id] ?? 0, ts);
+  }
+  const syncedById = new Map(remoteConversations.map((c) => [c.id, c]));
+  const latestById = new Map(latestConvs.map((c) => [c.id, c]));
+  const allIds = new Set([...syncedById.keys(), ...latestById.keys()]);
+  let mergedConvs: Conversation[] = [];
+  for (const id of allIds) {
+    const synced = syncedById.get(id);
+    const latest = latestById.get(id);
+    const candidate =
+      synced && latest ? mergeConversations(latest, synced) : (latest ?? synced)!;
+    const deletedAt = mergedTombs[id];
+    if (deletedAt !== undefined && candidate.updatedAt <= deletedAt) {
+      continue;
+    }
+    mergedConvs.push(candidate);
+  }
+  const preReconcileUpdatedAt = new Map(mergedConvs.map((c) => [c.id, c.updatedAt]));
+  const reconciled = reconcileDuplicateGeminiConversations(mergedConvs);
+  if (reconciled.changed) {
+    const reconciledAt = Date.now();
+    for (const removedId of reconciled.removedConversationIds) {
+      const removedUpdatedAt = preReconcileUpdatedAt.get(removedId) ?? 0;
+      mergedTombs[removedId] = Math.max(
+        mergedTombs[removedId] ?? 0,
+        reconciledAt,
+        removedUpdatedAt + 1
+      );
+    }
+    mergedConvs = reconciled.conversations;
+  }
+  mergedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
+  return { conversations: mergedConvs, tombstones: mergedTombs };
+}
+
 async function executeDriveSyncInternal(options: {
   interactive: boolean;
   connectMode?: boolean;
@@ -638,42 +696,14 @@ async function executeDriveSyncInternal(options: {
 
     if (beforeFingerprint !== initialFingerprint) {
       // Local storage changed while network sync was in-flight: merge losslessly and queue follow-up upload
-      const mergedTombs: ConversationTombstones = { ...result.tombstones };
-      for (const [id, ts] of Object.entries(latestTombs)) {
-        mergedTombs[id] = Math.max(mergedTombs[id] ?? 0, ts);
-      }
-      const syncedById = new Map(result.conversations.map((c) => [c.id, c]));
-      const latestById = new Map(latestConvs.map((c) => [c.id, c]));
-      const allIds = new Set([...syncedById.keys(), ...latestById.keys()]);
-      let mergedConvs: Conversation[] = [];
-      for (const id of allIds) {
-        const synced = syncedById.get(id);
-        const latest = latestById.get(id);
-        const candidate =
-          synced && latest ? mergeConversations(latest, synced) : (latest ?? synced)!;
-        const deletedAt = mergedTombs[id];
-        if (deletedAt !== undefined && candidate.updatedAt <= deletedAt) {
-          continue;
-        }
-        mergedConvs.push(candidate);
-      }
-      const preReconcileUpdatedAt = new Map(mergedConvs.map((c) => [c.id, c.updatedAt]));
-      const reconciled = reconcileDuplicateGeminiConversations(mergedConvs);
-      if (reconciled.changed) {
-        const reconciledAt = Date.now();
-        for (const removedId of reconciled.removedConversationIds) {
-          const removedUpdatedAt = preReconcileUpdatedAt.get(removedId) ?? 0;
-          mergedTombs[removedId] = Math.max(
-            mergedTombs[removedId] ?? 0,
-            reconciledAt,
-            removedUpdatedAt + 1
-          );
-        }
-        mergedConvs = reconciled.conversations;
-      }
-      mergedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
-      finalConversations = mergedConvs;
-      finalTombstones = mergedTombs;
+      const merged = mergeConcurrentLocalChanges(
+        result.conversations,
+        result.tombstones,
+        latestConvs,
+        latestTombs
+      );
+      finalConversations = merged.conversations;
+      finalTombstones = merged.tombstones;
       queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
     }
 
@@ -861,6 +891,484 @@ function scheduleAutoDriveSync(): void {
   }, AUTO_SYNC_DEBOUNCE_MS);
 }
 
+// ============================================================================
+// Cloudflare Worker Cloud Sync Orchestration (MV3 Background Service Worker)
+// ============================================================================
+
+const DEFAULT_CLOUD_SYNC_CONFIG: CloudSyncConfig = {
+  apiBaseUrl: '',
+  enabled: false,
+};
+
+let cloudSyncInFlight: Promise<BackgroundCloudSyncResponse> | null = null;
+let cloudSyncQueued = false;
+let cloudAutoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let cloudDisconnectGeneration = 0;
+
+function formatCloudSyncError(err: unknown): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return 'Cloud Sync fehlgeschlagen.';
+}
+
+async function loadCloudSyncConfig(): Promise<CloudSyncConfig> {
+  const stored = await storageGet<Partial<CloudSyncConfig>>(
+    CHROME_STORAGE_KEYS.CLOUD_SYNC_CONFIG
+  );
+  const apiBaseUrl =
+    typeof stored?.apiBaseUrl === 'string' ? normalizeApiBaseUrl(stored.apiBaseUrl) : '';
+  const apiToken =
+    typeof stored?.apiToken === 'string' && stored.apiToken.trim()
+      ? stored.apiToken.trim()
+      : undefined;
+  const enabled = Boolean(stored?.enabled && apiBaseUrl);
+  return {
+    apiBaseUrl,
+    ...(apiToken ? { apiToken } : {}),
+    enabled,
+  };
+}
+
+async function saveCloudSyncConfigStorage(config: CloudSyncConfig): Promise<void> {
+  await storageSet(CHROME_STORAGE_KEYS.CLOUD_SYNC_CONFIG, config);
+}
+
+async function loadCloudSyncState(config?: CloudSyncConfig): Promise<CloudSyncState> {
+  const resolvedConfig = config ?? (await loadCloudSyncConfig());
+  const stored = await storageGet<Partial<CloudSyncState>>(
+    CHROME_STORAGE_KEYS.CLOUD_SYNC_STATE
+  );
+  const merged: CloudSyncState = {
+    ...DEFAULT_CLOUD_SYNC_STATE,
+    ...(stored && typeof stored === 'object' ? stored : {}),
+    apiBaseUrl:
+      typeof stored?.apiBaseUrl === 'string' && stored.apiBaseUrl
+        ? normalizeApiBaseUrl(stored.apiBaseUrl)
+        : resolvedConfig.apiBaseUrl,
+  };
+  if (merged.status === 'syncing' && !cloudSyncInFlight) {
+    merged.status = resolvedConfig.enabled ? 'idle' : 'disconnected';
+  }
+  if (!resolvedConfig.enabled && merged.status === 'idle') {
+    merged.status = 'disconnected';
+  }
+  return merged;
+}
+
+async function saveCloudSyncState(state: CloudSyncState): Promise<void> {
+  await storageSet(CHROME_STORAGE_KEYS.CLOUD_SYNC_STATE, state);
+}
+
+async function offloadConversationsForCloud(
+  config: CloudSyncConfig,
+  conversations: Conversation[]
+): Promise<Conversation[]> {
+  const offloaded: Conversation[] = [];
+  for (const conversation of conversations) {
+    try {
+      const nextConversation = await offloadConversationAttachments({ config, conversation });
+      offloaded.push(nextConversation);
+    } catch {
+      offloaded.push(conversation);
+    }
+  }
+  return offloaded;
+}
+
+async function executeCloudSyncInternal(): Promise<BackgroundCloudSyncResponse> {
+  const myGeneration = cloudDisconnectGeneration;
+  const config = await loadCloudSyncConfig();
+  const prevState = await loadCloudSyncState(config);
+
+  if (!config.enabled) {
+    return {
+      ok: false,
+      config,
+      state: prevState,
+      error: 'Cloud Sync ist nicht verbunden.',
+    };
+  }
+
+  const syncingState: CloudSyncState = {
+    ...prevState,
+    status: 'syncing',
+    apiBaseUrl: config.apiBaseUrl,
+    lastError: undefined,
+  };
+  await saveCloudSyncState(syncingState);
+
+  try {
+    const [convsRes, tombsRes] = await Promise.all([
+      storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+      storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+    ]);
+    if (!convsRes.ok || !tombsRes.ok) {
+      throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
+    }
+    const localConversations = Array.isArray(convsRes.value) ? convsRes.value : [];
+    const localTombstones = normalizeTombstones(tombsRes.value);
+    const initialFingerprint = buildDataFingerprint(localConversations, localTombstones);
+
+    const preparedConversations = await offloadConversationsForCloud(config, localConversations);
+    const result = await syncWithCloud({
+      config,
+      localConversations: preparedConversations,
+      localTombstones,
+    });
+
+    if (cloudDisconnectGeneration !== myGeneration) {
+      const currentConfig = await loadCloudSyncConfig();
+      const currentState = await loadCloudSyncState(currentConfig);
+      return {
+        ok: false,
+        config: currentConfig,
+        state: currentState,
+        error: 'Verbindung wurde getrennt.',
+      };
+    }
+
+    const [latestConvsRes, latestTombsRes] = await Promise.all([
+      storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+      storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+    ]);
+    if (!latestConvsRes.ok || !latestTombsRes.ok) {
+      throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
+    }
+    const latestConvs = Array.isArray(latestConvsRes.value) ? latestConvsRes.value : [];
+    const latestTombs = normalizeTombstones(latestTombsRes.value);
+
+    const beforeFingerprint = buildDataFingerprint(latestConvs, latestTombs);
+    let finalConversations = result.conversations;
+    let finalTombstones = result.tombstones;
+
+    if (beforeFingerprint !== initialFingerprint) {
+      const merged = mergeConcurrentLocalChanges(
+        result.conversations,
+        result.tombstones,
+        latestConvs,
+        latestTombs
+      );
+      finalConversations = merged.conversations;
+      finalTombstones = merged.tombstones;
+      cloudSyncQueued = true;
+    }
+
+    const afterFingerprint = buildDataFingerprint(finalConversations, finalTombstones);
+    const localDataChanged =
+      beforeFingerprint !== afterFingerprint ||
+      result.stats.downloaded > 0 ||
+      result.stats.deleted > 0;
+
+    if (localDataChanged) {
+      isApplyingRemoteWrite = true;
+      lastAppliedFingerprint = afterFingerprint;
+      suppressStorageEventsUntil = Date.now() + STORAGE_ECHO_SUPPRESS_MS;
+      try {
+        await Promise.all([
+          storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, finalConversations),
+          storageSet(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES, finalTombstones),
+        ]);
+      } finally {
+        isApplyingRemoteWrite = false;
+      }
+    }
+
+    const summary: CloudSyncSummary = result.stats;
+    const nextState: CloudSyncState = {
+      ...prevState,
+      status: 'idle',
+      apiBaseUrl: config.apiBaseUrl,
+      lastSyncedAt: result.syncedAt,
+      lastError: undefined,
+      pendingChanges: cloudSyncQueued,
+    };
+    await saveCloudSyncState(nextState);
+
+    return {
+      ok: true,
+      config,
+      state: nextState,
+      summary,
+    };
+  } catch (err) {
+    if (cloudDisconnectGeneration !== myGeneration) {
+      const currentConfig = await loadCloudSyncConfig();
+      const currentState = await loadCloudSyncState(currentConfig);
+      return {
+        ok: false,
+        config: currentConfig,
+        state: currentState,
+        error: 'Verbindung wurde getrennt.',
+      };
+    }
+
+    const errorMessage = formatCloudSyncError(err);
+    const errorState: CloudSyncState = {
+      ...prevState,
+      status: 'error',
+      apiBaseUrl: config.apiBaseUrl,
+      lastError: errorMessage,
+    };
+    await saveCloudSyncState(errorState);
+
+    return {
+      ok: false,
+      config,
+      state: errorState,
+      error: errorMessage,
+    };
+  }
+}
+
+function runCloudSync(): Promise<BackgroundCloudSyncResponse> {
+  if (cloudSyncInFlight) {
+    cloudSyncQueued = true;
+    return cloudSyncInFlight;
+  }
+
+  const myGeneration = cloudDisconnectGeneration;
+  const promise = executeCloudSyncInternal().finally(() => {
+    cloudSyncInFlight = null;
+    const shouldFollowUp = cloudSyncQueued && cloudDisconnectGeneration === myGeneration;
+    cloudSyncQueued = false;
+    if (shouldFollowUp) {
+      void runCloudSync();
+    }
+  });
+
+  cloudSyncInFlight = promise;
+  return promise;
+}
+
+async function handleCloudSyncSaveConfig(
+  rawConfig: CloudSyncConfig
+): Promise<BackgroundCloudSyncResponse> {
+  const prevConfig = await loadCloudSyncConfig();
+  const prevState = await loadCloudSyncState(prevConfig);
+
+  const apiBaseUrl = normalizeApiBaseUrl(
+    typeof rawConfig?.apiBaseUrl === 'string' ? rawConfig.apiBaseUrl : ''
+  );
+  const apiToken =
+    typeof rawConfig?.apiToken === 'string' && rawConfig.apiToken.trim()
+      ? rawConfig.apiToken.trim()
+      : undefined;
+
+  if (!apiBaseUrl) {
+    const errorMessage = 'Bitte eine gültige Worker-URL eingeben.';
+    const errorState: CloudSyncState = {
+      ...prevState,
+      status: prevConfig.enabled ? 'error' : 'disconnected',
+      apiBaseUrl: prevConfig.apiBaseUrl,
+      lastError: errorMessage,
+    };
+    await saveCloudSyncState(errorState);
+    return {
+      ok: false,
+      config: prevConfig,
+      state: errorState,
+      error: errorMessage,
+    };
+  }
+
+  const normalizedConfig: CloudSyncConfig = {
+    apiBaseUrl,
+    ...(apiToken ? { apiToken } : {}),
+    enabled: true,
+  };
+
+  try {
+    const health = await checkCloudHealth(normalizedConfig);
+    if (!health.ok || !health.authenticated) {
+      throw new Error(
+        !health.ok
+          ? 'Cloud-Worker ist nicht erreichbar.'
+          : 'Cloud-Authentifizierung fehlgeschlagen.'
+      );
+    }
+
+    if (cloudAutoSyncTimer !== null) {
+      clearTimeout(cloudAutoSyncTimer);
+      cloudAutoSyncTimer = null;
+    }
+    cloudSyncQueued = false;
+
+    const connectedState: CloudSyncState = {
+      status: 'idle',
+      apiBaseUrl: normalizedConfig.apiBaseUrl,
+      authMethod: health.authMethod,
+      userEmail: health.userEmail,
+      lastSyncedAt: prevState.lastSyncedAt,
+      migratedAt: prevState.migratedAt,
+      lastError: undefined,
+      pendingChanges: false,
+    };
+    await saveCloudSyncConfigStorage(normalizedConfig);
+    await saveCloudSyncState(connectedState);
+
+    return await runCloudSync();
+  } catch (err) {
+    const errorMessage = formatCloudSyncError(err);
+    const errorState: CloudSyncState = {
+      ...prevState,
+      status: prevConfig.enabled ? 'error' : 'disconnected',
+      apiBaseUrl: normalizedConfig.apiBaseUrl,
+      lastError: errorMessage,
+    };
+    await saveCloudSyncState(errorState);
+    return {
+      ok: false,
+      config: prevConfig,
+      state: errorState,
+      error: errorMessage,
+    };
+  }
+}
+
+async function handleCloudSyncDisconnect(): Promise<BackgroundCloudSyncResponse> {
+  cloudDisconnectGeneration += 1;
+  if (cloudAutoSyncTimer !== null) {
+    clearTimeout(cloudAutoSyncTimer);
+    cloudAutoSyncTimer = null;
+  }
+  cloudSyncQueued = false;
+
+  const prevConfig = await loadCloudSyncConfig();
+  const nextConfig: CloudSyncConfig = {
+    ...prevConfig,
+    enabled: false,
+  };
+  await saveCloudSyncConfigStorage(nextConfig);
+
+  const disconnectedState: CloudSyncState = {
+    status: 'disconnected',
+    apiBaseUrl: nextConfig.apiBaseUrl,
+  };
+  await saveCloudSyncState(disconnectedState);
+
+  return {
+    ok: true,
+    config: nextConfig,
+    state: disconnectedState,
+  };
+}
+
+async function handleCloudSyncMigrate(): Promise<BackgroundCloudSyncResponse> {
+  const myGeneration = cloudDisconnectGeneration;
+  const config = await loadCloudSyncConfig();
+  const prevState = await loadCloudSyncState(config);
+
+  if (!config.enabled) {
+    return {
+      ok: false,
+      config,
+      state: prevState,
+      result: null,
+      error: 'Cloud Sync ist nicht verbunden.',
+    };
+  }
+
+  const syncingState: CloudSyncState = {
+    ...prevState,
+    status: 'syncing',
+    apiBaseUrl: config.apiBaseUrl,
+    lastError: undefined,
+  };
+  await saveCloudSyncState(syncingState);
+
+  try {
+    const [convsRes, tombsRes] = await Promise.all([
+      storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
+      storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
+    ]);
+    if (!convsRes.ok || !tombsRes.ok) {
+      throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
+    }
+    const localConversations = Array.isArray(convsRes.value) ? convsRes.value : [];
+    const localTombstones = normalizeTombstones(tombsRes.value);
+
+    const preparedConversations = await offloadConversationsForCloud(config, localConversations);
+    const importResult: CloudImportResult = await importToCloud({
+      config,
+      conversations: preparedConversations,
+      tombstones: localTombstones,
+    });
+
+    if (cloudDisconnectGeneration !== myGeneration) {
+      const currentConfig = await loadCloudSyncConfig();
+      const currentState = await loadCloudSyncState(currentConfig);
+      return {
+        ok: false,
+        config: currentConfig,
+        state: currentState,
+        result: null,
+        error: 'Verbindung wurde getrennt.',
+      };
+    }
+
+    const nextState: CloudSyncState = {
+      ...prevState,
+      status: 'idle',
+      apiBaseUrl: config.apiBaseUrl,
+      migratedAt: importResult.syncedAt,
+      lastSyncedAt: importResult.syncedAt,
+      lastError: undefined,
+      pendingChanges: false,
+    };
+    await saveCloudSyncState(nextState);
+
+    return {
+      ok: true,
+      config,
+      state: nextState,
+      result: importResult,
+    };
+  } catch (err) {
+    if (cloudDisconnectGeneration !== myGeneration) {
+      const currentConfig = await loadCloudSyncConfig();
+      const currentState = await loadCloudSyncState(currentConfig);
+      return {
+        ok: false,
+        config: currentConfig,
+        state: currentState,
+        result: null,
+        error: 'Verbindung wurde getrennt.',
+      };
+    }
+
+    const errorMessage = formatCloudSyncError(err);
+    const errorState: CloudSyncState = {
+      ...prevState,
+      status: 'error',
+      apiBaseUrl: config.apiBaseUrl,
+      lastError: errorMessage,
+    };
+    await saveCloudSyncState(errorState);
+
+    return {
+      ok: false,
+      config,
+      state: errorState,
+      result: null,
+      error: errorMessage,
+    };
+  }
+}
+
+function scheduleAutoCloudSync(): void {
+  if (cloudAutoSyncTimer !== null) {
+    clearTimeout(cloudAutoSyncTimer);
+  }
+  cloudAutoSyncTimer = setTimeout(() => {
+    cloudAutoSyncTimer = null;
+    void loadCloudSyncConfig().then((config) => {
+      if (!config.enabled) return;
+      void runCloudSync();
+    });
+  }, AUTO_SYNC_DEBOUNCE_MS);
+}
+
 // Automatically debounce-sync local conversation/tombstone edits when connected,
 // while suppressing echoes from our own remote-merge writes.
 chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
@@ -871,15 +1379,22 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
 
   if (isApplyingRemoteWrite) return;
 
-  // If a sync is already in flight, queue a follow-up instead of racing on saveSyncState
+  // If a sync is already in flight, queue a follow-up instead of racing on state writes
   if (syncInFlight) {
     queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
-    return;
+  }
+  if (cloudSyncInFlight) {
+    cloudSyncQueued = true;
   }
 
   void (async () => {
-    const state = await loadSyncState();
-    if (state.status === 'disconnected') return;
+    const [driveState, cloudConfig] = await Promise.all([
+      loadSyncState(),
+      loadCloudSyncConfig(),
+    ]);
+    const driveConnected = driveState.status !== 'disconnected';
+    const cloudConnected = cloudConfig.enabled;
+    if (!driveConnected && !cloudConnected) return;
 
     if (Date.now() < suppressStorageEventsUntil && lastAppliedFingerprint) {
       const [rawConvs, rawTombs] = await Promise.all([
@@ -895,29 +1410,44 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
       }
     }
 
-    // Re-check after awaits so we never clobber DRIVE_SYNC_STATE written by a concurrent sync
+    // Re-check after awaits so we never clobber sync state written by a concurrent sync
     if (isApplyingRemoteWrite) return;
-    if (syncInFlight) {
-      queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
-      return;
+
+    if (driveConnected) {
+      if (syncInFlight) {
+        queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
+      } else {
+        const freshState = await loadSyncState();
+        if (freshState.status !== 'disconnected' && !syncInFlight) {
+          if (!freshState.pendingChanges) {
+            const pendingState: DriveSyncState = { ...freshState, pendingChanges: true };
+            await saveSyncState(pendingState);
+            broadcastDriveSyncUpdate({ state: pendingState });
+          }
+
+          // Do not loop failing non-interactive auto-syncs when auth requires user interaction;
+          // keep pendingChanges: true so the next manual sync or reconnect flushes local edits.
+          if (!(freshState.status === 'error' && isAuthInteractionError(freshState.lastError))) {
+            scheduleAutoDriveSync();
+          }
+        }
+      }
     }
 
-    const freshState = await loadSyncState();
-    if (freshState.status === 'disconnected' || syncInFlight) return;
-
-    if (!freshState.pendingChanges) {
-      const pendingState: DriveSyncState = { ...freshState, pendingChanges: true };
-      await saveSyncState(pendingState);
-      broadcastDriveSyncUpdate({ state: pendingState });
+    if (cloudConnected) {
+      if (cloudSyncInFlight) {
+        cloudSyncQueued = true;
+      } else {
+        const freshCloudConfig = await loadCloudSyncConfig();
+        if (freshCloudConfig.enabled && !cloudSyncInFlight) {
+          const freshCloudState = await loadCloudSyncState(freshCloudConfig);
+          if (!freshCloudState.pendingChanges) {
+            await saveCloudSyncState({ ...freshCloudState, pendingChanges: true });
+          }
+          scheduleAutoCloudSync();
+        }
+      }
     }
-
-    // Do not loop failing non-interactive auto-syncs when auth requires user interaction;
-    // keep pendingChanges: true so the next manual sync or reconnect flushes local edits.
-    if (freshState.status === 'error' && isAuthInteractionError(freshState.lastError)) {
-      return;
-    }
-
-    scheduleAutoDriveSync();
   })();
 });
 
@@ -1195,6 +1725,7 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
         | Partial<BackgroundRequestScfCaptureMessage>
         | BackgroundScfHtmlCapturedMessage
         | BackgroundDriveSyncRequest
+        | BackgroundCloudSyncRequest
       )
     | null;
 
@@ -1314,6 +1845,101 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
           state: { status: 'error', lastError: formatSyncError(err) },
           error: formatSyncError(err),
         } satisfies BackgroundDriveSyncResponse)
+      );
+    return true;
+  }
+
+  if (msg.type === 'CLOUD_SYNC_GET_STATUS') {
+    void (async () => {
+      const config = await loadCloudSyncConfig();
+      const state = await loadCloudSyncState(config);
+      return { ok: true, config, state } satisfies BackgroundCloudSyncResponse;
+    })()
+      .then((res) => safeRespond(res))
+      .catch((err) =>
+        safeRespond({
+          ok: false,
+          config: DEFAULT_CLOUD_SYNC_CONFIG,
+          state: {
+            ...DEFAULT_CLOUD_SYNC_STATE,
+            status: 'error',
+            lastError: formatCloudSyncError(err),
+          },
+          error: formatCloudSyncError(err),
+        } satisfies BackgroundCloudSyncResponse)
+      );
+    return true;
+  }
+
+  if (msg.type === 'CLOUD_SYNC_SAVE_CONFIG') {
+    void handleCloudSyncSaveConfig(msg.config)
+      .then((res) => safeRespond(res))
+      .catch((err) =>
+        safeRespond({
+          ok: false,
+          config: DEFAULT_CLOUD_SYNC_CONFIG,
+          state: {
+            ...DEFAULT_CLOUD_SYNC_STATE,
+            status: 'error',
+            lastError: formatCloudSyncError(err),
+          },
+          error: formatCloudSyncError(err),
+        } satisfies BackgroundCloudSyncResponse)
+      );
+    return true;
+  }
+
+  if (msg.type === 'CLOUD_SYNC_DISCONNECT') {
+    void handleCloudSyncDisconnect()
+      .then((res) => safeRespond(res))
+      .catch((err) =>
+        safeRespond({
+          ok: false,
+          config: DEFAULT_CLOUD_SYNC_CONFIG,
+          state: {
+            ...DEFAULT_CLOUD_SYNC_STATE,
+            status: 'error',
+            lastError: formatCloudSyncError(err),
+          },
+          error: formatCloudSyncError(err),
+        } satisfies BackgroundCloudSyncResponse)
+      );
+    return true;
+  }
+
+  if (msg.type === 'CLOUD_SYNC_NOW') {
+    void runCloudSync()
+      .then((res) => safeRespond(res))
+      .catch((err) =>
+        safeRespond({
+          ok: false,
+          config: DEFAULT_CLOUD_SYNC_CONFIG,
+          state: {
+            ...DEFAULT_CLOUD_SYNC_STATE,
+            status: 'error',
+            lastError: formatCloudSyncError(err),
+          },
+          error: formatCloudSyncError(err),
+        } satisfies BackgroundCloudSyncResponse)
+      );
+    return true;
+  }
+
+  if (msg.type === 'CLOUD_SYNC_MIGRATE') {
+    void handleCloudSyncMigrate()
+      .then((res) => safeRespond(res))
+      .catch((err) =>
+        safeRespond({
+          ok: false,
+          config: DEFAULT_CLOUD_SYNC_CONFIG,
+          state: {
+            ...DEFAULT_CLOUD_SYNC_STATE,
+            status: 'error',
+            lastError: formatCloudSyncError(err),
+          },
+          result: null,
+          error: formatCloudSyncError(err),
+        } satisfies BackgroundCloudSyncResponse)
       );
     return true;
   }

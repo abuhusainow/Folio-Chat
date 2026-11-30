@@ -11,7 +11,12 @@
     "preview": "vite preview",
     "clean": "node -e \"import('fs').then(fs => { fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('server.js', { force: true }); })\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test \"src/utils/*.test.ts\" \"src/hooks/*.test.ts\""
+    "test": "tsx --test \"src/utils/*.test.ts\" \"src/hooks/*.test.ts\" \"worker/*.test.ts\"",
+    "build:cf": "CLOUDFLARE_BUILD=true vite build",
+    "dev:cf": "CLOUDFLARE_BUILD=true vite",
+    "deploy:cf": "npm run build:cf && npx wrangler deploy",
+    "db:migrate:local": "npx wrangler d1 migrations apply folio-chat-db --local",
+    "db:migrate:remote": "npx wrangler d1 migrations apply folio-chat-db --remote"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -32,11 +37,13 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.70.2",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "cf": "^0.15.0",
     "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",

@@ -61,11 +61,14 @@ import {
 import {
   connectGoogleDriveSync,
   deleteGeminiChatsInBackground,
+  disconnectCloudSync,
   disconnectGoogleDriveSync,
   editGeminiPromptNative,
+  getCloudSyncStatus,
   getExtensionRedirectUrl,
   getGoogleDriveSyncStatus,
   isExtensionMode,
+  migrateLocalToCloud,
   notifyFolioReady,
   openGeminiChatInNativeUI,
   pinGeminiChatNative,
@@ -75,6 +78,7 @@ import {
   requestGeminiSync,
   requestGeminiToolsDiscovery,
   requestGeminiUiState,
+  saveCloudSyncConfig,
   selectGeminiModelNative,
   selectGeminiThinkingLevelNative,
   sendGeminiFeedbackNative,
@@ -86,6 +90,7 @@ import {
   toggleGeminiDictationBridge,
   toggleGeminiToolNative,
   toggleGeminiTtsNative,
+  triggerCloudSync,
   triggerGeminiResponseActionNative,
   triggerGoogleDriveSync,
 } from './extension/bridge';
@@ -98,6 +103,13 @@ import {
 } from './extension/chromeApi';
 import { mergeConversations } from './utils/driveSync';
 import {
+  checkCloudHealth,
+  importToCloud,
+  normalizeApiBaseUrl,
+  syncWithCloud,
+} from './utils/cloudSync';
+import { offloadConversationAttachments } from './utils/cloudMedia';
+import {
   CHROME_STORAGE_KEYS,
   type GeminiResponseAction,
   type GeminiUiState,
@@ -105,11 +117,16 @@ import {
   type ScrapedGeminiChat,
 } from './extension/types';
 import {
+  DEFAULT_CLOUD_SYNC_STATE,
   DEFAULT_DRIVE_SYNC_STATE,
+  type CloudImportResult,
+  type CloudSyncConfig,
+  type CloudSyncState,
   type ConversationTombstones,
   type DriveSyncState,
 } from './types/sync';
 import { Sidebar } from './components/Sidebar';
+import { CloudSyncPanel } from './components/CloudSyncPanel';
 import { DriveSyncPanel } from './components/DriveSyncPanel';
 import { ShortcutsMenu } from './components/ShortcutsMenu';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
@@ -146,6 +163,92 @@ const THEME_STORAGE_KEY = 'folio_chat_theme_v1';
 const GRAPH_BG_COLOR_KEY = 'folio_graph_bg_color_v1';
 const SIDEBAR_COLLAPSED_KEY = 'folio_chat_sidebar_collapsed_v1';
 const SPLIT_RATIO_KEY = 'folio_chat_split_ratio_v1';
+const CLOUD_SYNC_CONFIG_KEY = 'folio_cloud_sync_config_v1';
+const CLOUD_SYNC_STATE_KEY = 'folio_cloud_sync_state_v1';
+const DEFAULT_CLOUD_SYNC_CONFIG: CloudSyncConfig = { apiBaseUrl: '', enabled: false };
+
+function sanitizeCloudSyncConfig(raw: unknown): CloudSyncConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return DEFAULT_CLOUD_SYNC_CONFIG;
+  }
+  const obj = raw as Partial<CloudSyncConfig>;
+  const apiBaseUrl = typeof obj.apiBaseUrl === 'string' ? normalizeApiBaseUrl(obj.apiBaseUrl) : '';
+  const apiToken = typeof obj.apiToken === 'string' && obj.apiToken.trim() ? obj.apiToken.trim() : undefined;
+  return {
+    apiBaseUrl,
+    ...(apiToken !== undefined ? { apiToken } : {}),
+    enabled: Boolean(obj.enabled),
+  };
+}
+
+function sanitizeCloudSyncState(
+  raw: unknown,
+  config: CloudSyncConfig,
+  recoverSyncing = false
+): CloudSyncState {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return DEFAULT_CLOUD_SYNC_STATE;
+  }
+  const obj = raw as Partial<CloudSyncState>;
+  const rawStatus =
+    obj.status === 'disconnected' ||
+    obj.status === 'idle' ||
+    obj.status === 'syncing' ||
+    obj.status === 'error'
+      ? obj.status
+      : 'disconnected';
+  const status =
+    recoverSyncing && rawStatus === 'syncing'
+      ? config.enabled
+        ? 'idle'
+        : 'disconnected'
+      : rawStatus;
+  const apiBaseUrl =
+    typeof obj.apiBaseUrl === 'string' ? normalizeApiBaseUrl(obj.apiBaseUrl) : config.apiBaseUrl;
+  const authMethod =
+    obj.authMethod === 'access' || obj.authMethod === 'bearer' || obj.authMethod === 'dev'
+      ? obj.authMethod
+      : undefined;
+
+  return {
+    status,
+    apiBaseUrl,
+    ...(authMethod !== undefined ? { authMethod } : {}),
+    ...(typeof obj.userEmail === 'string' && obj.userEmail ? { userEmail: obj.userEmail } : {}),
+    ...(typeof obj.lastSyncedAt === 'number' && Number.isFinite(obj.lastSyncedAt)
+      ? { lastSyncedAt: obj.lastSyncedAt }
+      : {}),
+    ...(typeof obj.lastError === 'string' && obj.lastError ? { lastError: obj.lastError } : {}),
+    ...(typeof obj.pendingChanges === 'boolean' ? { pendingChanges: obj.pendingChanges } : {}),
+    ...(typeof obj.migratedAt === 'number' && Number.isFinite(obj.migratedAt)
+      ? { migratedAt: obj.migratedAt }
+      : {}),
+  };
+}
+
+function loadInitialCloudSyncConfig(): CloudSyncConfig {
+  try {
+    const raw = window.localStorage.getItem(CLOUD_SYNC_CONFIG_KEY);
+    if (raw) {
+      return sanitizeCloudSyncConfig(JSON.parse(raw) as unknown);
+    }
+  } catch {
+    // Ignore malformed localStorage
+  }
+  return DEFAULT_CLOUD_SYNC_CONFIG;
+}
+
+function loadInitialCloudSyncState(config: CloudSyncConfig): CloudSyncState {
+  try {
+    const raw = window.localStorage.getItem(CLOUD_SYNC_STATE_KEY);
+    if (raw) {
+      return sanitizeCloudSyncState(JSON.parse(raw) as unknown, config, true);
+    }
+  } catch {
+    // Ignore malformed localStorage
+  }
+  return DEFAULT_CLOUD_SYNC_STATE;
+}
 
 function sanitizeHexColor(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -511,9 +614,27 @@ export default function App() {
   const driveSyncStateRef = useRef<DriveSyncState>(driveSyncState);
   driveSyncStateRef.current = driveSyncState;
 
+  const [cloudSyncConfig, setCloudSyncConfig] = useState<CloudSyncConfig>(() =>
+    extensionMode ? DEFAULT_CLOUD_SYNC_CONFIG : loadInitialCloudSyncConfig()
+  );
+  const cloudSyncConfigRef = useRef<CloudSyncConfig>(cloudSyncConfig);
+  cloudSyncConfigRef.current = cloudSyncConfig;
+
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>(() =>
+    extensionMode ? DEFAULT_CLOUD_SYNC_STATE : loadInitialCloudSyncState(cloudSyncConfig)
+  );
+  const cloudSyncStateRef = useRef<CloudSyncState>(cloudSyncState);
+  cloudSyncStateRef.current = cloudSyncState;
+
   const skipNextConvStorageWriteRef = useRef<boolean>(false);
   const skipNextTombstoneStorageWriteRef = useRef<boolean>(false);
   const lastVisibilitySyncRef = useRef<number>(0);
+
+  const cloudSyncInFlightRef = useRef<Promise<void> | null>(null);
+  const cloudAutoSyncTimerRef = useRef<number | null>(null);
+  const lastCloudVisibilitySyncRef = useRef<number>(0);
+  const skipNextCloudAutoSyncRef = useRef<boolean>(false);
+  const hasMountedWebCloudDebounceRef = useRef<boolean>(false);
 
   // Centralized confirmation modal & 10s Undo buffer for ALL destructive deletions
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
@@ -548,6 +669,9 @@ export default function App() {
       }
       if (newestQueuedTimerRef.current !== null) {
         window.clearTimeout(newestQueuedTimerRef.current);
+      }
+      if (cloudAutoSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudAutoSyncTimerRef.current);
       }
       splitResizeCleanupRef.current?.();
       webSpeechRecRef.current?.stop();
@@ -980,6 +1104,550 @@ export default function App() {
       setDriveSyncState(resp.state);
     }
   }, []);
+
+  const persistWebCloudConfig = useCallback(
+    (nextConfig: CloudSyncConfig) => {
+      cloudSyncConfigRef.current = nextConfig;
+      setCloudSyncConfig(nextConfig);
+      if (!extensionMode) {
+        try {
+          window.localStorage.setItem(CLOUD_SYNC_CONFIG_KEY, JSON.stringify(nextConfig));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+    },
+    [extensionMode]
+  );
+
+  const persistWebCloudState = useCallback(
+    (nextState: CloudSyncState) => {
+      cloudSyncStateRef.current = nextState;
+      setCloudSyncState(nextState);
+      if (!extensionMode) {
+        try {
+          window.localStorage.setItem(CLOUD_SYNC_STATE_KEY, JSON.stringify(nextState));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+    },
+    [extensionMode]
+  );
+
+  const offloadConversationsMedia = useCallback(
+    async (config: CloudSyncConfig, list: Conversation[]): Promise<Conversation[]> => {
+      return Promise.all(
+        list.map(async (conversation) => {
+          try {
+            return await offloadConversationAttachments({ config, conversation });
+          } catch {
+            // Fall back to original conversation if a single attachment offload fails
+            return conversation;
+          }
+        })
+      );
+    },
+    []
+  );
+
+  const applyCloudSyncResult = useCallback(
+    (remoteConvs: Conversation[], remoteTombstones: ConversationTombstones) => {
+      if (isStreamingRef.current || activeStreamTargetRef.current) {
+        return;
+      }
+
+      const cleanedTombstones = sanitizeTombstones(remoteTombstones);
+      let effectiveTombstones: ConversationTombstones = { ...tombstonesRef.current };
+      for (const [id, ts] of Object.entries(cleanedTombstones)) {
+        if (!effectiveTombstones[id] || ts > effectiveTombstones[id]) {
+          effectiveTombstones[id] = ts;
+        }
+      }
+
+      const sanitizedRemote = sanitizeConversations(remoteConvs) ?? [];
+      const localById = new Map(conversationsRef.current.map((c) => [c.id, c]));
+      const remoteById = new Map(sanitizedRemote.map((c) => [c.id, c]));
+      const allIds = new Set([...remoteById.keys(), ...localById.keys()]);
+      const mergedList: Conversation[] = [];
+
+      for (const id of allIds) {
+        const localConv = localById.get(id);
+        const remoteConv = remoteById.get(id);
+        const candidate =
+          localConv && remoteConv
+            ? mergeConversations(localConv, remoteConv)
+            : (remoteConv ?? localConv)!;
+        const deletedAt = effectiveTombstones[id];
+        if (deletedAt !== undefined && candidate.updatedAt <= deletedAt) {
+          continue;
+        }
+        mergedList.push(candidate);
+      }
+
+      mergedList.sort((a, b) => b.updatedAt - a.updatedAt);
+      let nextConvs: Conversation[] =
+        mergedList.length > 0 ? mergedList : [createEmptyConversation()];
+
+      const preReconcileUpdatedAtById = new Map(nextConvs.map((c) => [c.id, c.updatedAt]));
+      const reconciled = reconcileDuplicateGeminiConversations(nextConvs);
+      if (reconciled.changed) {
+        nextConvs =
+          reconciled.conversations.length > 0
+            ? reconciled.conversations
+            : [createEmptyConversation()];
+        if (reconciled.removedConversationIds.length > 0) {
+          const deletedAt = Date.now();
+          const nextTombs: ConversationTombstones = { ...effectiveTombstones };
+          for (const dupId of reconciled.removedConversationIds) {
+            const removedUpdatedAt = preReconcileUpdatedAtById.get(dupId) ?? 0;
+            const nextTs = Math.max(nextTombs[dupId] ?? 0, deletedAt, removedUpdatedAt + 1);
+            if (nextTs > (nextTombs[dupId] ?? 0)) {
+              nextTombs[dupId] = nextTs;
+            }
+          }
+          effectiveTombstones = nextTombs;
+        }
+      }
+
+      const tombsChanged =
+        JSON.stringify(effectiveTombstones) !== JSON.stringify(tombstonesRef.current);
+      const convsChanged =
+        JSON.stringify(nextConvs) !== JSON.stringify(conversationsRef.current);
+
+      if (tombsChanged || convsChanged) {
+        skipNextCloudAutoSyncRef.current = true;
+      }
+      if (tombsChanged) {
+        tombstonesRef.current = effectiveTombstones;
+        setConversationTombstones(effectiveTombstones);
+      }
+      if (convsChanged) {
+        conversationsRef.current = nextConvs;
+        setConversations(nextConvs);
+        setActiveConversationId((prev) =>
+          nextConvs.some((c) => c.id === prev) ? prev : nextConvs[0].id
+        );
+      }
+    },
+    []
+  );
+
+  const runWebCloudSync = useCallback(
+    async (configOverride?: CloudSyncConfig): Promise<void> => {
+      if (extensionMode) return;
+      if (cloudSyncInFlightRef.current) {
+        return cloudSyncInFlightRef.current;
+      }
+
+      const config = configOverride ?? cloudSyncConfigRef.current;
+      if (!config.enabled) return;
+
+      const task = (async () => {
+        persistWebCloudState({
+          ...cloudSyncStateRef.current,
+          status: 'syncing',
+          apiBaseUrl: config.apiBaseUrl,
+          lastError: undefined,
+        });
+
+        try {
+          const preparedConversations = await offloadConversationsMedia(
+            config,
+            conversationsRef.current
+          );
+          const result = await syncWithCloud({
+            config,
+            localConversations: preparedConversations,
+            localTombstones: tombstonesRef.current,
+          });
+
+          if (!cloudSyncConfigRef.current.enabled) {
+            return;
+          }
+
+          applyCloudSyncResult(result.conversations, result.tombstones);
+          persistWebCloudState({
+            ...cloudSyncStateRef.current,
+            status: 'idle',
+            apiBaseUrl: config.apiBaseUrl,
+            lastSyncedAt: result.syncedAt,
+            lastError: undefined,
+            pendingChanges: false,
+          });
+        } catch (err) {
+          if (!cloudSyncConfigRef.current.enabled) {
+            return;
+          }
+          const message =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Cloud-Synchronisierung fehlgeschlagen.';
+          persistWebCloudState({
+            ...cloudSyncStateRef.current,
+            status: 'error',
+            apiBaseUrl: config.apiBaseUrl,
+            lastError: message,
+          });
+        }
+      })().finally(() => {
+        cloudSyncInFlightRef.current = null;
+      });
+
+      cloudSyncInFlightRef.current = task;
+      return task;
+    },
+    [extensionMode, offloadConversationsMedia, applyCloudSyncResult, persistWebCloudState]
+  );
+
+  // Extension mode: load Cloudflare Sync status, mirror storage updates, and pull on mount/visibility
+  useEffect(() => {
+    if (!extensionMode) return;
+    let cancelled = false;
+
+    void getCloudSyncStatus()
+      .then((resp) => {
+        if (cancelled || !resp) return;
+        if (resp.config) {
+          cloudSyncConfigRef.current = resp.config;
+          setCloudSyncConfig(resp.config);
+        }
+        if (resp.state) {
+          cloudSyncStateRef.current = resp.state;
+          setCloudSyncState(resp.state);
+        }
+        if (resp.config?.enabled && resp.state?.status !== 'disconnected') {
+          return triggerCloudSync()
+            .then((syncResp) => {
+              if (cancelled || !syncResp) return;
+              if (syncResp.config) {
+                cloudSyncConfigRef.current = syncResp.config;
+                setCloudSyncConfig(syncResp.config);
+              }
+              if (syncResp.state) {
+                cloudSyncStateRef.current = syncResp.state;
+                setCloudSyncState(syncResp.state);
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    const chromeApi = getChromeApi();
+    const cloudStorageListener = (
+      changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+      areaName: string
+    ) => {
+      if (cancelled || areaName !== 'local') return;
+      const configChange = changes[CHROME_STORAGE_KEYS.CLOUD_SYNC_CONFIG];
+      if (configChange) {
+        const nextConfig =
+          configChange.newValue !== undefined
+            ? sanitizeCloudSyncConfig(configChange.newValue)
+            : DEFAULT_CLOUD_SYNC_CONFIG;
+        cloudSyncConfigRef.current = nextConfig;
+        setCloudSyncConfig(nextConfig);
+      }
+      const stateChange = changes[CHROME_STORAGE_KEYS.CLOUD_SYNC_STATE];
+      if (stateChange) {
+        const nextState =
+          stateChange.newValue !== undefined
+            ? sanitizeCloudSyncState(stateChange.newValue, cloudSyncConfigRef.current, false)
+            : DEFAULT_CLOUD_SYNC_STATE;
+        cloudSyncStateRef.current = nextState;
+        setCloudSyncState(nextState);
+      }
+    };
+    try {
+      chromeApi?.storage?.onChanged?.addListener(cloudStorageListener);
+    } catch {
+      // Ignore invalidated extension context
+    }
+
+    const handleCloudVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (
+        !cloudSyncConfigRef.current.enabled ||
+        cloudSyncStateRef.current.status === 'disconnected' ||
+        cloudSyncStateRef.current.status === 'syncing'
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastCloudVisibilitySyncRef.current < 15_000) return;
+      lastCloudVisibilitySyncRef.current = now;
+      void triggerCloudSync()
+        .then((syncResp) => {
+          if (cancelled || !syncResp) return;
+          if (syncResp.config) {
+            cloudSyncConfigRef.current = syncResp.config;
+            setCloudSyncConfig(syncResp.config);
+          }
+          if (syncResp.state) {
+            cloudSyncStateRef.current = syncResp.state;
+            setCloudSyncState(syncResp.state);
+          }
+        })
+        .catch(() => {});
+    };
+    document.addEventListener('visibilitychange', handleCloudVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      try {
+        chromeApi?.storage?.onChanged?.removeListener?.(cloudStorageListener);
+      } catch {
+        // Ignore invalidated extension context
+      }
+      document.removeEventListener('visibilitychange', handleCloudVisibilityChange);
+    };
+  }, [extensionMode]);
+
+  // Standalone web mode: 2.5s debounced auto-sync when local conversations or tombstones change
+  useEffect(() => {
+    if (!hasMountedWebCloudDebounceRef.current) {
+      hasMountedWebCloudDebounceRef.current = true;
+      return;
+    }
+
+    if (skipNextCloudAutoSyncRef.current) {
+      skipNextCloudAutoSyncRef.current = false;
+      return;
+    }
+
+    if (
+      extensionMode ||
+      isStreaming ||
+      !cloudSyncConfigRef.current.enabled ||
+      cloudSyncStateRef.current.status === 'disconnected'
+    ) {
+      return;
+    }
+
+    if (cloudAutoSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudAutoSyncTimerRef.current);
+    }
+
+    cloudAutoSyncTimerRef.current = window.setTimeout(() => {
+      cloudAutoSyncTimerRef.current = null;
+      void runWebCloudSync();
+    }, 2500);
+
+    return () => {
+      if (cloudAutoSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudAutoSyncTimerRef.current);
+        cloudAutoSyncTimerRef.current = null;
+      }
+    };
+  }, [conversations, conversationTombstones, isStreaming, extensionMode, runWebCloudSync]);
+
+  // Standalone web mode: initial mount pull & 15s-cooldown tab-visibility sync pull
+  useEffect(() => {
+    if (extensionMode) return;
+
+    if (cloudSyncConfigRef.current.enabled && cloudSyncStateRef.current.status !== 'disconnected') {
+      void runWebCloudSync();
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (
+        !cloudSyncConfigRef.current.enabled ||
+        cloudSyncStateRef.current.status === 'disconnected' ||
+        cloudSyncStateRef.current.status === 'syncing'
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastCloudVisibilitySyncRef.current < 15_000) return;
+      lastCloudVisibilitySyncRef.current = now;
+      void runWebCloudSync();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [extensionMode, runWebCloudSync]);
+
+  const handleSaveCloudConfig = useCallback(
+    async (nextConfig: CloudSyncConfig) => {
+      if (extensionMode) {
+        const resp = await saveCloudSyncConfig(nextConfig);
+        if (resp?.config) {
+          cloudSyncConfigRef.current = resp.config;
+          setCloudSyncConfig(resp.config);
+        }
+        if (resp?.state) {
+          cloudSyncStateRef.current = resp.state;
+          setCloudSyncState(resp.state);
+        }
+        return;
+      }
+
+      const apiBaseUrl = normalizeApiBaseUrl(nextConfig.apiBaseUrl);
+      const apiToken = nextConfig.apiToken?.trim() || undefined;
+      const normalizedConfig: CloudSyncConfig = {
+        apiBaseUrl,
+        ...(apiToken ? { apiToken } : {}),
+        enabled: true,
+      };
+
+      let health;
+      try {
+        health = await checkCloudHealth(normalizedConfig);
+      } catch (err) {
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Verbindung zum Cloud-Worker fehlgeschlagen.';
+        persistWebCloudState({
+          ...cloudSyncStateRef.current,
+          status: 'error',
+          apiBaseUrl,
+          lastError: message,
+        });
+        throw err instanceof Error ? err : new Error(message);
+      }
+
+      if (!health.ok || !health.authenticated) {
+        const message = !health.ok
+          ? 'Cloud-Worker ist nicht erreichbar oder nicht bereit.'
+          : 'Authentifizierung beim Cloud-Worker fehlgeschlagen.';
+        persistWebCloudState({
+          ...cloudSyncStateRef.current,
+          status: 'error',
+          apiBaseUrl,
+          lastError: message,
+        });
+        throw new Error(message);
+      }
+
+      persistWebCloudConfig(normalizedConfig);
+      persistWebCloudState({
+        ...cloudSyncStateRef.current,
+        status: 'idle',
+        apiBaseUrl,
+        authMethod: health.authMethod,
+        userEmail: health.userEmail,
+        lastError: undefined,
+      });
+
+      await runWebCloudSync(normalizedConfig);
+    },
+    [extensionMode, persistWebCloudConfig, persistWebCloudState, runWebCloudSync]
+  );
+
+  const handleDisconnectCloudSync = useCallback(async () => {
+    if (extensionMode) {
+      const resp = await disconnectCloudSync();
+      if (resp?.config) {
+        cloudSyncConfigRef.current = resp.config;
+        setCloudSyncConfig(resp.config);
+      }
+      if (resp?.state) {
+        cloudSyncStateRef.current = resp.state;
+        setCloudSyncState(resp.state);
+      }
+      return;
+    }
+
+    if (cloudAutoSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudAutoSyncTimerRef.current);
+      cloudAutoSyncTimerRef.current = null;
+    }
+    const apiBaseUrl = cloudSyncConfigRef.current.apiBaseUrl;
+    persistWebCloudConfig({
+      apiBaseUrl,
+      enabled: false,
+    });
+    persistWebCloudState({
+      status: 'disconnected',
+      apiBaseUrl,
+    });
+  }, [extensionMode, persistWebCloudConfig, persistWebCloudState]);
+
+  const handleCloudSyncNow = useCallback(async () => {
+    if (extensionMode) {
+      const resp = await triggerCloudSync();
+      if (resp?.config) {
+        cloudSyncConfigRef.current = resp.config;
+        setCloudSyncConfig(resp.config);
+      }
+      if (resp?.state) {
+        cloudSyncStateRef.current = resp.state;
+        setCloudSyncState(resp.state);
+      }
+      return;
+    }
+
+    await runWebCloudSync();
+  }, [extensionMode, runWebCloudSync]);
+
+  const handleMigrateLocalToCloud = useCallback(async (): Promise<CloudImportResult | null> => {
+    if (extensionMode) {
+      const resp = await migrateLocalToCloud();
+      if (resp?.config) {
+        cloudSyncConfigRef.current = resp.config;
+        setCloudSyncConfig(resp.config);
+      }
+      if (resp?.state) {
+        cloudSyncStateRef.current = resp.state;
+        setCloudSyncState(resp.state);
+      }
+      return resp?.result ?? null;
+    }
+
+    const config = cloudSyncConfigRef.current;
+    if (!config.enabled) return null;
+
+    persistWebCloudState({
+      ...cloudSyncStateRef.current,
+      status: 'syncing',
+      apiBaseUrl: config.apiBaseUrl,
+      lastError: undefined,
+    });
+
+    try {
+      const preparedConversations = await offloadConversationsMedia(
+        config,
+        conversationsRef.current
+      );
+      const result = await importToCloud({
+        config,
+        conversations: preparedConversations,
+        tombstones: tombstonesRef.current,
+      });
+
+      if (!cloudSyncConfigRef.current.enabled) {
+        return null;
+      }
+
+      persistWebCloudState({
+        ...cloudSyncStateRef.current,
+        status: 'idle',
+        apiBaseUrl: config.apiBaseUrl,
+        migratedAt: result.syncedAt,
+        lastSyncedAt: result.syncedAt,
+        lastError: undefined,
+        pendingChanges: false,
+      });
+      return result;
+    } catch (err) {
+      if (cloudSyncConfigRef.current.enabled) {
+        const message =
+          err instanceof Error && err.message ? err.message : 'Migration fehlgeschlagen.';
+        persistWebCloudState({
+          ...cloudSyncStateRef.current,
+          status: 'error',
+          apiBaseUrl: config.apiBaseUrl,
+          lastError: message,
+        });
+      }
+      return null;
+    }
+  }, [extensionMode, offloadConversationsMedia, persistWebCloudState]);
 
   const activeConversation = useMemo(() => {
     return (
@@ -3232,16 +3900,30 @@ export default function App() {
         onRenameConversation={handleRenameConversation}
         onTogglePinConversation={handleTogglePinConversation}
         onToggleTheme={() => setIsDark((prev) => !prev)}
+        cloudSyncSlot={
+          <CloudSyncPanel
+            isExtensionMode={extensionMode}
+            syncState={cloudSyncState}
+            config={cloudSyncConfig}
+            localConversationCount={conversations.length}
+            onSaveConfig={handleSaveCloudConfig}
+            onDisconnect={handleDisconnectCloudSync}
+            onSyncNow={handleCloudSyncNow}
+            onMigrateLocal={handleMigrateLocalToCloud}
+          />
+        }
         footerSlot={
           <>
-            <DriveSyncPanel
-              syncState={driveSyncState}
-              isExtensionMode={extensionMode}
-              redirectUrl={extensionRedirectUrl}
-              onConnect={handleConnectDriveSync}
-              onDisconnect={handleDisconnectDriveSync}
-              onSyncNow={handleTriggerDriveSync}
-            />
+            {extensionMode && (
+              <DriveSyncPanel
+                syncState={driveSyncState}
+                isExtensionMode={extensionMode}
+                redirectUrl={extensionRedirectUrl}
+                onConnect={handleConnectDriveSync}
+                onDisconnect={handleDisconnectDriveSync}
+                onSyncNow={handleTriggerDriveSync}
+              />
+            )}
             <ShortcutsMenu
               shortcuts={shortcuts}
               isWindows={isWindows}

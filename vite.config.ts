@@ -1,3 +1,4 @@
+import {cloudflare} from '@cloudflare/vite-plugin';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
@@ -19,11 +20,16 @@ function resolveMatchingKatexCss(): string {
 }
 
 export default defineConfig(() => {
+  const isCloudflareBuild =
+    process.env.CLOUDFLARE_VITE_FORCE_BUILD_OUTPUT === 'true' ||
+    process.env.CLOUDFLARE_BUILD === 'true';
+
   return {
-    base: './',
+    base: isCloudflareBuild ? '/' : './',
     plugins: [
       react(),
       tailwindcss(),
+      ...(isCloudflareBuild ? [cloudflare()] : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
