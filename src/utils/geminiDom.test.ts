@@ -53,7 +53,6 @@ import {
 } from '../components/InteractiveAppCard';
 import { syncScrapedGeminiChat } from './geminiSync';
 import {
-  getManifestOAuthClientId,
   hasChromeStorage,
   storageGet,
   storageRemove,
@@ -1673,7 +1672,6 @@ describe('geminiDom math extraction & sidebar chat matching', () => {
       assert.equal(await storageGet('folio_test_key'), undefined);
       await assert.doesNotReject(async () => storageSet('folio_test_key', { ok: true }));
       await assert.doesNotReject(async () => storageRemove('folio_test_key'));
-      assert.equal(getManifestOAuthClientId(), undefined);
     } finally {
       if (prevChrome === undefined) {
         delete g.chrome;

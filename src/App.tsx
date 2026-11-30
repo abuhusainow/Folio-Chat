@@ -59,14 +59,10 @@ import {
   syncScrapedGeminiChat,
 } from './utils/geminiSync';
 import {
-  connectGoogleDriveSync,
   deleteGeminiChatsInBackground,
   disconnectCloudSync,
-  disconnectGoogleDriveSync,
   editGeminiPromptNative,
   getCloudSyncStatus,
-  getExtensionRedirectUrl,
-  getGoogleDriveSyncStatus,
   isExtensionMode,
   migrateLocalToCloud,
   notifyFolioReady,
@@ -85,14 +81,12 @@ import {
   sendPromptThroughGemini,
   startNewGeminiChatNative,
   stopGeminiGeneration,
-  subscribeToDriveSyncUpdates,
   subscribeToGeminiContent,
   toggleGeminiDictationBridge,
   toggleGeminiToolNative,
   toggleGeminiTtsNative,
   triggerCloudSync,
   triggerGeminiResponseActionNative,
-  triggerGoogleDriveSync,
 } from './extension/bridge';
 import {
   getChromeApi,
@@ -101,7 +95,7 @@ import {
   storageGetChecked,
   storageSet,
 } from './extension/chromeApi';
-import { mergeConversations } from './utils/driveSync';
+import { mergeConversations } from './utils/conversationMerge';
 import {
   checkCloudHealth,
   importToCloud,
@@ -118,16 +112,13 @@ import {
 } from './extension/types';
 import {
   DEFAULT_CLOUD_SYNC_STATE,
-  DEFAULT_DRIVE_SYNC_STATE,
   type CloudImportResult,
   type CloudSyncConfig,
   type CloudSyncState,
   type ConversationTombstones,
-  type DriveSyncState,
 } from './types/sync';
 import { Sidebar } from './components/Sidebar';
 import { CloudSyncPanel } from './components/CloudSyncPanel';
-import { DriveSyncPanel } from './components/DriveSyncPanel';
 import { ShortcutsMenu } from './components/ShortcutsMenu';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { ChatPanel } from './components/ChatPanel';
@@ -578,11 +569,11 @@ export default function App() {
   );
   const hasLoadedExtStorageRef = useRef<boolean>(hasLoadedExtStorage);
   hasLoadedExtStorageRef.current = hasLoadedExtStorage;
-  const [hasCompletedInitialDrivePull, setHasCompletedInitialDrivePull] = useState<boolean>(
+  const [hasCompletedInitialCloudPull, setHasCompletedInitialCloudPull] = useState<boolean>(
     () => !extensionMode
   );
-  const hasCompletedInitialDrivePullRef = useRef<boolean>(hasCompletedInitialDrivePull);
-  hasCompletedInitialDrivePullRef.current = hasCompletedInitialDrivePull;
+  const hasCompletedInitialCloudPullRef = useRef<boolean>(hasCompletedInitialCloudPull);
+  hasCompletedInitialCloudPullRef.current = hasCompletedInitialCloudPull;
   const pendingSyncChatRef = useRef<ScrapedGeminiChat | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -610,10 +601,6 @@ export default function App() {
   const tombstonesRef = useRef<ConversationTombstones>(conversationTombstones);
   tombstonesRef.current = conversationTombstones;
 
-  const [driveSyncState, setDriveSyncState] = useState<DriveSyncState>(DEFAULT_DRIVE_SYNC_STATE);
-  const driveSyncStateRef = useRef<DriveSyncState>(driveSyncState);
-  driveSyncStateRef.current = driveSyncState;
-
   const [cloudSyncConfig, setCloudSyncConfig] = useState<CloudSyncConfig>(() =>
     extensionMode ? DEFAULT_CLOUD_SYNC_CONFIG : loadInitialCloudSyncConfig()
   );
@@ -628,7 +615,6 @@ export default function App() {
 
   const skipNextConvStorageWriteRef = useRef<boolean>(false);
   const skipNextTombstoneStorageWriteRef = useRef<boolean>(false);
-  const lastVisibilitySyncRef = useRef<number>(0);
 
   const cloudSyncInFlightRef = useRef<Promise<void> | null>(null);
   const cloudAutoSyncTimerRef = useRef<number | null>(null);
@@ -695,20 +681,14 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [pendingDeleteConfirm]);
 
-  const extensionRedirectUrl = useMemo(
-    () => (extensionMode ? getExtensionRedirectUrl() : undefined),
-    [extensionMode]
-  );
-
-  // Hydrate conversations, tombstones & Drive sync state from chrome.storage.local when running as Chrome Extension
+  // Hydrate conversations & tombstones from chrome.storage.local when running as Chrome Extension
   useEffect(() => {
     if (!extensionMode || !hasChromeStorage()) return;
     let cancelled = false;
     void Promise.all([
       storageGetChecked<unknown>(CHROME_STORAGE_KEYS.CONVERSATIONS),
       storageGetChecked<unknown>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
-      storageGet<unknown>(CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE),
-    ]).then(([convRead, tombRead, storedDriveState]) => {
+    ]).then(([convRead, tombRead]) => {
       if (cancelled) return;
       // CRITICAL DATA-LOSS GUARD: if chrome.storage.local failed to read (e.g. invalidated context),
       // NEVER mark extension storage as loaded — otherwise subsequent writes would overwrite
@@ -730,8 +710,8 @@ export default function App() {
         modifiedByHydration = true;
       }
 
-      // Apply any early GEMINI_CONTEXT_SYNC only if initial Drive pull has already completed
-      if (pendingSyncChatRef.current && hasCompletedInitialDrivePullRef.current) {
+      // Apply any early GEMINI_CONTEXT_SYNC only if initial Cloud Sync pull has already completed
+      if (pendingSyncChatRef.current && hasCompletedInitialCloudPullRef.current) {
         const synced = syncScrapedGeminiChat(baseConvs, pendingSyncChatRef.current);
         pendingSyncChatRef.current = null;
         if (synced.status === 'matched' || synced.status === 'imported') {
@@ -781,10 +761,6 @@ export default function App() {
           JSON.stringify(mergedTombstones) === JSON.stringify(remoteTombstones);
         tombstonesRef.current = mergedTombstones;
         setConversationTombstones(mergedTombstones);
-      }
-
-      if (storedDriveState && typeof storedDriveState === 'object') {
-        setDriveSyncState(storedDriveState as DriveSyncState);
       }
 
       hasLoadedExtStorageRef.current = true;
@@ -864,7 +840,7 @@ export default function App() {
     }
   }, [conversations, isStreaming, extensionMode, hasLoadedExtStorage]);
 
-  // Persist deleted conversation tombstones for cross-device Google Drive Sync
+  // Persist deleted conversation tombstones for cross-device Cloud Sync
   useEffect(() => {
     if (!hasLoadedExtStorage) return;
     try {
@@ -880,230 +856,6 @@ export default function App() {
       void storageSet(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES, conversationTombstones);
     }
   }, [conversationTombstones, extensionMode, hasLoadedExtStorage]);
-
-  // Subscribe to Google Drive Sync status & remote updates + pull on tab visibility
-  useEffect(() => {
-    if (!extensionMode) return;
-    let cancelled = false;
-
-    const applyRemoteDriveUpdate = (
-      remoteConvs?: unknown,
-      remoteTombstones?: unknown,
-      options?: { mergeWithLocal?: boolean }
-    ) => {
-      if (!hasLoadedExtStorageRef.current) return;
-      let effectiveTombstones = tombstonesRef.current;
-      if (remoteTombstones !== undefined) {
-        const cleanedTombstones = sanitizeTombstones(remoteTombstones);
-        if (options?.mergeWithLocal) {
-          const mergedTombs: ConversationTombstones = { ...tombstonesRef.current };
-          for (const [id, ts] of Object.entries(cleanedTombstones)) {
-            if (!mergedTombs[id] || ts > mergedTombs[id]) {
-              mergedTombs[id] = ts;
-            }
-          }
-          effectiveTombstones = mergedTombs;
-        } else {
-          effectiveTombstones = cleanedTombstones;
-        }
-        if (JSON.stringify(effectiveTombstones) !== JSON.stringify(tombstonesRef.current)) {
-          skipNextTombstoneStorageWriteRef.current = true;
-          tombstonesRef.current = effectiveTombstones;
-          setConversationTombstones(effectiveTombstones);
-        }
-      }
-
-      if (remoteConvs !== undefined) {
-        // Never clobber an active stream; when streaming ends, local persistence triggers a lossless merge
-        if (isStreamingRef.current || activeStreamTargetRef.current) {
-          return;
-        }
-        const sanitized = sanitizeConversations(remoteConvs);
-        let nextConvs =
-          sanitized ??
-          (Array.isArray(remoteConvs) && remoteConvs.length === 0
-            ? [createEmptyConversation()]
-            : null);
-        if (!nextConvs) return;
-
-        // Multi-tab / cross-iframe safety: losslessly merge incoming storage snapshots with
-        // in-memory state (respecting tombstones) so a stale background Gemini tab can NEVER
-        // silently wipe out newer tiles created in the active tab!
-        if (options?.mergeWithLocal) {
-          const localById = new Map(conversationsRef.current.map((c) => [c.id, c]));
-          const remoteById = new Map(nextConvs.map((c) => [c.id, c]));
-          const allIds = new Set([...remoteById.keys(), ...localById.keys()]);
-          const mergedList: Conversation[] = [];
-          for (const id of allIds) {
-            const localConv = localById.get(id);
-            const remoteConv = remoteById.get(id);
-            const candidate =
-              localConv && remoteConv
-                ? mergeConversations(localConv, remoteConv)
-                : (remoteConv ?? localConv)!;
-            const deletedAt = effectiveTombstones[id];
-            if (deletedAt !== undefined && candidate.updatedAt <= deletedAt) {
-              continue;
-            }
-            mergedList.push(candidate);
-          }
-          mergedList.sort((a, b) => b.updatedAt - a.updatedAt);
-          nextConvs = mergedList.length > 0 ? mergedList : [createEmptyConversation()];
-        }
-
-        // Reconcile any duplicate conversations sharing the same geminiChatId (e.g. a
-        // standalone sub-branch import colliding with the real multi-branch tree)
-        const preReconcileUpdatedAtById = new Map(nextConvs.map((c) => [c.id, c.updatedAt]));
-        const reconciled = reconcileDuplicateGeminiConversations(nextConvs);
-        if (reconciled.changed) {
-          nextConvs =
-            reconciled.conversations.length > 0
-              ? reconciled.conversations
-              : [createEmptyConversation()];
-          if (reconciled.removedConversationIds.length > 0) {
-            const deletedAt = Date.now();
-            const nextTombs: ConversationTombstones = { ...effectiveTombstones };
-            for (const dupId of reconciled.removedConversationIds) {
-              const removedUpdatedAt = preReconcileUpdatedAtById.get(dupId) ?? 0;
-              const nextTs = Math.max(nextTombs[dupId] ?? 0, deletedAt, removedUpdatedAt + 1);
-              if (nextTs > (nextTombs[dupId] ?? 0)) {
-                nextTombs[dupId] = nextTs;
-              }
-            }
-            effectiveTombstones = nextTombs;
-            skipNextTombstoneStorageWriteRef.current = false;
-            tombstonesRef.current = effectiveTombstones;
-            setConversationTombstones(effectiveTombstones);
-          }
-        }
-
-        if (JSON.stringify(nextConvs) === JSON.stringify(conversationsRef.current)) {
-          return;
-        }
-        skipNextConvStorageWriteRef.current = !reconciled.changed;
-        conversationsRef.current = nextConvs;
-        setConversations(nextConvs);
-        setActiveConversationId((prev) =>
-          nextConvs.some((c) => c.id === prev) ? prev : nextConvs[0].id
-        );
-      }
-    };
-
-    let startupDriveTimeoutId: number | null = null;
-    const markInitialDrivePullDone = () => {
-      if (startupDriveTimeoutId !== null) {
-        window.clearTimeout(startupDriveTimeoutId);
-        startupDriveTimeoutId = null;
-      }
-      if (!cancelled && !hasCompletedInitialDrivePullRef.current) {
-        hasCompletedInitialDrivePullRef.current = true;
-        setHasCompletedInitialDrivePull(true);
-      }
-    };
-    // Safe fallback timeout so offline or slow networks never block FOLIO_READY / UI
-    startupDriveTimeoutId = window.setTimeout(markInitialDrivePullDone, 6000);
-
-    void getGoogleDriveSyncStatus()
-      .then((resp) => {
-        if (cancelled) return;
-        const state = resp?.state;
-        if (state) {
-          setDriveSyncState(state);
-        }
-        const shouldStartupPull =
-          Boolean(state) &&
-          (state.status === 'syncing' ||
-            (state.status === 'idle' && Boolean(state.connectedEmail)));
-        if (shouldStartupPull) {
-          return triggerGoogleDriveSync({ interactive: false })
-            .then((syncResp) => {
-              if (!cancelled && syncResp?.state) {
-                setDriveSyncState(syncResp.state);
-              }
-            })
-            .catch(() => {});
-        }
-      })
-      .catch(() => {})
-      .finally(markInitialDrivePullDone);
-
-    const unsubscribe = subscribeToDriveSyncUpdates((update) => {
-      if (cancelled) return;
-      if (update.state) {
-        setDriveSyncState(update.state);
-      }
-      applyRemoteDriveUpdate(update.conversations, update.tombstones, { mergeWithLocal: true });
-    });
-
-    // Mirror chrome.storage.onChanged in ALL extension frames (including Gemini overlay iframes)
-    // so multiple open Gemini tabs stay losslessly synchronized instead of overwriting each other.
-    const chromeApi = getChromeApi();
-    const storageChangeListener = (
-      changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
-      areaName: string
-    ) => {
-      if (cancelled || areaName !== 'local') return;
-      const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
-      const tombChange = changes[CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES];
-      if (convChange || tombChange) {
-        applyRemoteDriveUpdate(convChange?.newValue, tombChange?.newValue, {
-          mergeWithLocal: true,
-        });
-      }
-    };
-    try {
-      chromeApi?.storage?.onChanged?.addListener(storageChangeListener);
-    } catch {
-      // Ignore invalidated extension context
-    }
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
-      const status = driveSyncStateRef.current.status;
-      if (status === 'disconnected' || status === 'syncing') return;
-      const now = Date.now();
-      if (now - lastVisibilitySyncRef.current < 15_000) return;
-      lastVisibilitySyncRef.current = now;
-      void triggerGoogleDriveSync({ interactive: false });
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      cancelled = true;
-      if (startupDriveTimeoutId !== null) {
-        window.clearTimeout(startupDriveTimeoutId);
-        startupDriveTimeoutId = null;
-      }
-      unsubscribe();
-      try {
-        chromeApi?.storage?.onChanged?.removeListener?.(storageChangeListener);
-      } catch {
-        // Ignore invalidated extension context
-      }
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [extensionMode]);
-
-  const handleConnectDriveSync = useCallback(async (customClientId?: string) => {
-    const resp = await connectGoogleDriveSync(customClientId);
-    if (resp?.state) {
-      setDriveSyncState(resp.state);
-    }
-  }, []);
-
-  const handleDisconnectDriveSync = useCallback(async () => {
-    const resp = await disconnectGoogleDriveSync();
-    if (resp?.state) {
-      setDriveSyncState(resp.state);
-    }
-  }, []);
-
-  const handleTriggerDriveSync = useCallback(async (interactive = false) => {
-    const resp = await triggerGoogleDriveSync({ interactive });
-    if (resp?.state) {
-      setDriveSyncState(resp.state);
-    }
-  }, []);
 
   const persistWebCloudConfig = useCallback(
     (nextConfig: CloudSyncConfig) => {
@@ -1305,6 +1057,116 @@ export default function App() {
     if (!extensionMode) return;
     let cancelled = false;
 
+    const applyStorageConversationUpdate = (
+      remoteConvs?: unknown,
+      remoteTombstones?: unknown
+    ) => {
+      if (!hasLoadedExtStorageRef.current) return;
+      let effectiveTombstones = tombstonesRef.current;
+      if (remoteTombstones !== undefined) {
+        const cleanedTombstones = sanitizeTombstones(remoteTombstones);
+        const mergedTombs: ConversationTombstones = { ...tombstonesRef.current };
+        for (const [id, ts] of Object.entries(cleanedTombstones)) {
+          if (!mergedTombs[id] || ts > mergedTombs[id]) {
+            mergedTombs[id] = ts;
+          }
+        }
+        effectiveTombstones = mergedTombs;
+        if (JSON.stringify(effectiveTombstones) !== JSON.stringify(tombstonesRef.current)) {
+          skipNextTombstoneStorageWriteRef.current = true;
+          tombstonesRef.current = effectiveTombstones;
+          setConversationTombstones(effectiveTombstones);
+        }
+      }
+
+      if (remoteConvs !== undefined) {
+        // Never clobber an active stream; when streaming ends, local persistence triggers a lossless merge
+        if (isStreamingRef.current || activeStreamTargetRef.current) {
+          return;
+        }
+        const sanitized = sanitizeConversations(remoteConvs);
+        let nextConvs =
+          sanitized ??
+          (Array.isArray(remoteConvs) && remoteConvs.length === 0
+            ? [createEmptyConversation()]
+            : null);
+        if (!nextConvs) return;
+
+        // Multi-tab / cross-iframe safety: losslessly merge incoming storage snapshots with
+        // in-memory state (respecting tombstones) so a stale background Gemini tab can NEVER
+        // silently wipe out newer tiles created in the active tab!
+        const localById = new Map(conversationsRef.current.map((c) => [c.id, c]));
+        const remoteById = new Map(nextConvs.map((c) => [c.id, c]));
+        const allIds = new Set([...remoteById.keys(), ...localById.keys()]);
+        const mergedList: Conversation[] = [];
+        for (const id of allIds) {
+          const localConv = localById.get(id);
+          const remoteConv = remoteById.get(id);
+          const candidate =
+            localConv && remoteConv
+              ? mergeConversations(localConv, remoteConv)
+              : (remoteConv ?? localConv)!;
+          const deletedAt = effectiveTombstones[id];
+          if (deletedAt !== undefined && candidate.updatedAt <= deletedAt) {
+            continue;
+          }
+          mergedList.push(candidate);
+        }
+        mergedList.sort((a, b) => b.updatedAt - a.updatedAt);
+        nextConvs = mergedList.length > 0 ? mergedList : [createEmptyConversation()];
+
+        // Reconcile any duplicate conversations sharing the same geminiChatId (e.g. a
+        // standalone sub-branch import colliding with the real multi-branch tree)
+        const preReconcileUpdatedAtById = new Map(nextConvs.map((c) => [c.id, c.updatedAt]));
+        const reconciled = reconcileDuplicateGeminiConversations(nextConvs);
+        if (reconciled.changed) {
+          nextConvs =
+            reconciled.conversations.length > 0
+              ? reconciled.conversations
+              : [createEmptyConversation()];
+          if (reconciled.removedConversationIds.length > 0) {
+            const deletedAt = Date.now();
+            const nextTombs: ConversationTombstones = { ...effectiveTombstones };
+            for (const dupId of reconciled.removedConversationIds) {
+              const removedUpdatedAt = preReconcileUpdatedAtById.get(dupId) ?? 0;
+              const nextTs = Math.max(nextTombs[dupId] ?? 0, deletedAt, removedUpdatedAt + 1);
+              if (nextTs > (nextTombs[dupId] ?? 0)) {
+                nextTombs[dupId] = nextTs;
+              }
+            }
+            effectiveTombstones = nextTombs;
+            skipNextTombstoneStorageWriteRef.current = false;
+            tombstonesRef.current = effectiveTombstones;
+            setConversationTombstones(effectiveTombstones);
+          }
+        }
+
+        if (JSON.stringify(nextConvs) === JSON.stringify(conversationsRef.current)) {
+          return;
+        }
+        skipNextConvStorageWriteRef.current = !reconciled.changed;
+        conversationsRef.current = nextConvs;
+        setConversations(nextConvs);
+        setActiveConversationId((prev) =>
+          nextConvs.some((c) => c.id === prev) ? prev : nextConvs[0].id
+        );
+      }
+    };
+
+    let startupCloudTimeoutId: number | null = null;
+    const markInitialCloudPullDone = () => {
+      if (startupCloudTimeoutId !== null) {
+        window.clearTimeout(startupCloudTimeoutId);
+        startupCloudTimeoutId = null;
+      }
+      if (!cancelled && !hasCompletedInitialCloudPullRef.current) {
+        hasCompletedInitialCloudPullRef.current = true;
+        setHasCompletedInitialCloudPull(true);
+      }
+    };
+    // Safe fallback timeout so offline or slow networks never block FOLIO_READY / UI
+    startupCloudTimeoutId = window.setTimeout(markInitialCloudPullDone, 6000);
+
     void getCloudSyncStatus()
       .then((resp) => {
         if (cancelled || !resp) return;
@@ -1332,7 +1194,8 @@ export default function App() {
             .catch(() => {});
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(markInitialCloudPullDone);
 
     const chromeApi = getChromeApi();
     const cloudStorageListener = (
@@ -1340,6 +1203,11 @@ export default function App() {
       areaName: string
     ) => {
       if (cancelled || areaName !== 'local') return;
+      const convChange = changes[CHROME_STORAGE_KEYS.CONVERSATIONS];
+      const tombChange = changes[CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES];
+      if (convChange || tombChange) {
+        applyStorageConversationUpdate(convChange?.newValue, tombChange?.newValue);
+      }
       const configChange = changes[CHROME_STORAGE_KEYS.CLOUD_SYNC_CONFIG];
       if (configChange) {
         const nextConfig =
@@ -1395,6 +1263,10 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (startupCloudTimeoutId !== null) {
+        window.clearTimeout(startupCloudTimeoutId);
+        startupCloudTimeoutId = null;
+      }
       try {
         chromeApi?.storage?.onChanged?.removeListener?.(cloudStorageListener);
       } catch {
@@ -1711,7 +1583,7 @@ export default function App() {
 
         case 'GEMINI_CONTEXT_SYNC': {
           if (activeStreamTargetRef.current) return;
-          if (!hasLoadedExtStorageRef.current || !hasCompletedInitialDrivePullRef.current) {
+          if (!hasLoadedExtStorageRef.current || !hasCompletedInitialCloudPullRef.current) {
             pendingSyncChatRef.current = msg.chat;
             return;
           }
@@ -1908,11 +1780,11 @@ export default function App() {
     return unsubscribe;
   }, [extensionMode, showTransientStatus, updateConversationById]);
 
-  // Signal FOLIO_READY only AFTER chrome.storage.local has hydrated AND any startup Drive pull
+  // Signal FOLIO_READY only AFTER chrome.storage.local has hydrated AND any startup Cloud Sync pull
   // has settled (with a 6s fallback timeout) so initial GEMINI_CONTEXT_SYNC matches against
   // synced multi-branch trees instead of importing sub-branches as duplicate top-level chats.
   useEffect(() => {
-    if (!extensionMode || !hasLoadedExtStorage || !hasCompletedInitialDrivePull) return;
+    if (!extensionMode || !hasLoadedExtStorage || !hasCompletedInitialCloudPull) return;
     if (pendingSyncChatRef.current && !activeStreamTargetRef.current) {
       const synced = syncScrapedGeminiChat(conversationsRef.current, pendingSyncChatRef.current);
       pendingSyncChatRef.current = null;
@@ -1929,7 +1801,7 @@ export default function App() {
       }
     }
     notifyFolioReady();
-  }, [extensionMode, hasLoadedExtStorage, hasCompletedInitialDrivePull, showTransientStatus]);
+  }, [extensionMode, hasLoadedExtStorage, hasCompletedInitialCloudPull, showTransientStatus]);
 
   const handleToggleDictation = useCallback(() => {
     if (extensionMode) {
@@ -3913,27 +3785,15 @@ export default function App() {
           />
         }
         footerSlot={
-          <>
-            {extensionMode && (
-              <DriveSyncPanel
-                syncState={driveSyncState}
-                isExtensionMode={extensionMode}
-                redirectUrl={extensionRedirectUrl}
-                onConnect={handleConnectDriveSync}
-                onDisconnect={handleDisconnectDriveSync}
-                onSyncNow={handleTriggerDriveSync}
-              />
-            )}
-            <ShortcutsMenu
-              shortcuts={shortcuts}
-              isWindows={isWindows}
-              isDark={isDark}
-              graphBgColor={graphBgColor}
-              onChangeGraphBgColor={handleChangeGraphBgColor}
-              onChangeShortcut={handleChangeShortcut}
-              onResetShortcuts={handleResetShortcuts}
-            />
-          </>
+          <ShortcutsMenu
+            shortcuts={shortcuts}
+            isWindows={isWindows}
+            isDark={isDark}
+            graphBgColor={graphBgColor}
+            onChangeGraphBgColor={handleChangeGraphBgColor}
+            onChangeShortcut={handleChangeShortcut}
+            onResetShortcuts={handleResetShortcuts}
+          />
         }
       />
 

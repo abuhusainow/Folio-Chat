@@ -1,14 +1,11 @@
 import type { Conversation } from '../types/chat';
 import {
   DEFAULT_CLOUD_SYNC_STATE,
-  DEFAULT_DRIVE_SYNC_STATE,
   type CloudImportResult,
   type CloudSyncConfig,
   type CloudSyncState,
   type CloudSyncSummary,
   type ConversationTombstones,
-  type DriveSyncState,
-  type DriveSyncSummary,
 } from '../types/sync';
 import {
   checkCloudHealth,
@@ -17,32 +14,18 @@ import {
   syncWithCloud,
 } from '../utils/cloudSync';
 import { offloadConversationAttachments } from '../utils/cloudMedia';
-import {
-  DriveAuthError,
-  fetchGoogleUserProfile,
-  mergeConversations,
-  syncWithGoogleDrive,
-} from '../utils/driveSync';
+import { mergeConversations } from '../utils/conversationMerge';
 import { reconcileDuplicateGeminiConversations } from '../utils/geminiSync';
 import {
   getChromeApi,
-  getDriveAuthToken,
-  getManifestOAuthClientId,
-  isPlaceholderOAuthClientId,
-  launchDriveWebAuthFlow,
-  removeDriveAuthToken,
   storageGet,
   storageGetChecked,
-  storageRemove,
   storageSet,
 } from './chromeApi';
 import {
   CHROME_STORAGE_KEYS,
   type BackgroundCloudSyncRequest,
   type BackgroundCloudSyncResponse,
-  type BackgroundDriveSyncBroadcast,
-  type BackgroundDriveSyncRequest,
-  type BackgroundDriveSyncResponse,
   type BackgroundFetchMediaRequest,
   type BackgroundFetchMediaResponse,
   type BackgroundRequestScfCaptureMessage,
@@ -199,60 +182,12 @@ async function fetchMediaAsDataUrl(url: string): Promise<BackgroundFetchMediaRes
 }
 
 // ============================================================================
-// Google Drive appDataFolder Sync Orchestration (MV3 Background Service Worker)
+// Sync State Helpers (MV3 Background Service Worker)
 // ============================================================================
 
-interface CachedWebAuthToken {
-  token: string;
-  clientId: string;
-  expiresAt: number;
-}
-
-interface AcquiredToken {
-  token: string;
-  mode: 'chrome' | 'web';
-}
-
-interface DriveSyncOptions {
-  interactive: boolean;
-  connectMode?: boolean;
-  customClientIdOverride?: string;
-}
-
-interface QueuedSyncDeferred {
-  promise: Promise<BackgroundDriveSyncResponse>;
-  resolve: (res: BackgroundDriveSyncResponse) => void;
-}
-
-let cachedWebAuthToken: CachedWebAuthToken | null = null;
-let lastChromeAuthToken: string | null = null;
-let syncInFlight: Promise<BackgroundDriveSyncResponse> | null = null;
-let activeSyncInteractive = false;
-let queuedSyncOptions: DriveSyncOptions | null = null;
-let queuedSyncDeferred: QueuedSyncDeferred | null = null;
-let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
-let disconnectGeneration = 0;
 let isApplyingRemoteWrite = false;
 let suppressStorageEventsUntil = 0;
 let lastAppliedFingerprint: string | null = null;
-
-function mergeQueuedSyncOptions(
-  existing: DriveSyncOptions | null,
-  incoming: DriveSyncOptions
-): DriveSyncOptions {
-  return {
-    interactive: Boolean(existing?.interactive || incoming.interactive),
-    connectMode: Boolean(existing?.connectMode || incoming.connectMode),
-    customClientIdOverride:
-      incoming.customClientIdOverride !== undefined
-        ? incoming.customClientIdOverride
-        : existing?.customClientIdOverride,
-  };
-}
-
-function hasQueuedSync(): boolean {
-  return queuedSyncOptions !== null;
-}
 
 function buildDataFingerprint(
   conversations: Conversation[],
@@ -291,21 +226,6 @@ function buildDataFingerprint(
   return JSON.stringify({ c: convSummary, t: tombSummary });
 }
 
-function isAuthInteractionError(message?: string): boolean {
-  if (!message) return false;
-  const lower = message.toLowerCase();
-  return (
-    lower.includes('interaction_required') ||
-    lower.includes('login_required') ||
-    lower.includes('consent_required') ||
-    lower.includes('account_selection_required') ||
-    lower.includes('user interaction required') ||
-    lower.includes('401') ||
-    lower.includes('abgelaufen') ||
-    lower.includes('token')
-  );
-}
-
 function normalizeTombstones(raw: unknown): ConversationTombstones {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const result: ConversationTombstones = {};
@@ -315,245 +235,6 @@ function normalizeTombstones(raw: unknown): ConversationTombstones {
     }
   }
   return result;
-}
-
-async function loadSyncState(): Promise<DriveSyncState> {
-  const stored = await storageGet<DriveSyncState>(CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE);
-  const merged: DriveSyncState = {
-    ...DEFAULT_DRIVE_SYNC_STATE,
-    ...(stored && typeof stored === 'object' ? stored : {}),
-  };
-  // Recover cleanly if MV3 service worker was terminated mid-sync
-  if (merged.status === 'syncing' && !syncInFlight) {
-    merged.status = merged.connectedEmail ? 'idle' : 'disconnected';
-  }
-  return merged;
-}
-
-async function saveSyncState(state: DriveSyncState): Promise<void> {
-  await storageSet(CHROME_STORAGE_KEYS.DRIVE_SYNC_STATE, state);
-}
-
-function broadcastDriveSyncUpdate(
-  payload: Omit<BackgroundDriveSyncBroadcast, 'type'>
-): void {
-  const tabsApi = chromeApi?.tabs;
-  if (!tabsApi?.query || !tabsApi?.sendMessage) return;
-  const message: BackgroundDriveSyncBroadcast = {
-    type: 'DRIVE_SYNC_STATE_UPDATED',
-    ...payload,
-  };
-  try {
-    tabsApi.query({ url: ['https://gemini.google.com/*'] }, (tabs) => {
-      // Consume runtime.lastError if any
-      void chromeApi?.runtime?.lastError;
-      if (!Array.isArray(tabs)) return;
-      for (const tab of tabs) {
-        if (typeof tab.id === 'number') {
-          try {
-            tabsApi.sendMessage!(tab.id, message, { frameId: 0 }, () => {
-              void chromeApi?.runtime?.lastError;
-            });
-          } catch {
-            // Ignore tabs without active content script
-          }
-        }
-      }
-    });
-  } catch {
-    // Ignore broadcast failures
-  }
-}
-
-function isGetAuthTokenUnsupportedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /not supported|unsupported|not available|not implemented|browser does not support/i.test(
-    msg
-  );
-}
-
-async function loadCachedWebAuthToken(clientId: string): Promise<CachedWebAuthToken | null> {
-  if (
-    cachedWebAuthToken &&
-    cachedWebAuthToken.clientId === clientId &&
-    Date.now() < cachedWebAuthToken.expiresAt
-  ) {
-    return cachedWebAuthToken;
-  }
-  const stored = await storageGet<CachedWebAuthToken>(CHROME_STORAGE_KEYS.DRIVE_WEB_AUTH_TOKEN);
-  if (
-    stored &&
-    typeof stored.token === 'string' &&
-    stored.token &&
-    stored.clientId === clientId &&
-    typeof stored.expiresAt === 'number' &&
-    Date.now() < stored.expiresAt
-  ) {
-    cachedWebAuthToken = stored;
-    return stored;
-  }
-  return null;
-}
-
-async function saveCachedWebAuthToken(entry: CachedWebAuthToken): Promise<void> {
-  cachedWebAuthToken = entry;
-  await storageSet(CHROME_STORAGE_KEYS.DRIVE_WEB_AUTH_TOKEN, entry);
-}
-
-async function clearCachedWebAuthToken(): Promise<void> {
-  cachedWebAuthToken = null;
-  await storageRemove(CHROME_STORAGE_KEYS.DRIVE_WEB_AUTH_TOKEN);
-}
-
-async function acquireDriveAccessToken(options: {
-  interactive: boolean;
-  customClientId?: string;
-  loginHint?: string;
-  forceRefresh?: boolean;
-}): Promise<AcquiredToken> {
-  const customClientId = options.customClientId?.trim();
-
-  // 1. Explicit custom OAuth Client ID -> launchWebAuthFlow (works on Chrome, Brave, Arc, Edge)
-  if (customClientId) {
-    if (isPlaceholderOAuthClientId(customClientId)) {
-      throw new Error(
-        'Ungültige OAuth Client-ID. Bitte eine echte Google Cloud OAuth Client-ID eingeben (siehe DRIVE_SYNC_SETUP.md).'
-      );
-    }
-    if (!options.forceRefresh) {
-      const cached = await loadCachedWebAuthToken(customClientId);
-      if (cached) {
-        return { token: cached.token, mode: 'web' };
-      }
-    }
-    const { token, expiresInSec } = await launchDriveWebAuthFlow(
-      customClientId,
-      options.interactive,
-      options.loginHint
-    );
-    const ttlMs = Math.max(60, (expiresInSec ?? 3600) - 90) * 1000;
-    await saveCachedWebAuthToken({
-      token,
-      clientId: customClientId,
-      expiresAt: Date.now() + ttlMs,
-    });
-    return { token, mode: 'web' };
-  }
-
-  // 2. Default manifest.json OAuth Client ID -> prefer chrome.identity.getAuthToken, fall back to launchWebAuthFlow
-  const manifestClientId = getManifestOAuthClientId();
-  if (isPlaceholderOAuthClientId(manifestClientId)) {
-    throw new Error(
-      'Keine Google OAuth Client-ID konfiguriert. Bitte trage deine Client-ID in public/manifest.json oder unter „Erweitert“ ein (siehe DRIVE_SYNC_SETUP.md).'
-    );
-  }
-
-  if (chromeApi?.identity?.getAuthToken) {
-    try {
-      const token = await getDriveAuthToken(options.interactive);
-      lastChromeAuthToken = token;
-      return { token, mode: 'chrome' };
-    } catch (err) {
-      if (!isGetAuthTokenUnsupportedError(err)) {
-        throw err;
-      }
-      // Fall through to launchWebAuthFlow on Brave/Arc/Edge/Chromium forks
-    }
-  }
-
-  if (!options.forceRefresh) {
-    const cached = await loadCachedWebAuthToken(manifestClientId!);
-    if (cached) {
-      return { token: cached.token, mode: 'web' };
-    }
-  }
-
-  const { token, expiresInSec } = await launchDriveWebAuthFlow(
-    manifestClientId!,
-    options.interactive,
-    options.loginHint
-  );
-  const ttlMs = Math.max(60, (expiresInSec ?? 3600) - 90) * 1000;
-  await saveCachedWebAuthToken({
-    token,
-    clientId: manifestClientId!,
-    expiresAt: Date.now() + ttlMs,
-  });
-  return { token, mode: 'web' };
-}
-
-async function invalidateAcquiredToken(acquired: AcquiredToken): Promise<void> {
-  if (acquired.mode === 'chrome') {
-    await removeDriveAuthToken(acquired.token);
-    if (lastChromeAuthToken === acquired.token) {
-      lastChromeAuthToken = null;
-    }
-  } else {
-    await clearCachedWebAuthToken();
-  }
-}
-
-async function withDriveAuthRetry<T>(
-  options: { interactive: boolean; customClientId?: string; loginHint?: string },
-  fn: (accessToken: string) => Promise<T>
-): Promise<T> {
-  const first = await acquireDriveAccessToken({
-    interactive: options.interactive,
-    customClientId: options.customClientId,
-    loginHint: options.loginHint,
-    forceRefresh: false,
-  });
-
-  try {
-    return await fn(first.token);
-  } catch (err) {
-    if (!(err instanceof DriveAuthError)) {
-      throw err;
-    }
-
-    // 401 Unauthorized: invalidate cached token and retry ONCE (silently first, then interactively if allowed)
-    await invalidateAcquiredToken(first);
-    try {
-      let refreshed: AcquiredToken;
-      try {
-        refreshed = await acquireDriveAccessToken({
-          interactive: false,
-          customClientId: options.customClientId,
-          loginHint: options.loginHint,
-          forceRefresh: true,
-        });
-      } catch (silentErr) {
-        if (!options.interactive) {
-          throw silentErr;
-        }
-        refreshed = await acquireDriveAccessToken({
-          interactive: true,
-          customClientId: options.customClientId,
-          loginHint: options.loginHint,
-          forceRefresh: true,
-        });
-      }
-      return await fn(refreshed.token);
-    } catch (retryErr) {
-      if (retryErr instanceof DriveAuthError) {
-        throw new Error(
-          'Google-Sitzung abgelaufen (401). Bitte erneut mit Google verbinden.'
-        );
-      }
-      throw new Error(
-        retryErr instanceof Error
-          ? `Google-Token abgelaufen: ${retryErr.message}`
-          : 'Google-Sitzung abgelaufen. Bitte erneut mit Google verbinden.'
-      );
-    }
-  }
-}
-
-function formatSyncError(err: unknown): string {
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  return 'Google Drive Sync fehlgeschlagen.';
 }
 
 /** Losslessly merges remote sync results with concurrent local edits made while the sync request was in flight. */
@@ -598,297 +279,6 @@ function mergeConcurrentLocalChanges(
   }
   mergedConvs.sort((a, b) => b.updatedAt - a.updatedAt);
   return { conversations: mergedConvs, tombstones: mergedTombs };
-}
-
-async function executeDriveSyncInternal(options: {
-  interactive: boolean;
-  connectMode?: boolean;
-  customClientIdOverride?: string;
-}): Promise<BackgroundDriveSyncResponse> {
-  const myGeneration = disconnectGeneration;
-  const prevState = await loadSyncState();
-
-  const effectiveCustomClientId =
-    options.connectMode && options.customClientIdOverride !== undefined
-      ? options.customClientIdOverride.trim() || undefined
-      : prevState.customClientId;
-
-  if (!options.connectMode && prevState.status === 'disconnected') {
-    return {
-      ok: false,
-      state: prevState,
-      error: 'Nicht mit Google Drive verbunden.',
-    };
-  }
-
-  const syncingState: DriveSyncState = {
-    ...prevState,
-    status: 'syncing',
-    lastError: undefined,
-    customClientId: effectiveCustomClientId,
-  };
-  await saveSyncState(syncingState);
-  broadcastDriveSyncUpdate({ state: syncingState });
-
-  try {
-    let connectedEmail = prevState.connectedEmail;
-    let connectedDisplayName = prevState.connectedDisplayName;
-
-    let initialFingerprint = '';
-    const { result, profile } = await withDriveAuthRetry(
-      {
-        interactive: options.interactive,
-        customClientId: effectiveCustomClientId,
-        loginHint: prevState.connectedEmail,
-      },
-      async (accessToken) => {
-        const fetchedProfile =
-          options.connectMode || !connectedEmail
-            ? await fetchGoogleUserProfile(accessToken)
-            : null;
-
-        const [convsRes, tombsRes] = await Promise.all([
-          storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
-          storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
-        ]);
-        if (!convsRes.ok || !tombsRes.ok) {
-          throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
-        }
-        const localConversations = Array.isArray(convsRes.value) ? convsRes.value : [];
-        const localTombstones = normalizeTombstones(tombsRes.value);
-        initialFingerprint = buildDataFingerprint(localConversations, localTombstones);
-
-        const syncRes = await syncWithGoogleDrive({
-          accessToken,
-          localConversations,
-          localTombstones,
-        });
-
-        return { result: syncRes, profile: fetchedProfile };
-      }
-    );
-
-    // If user disconnected while sync was in-flight, do not overwrite disconnected state
-    if (disconnectGeneration !== myGeneration) {
-      const currentState = await loadSyncState();
-      return { ok: false, state: currentState, error: 'Verbindung wurde getrennt.' };
-    }
-
-    if (profile) {
-      connectedEmail = profile.emailAddress || connectedEmail;
-      connectedDisplayName = profile.displayName || connectedDisplayName;
-    }
-
-    // Re-read current local storage right before applying so concurrent local edits are never lost
-    const [latestConvsRes, latestTombsRes] = await Promise.all([
-      storageGetChecked<Conversation[]>(CHROME_STORAGE_KEYS.CONVERSATIONS),
-      storageGetChecked<ConversationTombstones>(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES),
-    ]);
-    if (!latestConvsRes.ok || !latestTombsRes.ok) {
-      throw new Error('Lokaler Erweiterungsspeicher konnte nicht gelesen werden.');
-    }
-    const latestConvs = Array.isArray(latestConvsRes.value) ? latestConvsRes.value : [];
-    const latestTombs = normalizeTombstones(latestTombsRes.value);
-
-    const beforeFingerprint = buildDataFingerprint(latestConvs, latestTombs);
-    let finalConversations = result.conversations;
-    let finalTombstones = result.tombstones;
-
-    if (beforeFingerprint !== initialFingerprint) {
-      // Local storage changed while network sync was in-flight: merge losslessly and queue follow-up upload
-      const merged = mergeConcurrentLocalChanges(
-        result.conversations,
-        result.tombstones,
-        latestConvs,
-        latestTombs
-      );
-      finalConversations = merged.conversations;
-      finalTombstones = merged.tombstones;
-      queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
-    }
-
-    const afterFingerprint = buildDataFingerprint(finalConversations, finalTombstones);
-    const localDataChanged =
-      beforeFingerprint !== afterFingerprint || result.downloaded > 0 || result.deleted > 0;
-
-    if (localDataChanged) {
-      isApplyingRemoteWrite = true;
-      lastAppliedFingerprint = afterFingerprint;
-      suppressStorageEventsUntil = Date.now() + STORAGE_ECHO_SUPPRESS_MS;
-      try {
-        await Promise.all([
-          storageSet(CHROME_STORAGE_KEYS.CONVERSATIONS, finalConversations),
-          storageSet(CHROME_STORAGE_KEYS.CONVERSATION_TOMBSTONES, finalTombstones),
-        ]);
-      } finally {
-        isApplyingRemoteWrite = false;
-      }
-    }
-
-    const summary: DriveSyncSummary = {
-      uploaded: result.uploaded,
-      downloaded: result.downloaded,
-      deleted: result.deleted,
-      syncedAt: result.syncedAt,
-    };
-
-    const nextState: DriveSyncState = {
-      status: 'idle',
-      connectedEmail,
-      connectedDisplayName,
-      lastSyncedAt: result.syncedAt,
-      lastError: undefined,
-      pendingChanges: hasQueuedSync(),
-      customClientId: effectiveCustomClientId,
-    };
-
-    await saveSyncState(nextState);
-    broadcastDriveSyncUpdate({
-      state: nextState,
-      result: summary,
-      conversations: localDataChanged ? finalConversations : undefined,
-      tombstones: localDataChanged ? finalTombstones : undefined,
-    });
-
-    return {
-      ok: true,
-      state: nextState,
-      result: summary,
-      conversations: localDataChanged ? finalConversations : undefined,
-      tombstones: localDataChanged ? finalTombstones : undefined,
-    };
-  } catch (err) {
-    if (disconnectGeneration !== myGeneration) {
-      const currentState = await loadSyncState();
-      return { ok: false, state: currentState, error: 'Verbindung wurde getrennt.' };
-    }
-
-    const errorMessage = formatSyncError(err);
-    const wasConnected = Boolean(prevState.connectedEmail && prevState.status !== 'disconnected');
-    const errorState: DriveSyncState = {
-      ...prevState,
-      status: wasConnected ? 'error' : 'disconnected',
-      lastError: errorMessage,
-      customClientId: effectiveCustomClientId,
-    };
-    await saveSyncState(errorState);
-    broadcastDriveSyncUpdate({ state: errorState });
-
-    return {
-      ok: false,
-      state: errorState,
-      error: errorMessage,
-    };
-  }
-}
-
-function runDriveSync(options: DriveSyncOptions): Promise<BackgroundDriveSyncResponse> {
-  if (syncInFlight) {
-    // Queue a single follow-up sync when the active one finishes, preserving higher-priority options
-    queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, options);
-    if (options.connectMode || (options.interactive && !activeSyncInteractive)) {
-      if (!queuedSyncDeferred) {
-        let resolveDeferred!: (res: BackgroundDriveSyncResponse) => void;
-        const deferredPromise = new Promise<BackgroundDriveSyncResponse>((resolve) => {
-          resolveDeferred = resolve;
-        });
-        queuedSyncDeferred = { promise: deferredPromise, resolve: resolveDeferred };
-      }
-      return queuedSyncDeferred.promise;
-    }
-    return syncInFlight;
-  }
-
-  const myGeneration = disconnectGeneration;
-  activeSyncInteractive = options.interactive;
-  const promise = executeDriveSyncInternal(options).finally(() => {
-    syncInFlight = null;
-    activeSyncInteractive = false;
-    const nextOptions = queuedSyncOptions;
-    const deferred = queuedSyncDeferred;
-    queuedSyncOptions = null;
-    queuedSyncDeferred = null;
-
-    if (nextOptions && disconnectGeneration === myGeneration) {
-      const followUp = runDriveSync(nextOptions);
-      if (deferred) {
-        void followUp.then(deferred.resolve);
-      }
-    } else if (deferred) {
-      void loadSyncState().then((currentState) => {
-        deferred.resolve({
-          ok: false,
-          state: currentState,
-          error: 'Verbindung wurde getrennt.',
-        });
-      });
-    }
-  });
-
-  syncInFlight = promise;
-  return promise;
-}
-
-async function handleDriveSyncDisconnect(): Promise<BackgroundDriveSyncResponse> {
-  disconnectGeneration += 1;
-  queuedSyncOptions = null;
-  const pendingDeferred = queuedSyncDeferred;
-  queuedSyncDeferred = null;
-  if (autoSyncTimer !== null) {
-    clearTimeout(autoSyncTimer);
-    autoSyncTimer = null;
-  }
-
-  const prevState = await loadSyncState();
-  if (lastChromeAuthToken) {
-    const tokenToRemove = lastChromeAuthToken;
-    lastChromeAuthToken = null;
-    await removeDriveAuthToken(tokenToRemove);
-  } else if (chromeApi?.identity?.getAuthToken) {
-    // MV3 SW may have restarted since last sync; best-effort lookup & revoke of Chrome's cached token
-    try {
-      const cachedToken = await getDriveAuthToken(false);
-      if (cachedToken) {
-        await removeDriveAuthToken(cachedToken);
-      }
-    } catch {
-      // No cached Chrome identity token or unsupported browser
-    }
-  }
-  await clearCachedWebAuthToken();
-
-  const disconnectedState: DriveSyncState = {
-    status: 'disconnected',
-    customClientId: prevState.customClientId,
-  };
-  await saveSyncState(disconnectedState);
-  broadcastDriveSyncUpdate({ state: disconnectedState });
-
-  const response: BackgroundDriveSyncResponse = {
-    ok: true,
-    state: disconnectedState,
-  };
-  if (pendingDeferred) {
-    pendingDeferred.resolve({
-      ok: false,
-      state: disconnectedState,
-      error: 'Verbindung wurde getrennt.',
-    });
-  }
-  return response;
-}
-
-function scheduleAutoDriveSync(): void {
-  if (autoSyncTimer !== null) {
-    clearTimeout(autoSyncTimer);
-  }
-  autoSyncTimer = setTimeout(() => {
-    autoSyncTimer = null;
-    void loadSyncState().then((state) => {
-      if (state.status === 'disconnected') return;
-      void runDriveSync({ interactive: false });
-    });
-  }, AUTO_SYNC_DEBOUNCE_MS);
 }
 
 // ============================================================================
@@ -1380,21 +770,13 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
   if (isApplyingRemoteWrite) return;
 
   // If a sync is already in flight, queue a follow-up instead of racing on state writes
-  if (syncInFlight) {
-    queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
-  }
   if (cloudSyncInFlight) {
     cloudSyncQueued = true;
   }
 
   void (async () => {
-    const [driveState, cloudConfig] = await Promise.all([
-      loadSyncState(),
-      loadCloudSyncConfig(),
-    ]);
-    const driveConnected = driveState.status !== 'disconnected';
-    const cloudConnected = cloudConfig.enabled;
-    if (!driveConnected && !cloudConnected) return;
+    const cloudConfig = await loadCloudSyncConfig();
+    if (!cloudConfig.enabled) return;
 
     if (Date.now() < suppressStorageEventsUntil && lastAppliedFingerprint) {
       const [rawConvs, rawTombs] = await Promise.all([
@@ -1413,39 +795,16 @@ chromeApi?.storage?.onChanged?.addListener((changes, areaName) => {
     // Re-check after awaits so we never clobber sync state written by a concurrent sync
     if (isApplyingRemoteWrite) return;
 
-    if (driveConnected) {
-      if (syncInFlight) {
-        queuedSyncOptions = mergeQueuedSyncOptions(queuedSyncOptions, { interactive: false });
-      } else {
-        const freshState = await loadSyncState();
-        if (freshState.status !== 'disconnected' && !syncInFlight) {
-          if (!freshState.pendingChanges) {
-            const pendingState: DriveSyncState = { ...freshState, pendingChanges: true };
-            await saveSyncState(pendingState);
-            broadcastDriveSyncUpdate({ state: pendingState });
-          }
-
-          // Do not loop failing non-interactive auto-syncs when auth requires user interaction;
-          // keep pendingChanges: true so the next manual sync or reconnect flushes local edits.
-          if (!(freshState.status === 'error' && isAuthInteractionError(freshState.lastError))) {
-            scheduleAutoDriveSync();
-          }
+    if (cloudSyncInFlight) {
+      cloudSyncQueued = true;
+    } else {
+      const freshCloudConfig = await loadCloudSyncConfig();
+      if (freshCloudConfig.enabled && !cloudSyncInFlight) {
+        const freshCloudState = await loadCloudSyncState(freshCloudConfig);
+        if (!freshCloudState.pendingChanges) {
+          await saveCloudSyncState({ ...freshCloudState, pendingChanges: true });
         }
-      }
-    }
-
-    if (cloudConnected) {
-      if (cloudSyncInFlight) {
-        cloudSyncQueued = true;
-      } else {
-        const freshCloudConfig = await loadCloudSyncConfig();
-        if (freshCloudConfig.enabled && !cloudSyncInFlight) {
-          const freshCloudState = await loadCloudSyncState(freshCloudConfig);
-          if (!freshCloudState.pendingChanges) {
-            await saveCloudSyncState({ ...freshCloudState, pendingChanges: true });
-          }
-          scheduleAutoCloudSync();
-        }
+        scheduleAutoCloudSync();
       }
     }
   })();
@@ -1724,7 +1083,6 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
         | Partial<BackgroundFetchMediaRequest>
         | Partial<BackgroundRequestScfCaptureMessage>
         | BackgroundScfHtmlCapturedMessage
-        | BackgroundDriveSyncRequest
         | BackgroundCloudSyncRequest
       )
     | null;
@@ -1788,65 +1146,6 @@ chromeApi?.runtime?.onMessage?.addListener((rawMsg, sender, sendResponse) => {
         })
       );
     return true; // Keep message channel open for async response
-  }
-
-  if (msg.type === 'DRIVE_SYNC_GET_STATUS') {
-    void loadSyncState()
-      .then((state) => safeRespond({ ok: true, state } satisfies BackgroundDriveSyncResponse))
-      .catch((err) =>
-        safeRespond({
-          ok: false,
-          state: DEFAULT_DRIVE_SYNC_STATE,
-          error: formatSyncError(err),
-        } satisfies BackgroundDriveSyncResponse)
-      );
-    return true;
-  }
-
-  if (msg.type === 'DRIVE_SYNC_CONNECT') {
-    void runDriveSync({
-      interactive: true,
-      connectMode: true,
-      customClientIdOverride: msg.customClientId,
-    })
-      .then((res) => safeRespond(res))
-      .catch((err) =>
-        safeRespond({
-          ok: false,
-          state: { ...DEFAULT_DRIVE_SYNC_STATE, lastError: formatSyncError(err) },
-          error: formatSyncError(err),
-        } satisfies BackgroundDriveSyncResponse)
-      );
-    return true;
-  }
-
-  if (msg.type === 'DRIVE_SYNC_DISCONNECT') {
-    void handleDriveSyncDisconnect()
-      .then((res) => safeRespond(res))
-      .catch((err) =>
-        safeRespond({
-          ok: false,
-          state: { ...DEFAULT_DRIVE_SYNC_STATE, lastError: formatSyncError(err) },
-          error: formatSyncError(err),
-        } satisfies BackgroundDriveSyncResponse)
-      );
-    return true;
-  }
-
-  if (msg.type === 'DRIVE_SYNC_NOW') {
-    void runDriveSync({
-      interactive: Boolean(msg.interactive),
-      connectMode: false,
-    })
-      .then((res) => safeRespond(res))
-      .catch((err) =>
-        safeRespond({
-          ok: false,
-          state: { status: 'error', lastError: formatSyncError(err) },
-          error: formatSyncError(err),
-        } satisfies BackgroundDriveSyncResponse)
-      );
-    return true;
   }
 
   if (msg.type === 'CLOUD_SYNC_GET_STATUS') {

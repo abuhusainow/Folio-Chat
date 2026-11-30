@@ -1,12 +1,9 @@
-import type { Conversation } from '../types/chat';
 import type {
   CloudImportResult,
   CloudSyncConfig,
   CloudSyncState,
   CloudSyncSummary,
   ConversationTombstones,
-  DriveSyncState,
-  DriveSyncSummary,
 } from '../types/sync';
 import type { PortalClipRect, PortalViewportRect } from '../utils/portalGeometry';
 
@@ -16,8 +13,6 @@ export type {
   CloudSyncState,
   CloudSyncSummary,
   ConversationTombstones,
-  DriveSyncState,
-  DriveSyncSummary,
   PortalClipRect,
   PortalViewportRect,
 };
@@ -222,28 +217,6 @@ export type FolioToContentMessage =
       source: 'folio-ui';
       type: 'FOLIO_PORTAL_REMOVE';
       portalId: string;
-    }
-  | {
-      source: 'folio-ui';
-      type: 'DRIVE_SYNC_CONNECT';
-      requestId?: string;
-      customClientId?: string;
-    }
-  | {
-      source: 'folio-ui';
-      type: 'DRIVE_SYNC_DISCONNECT';
-      requestId?: string;
-    }
-  | {
-      source: 'folio-ui';
-      type: 'DRIVE_SYNC_NOW';
-      requestId?: string;
-      interactive?: boolean;
-    }
-  | {
-      source: 'folio-ui';
-      type: 'DRIVE_SYNC_GET_STATUS';
-      requestId?: string;
     };
 
 /** Messages sent FROM the Gemini content script TO the Folio Chat iframe */
@@ -324,41 +297,9 @@ export type ContentToFolioMessage =
       error: string;
       partialText?: string;
       geminiChatId?: string | null;
-    }
-  | {
-      source: 'folio-content';
-      type: 'DRIVE_SYNC_STATE_UPDATED';
-      requestId?: string;
-      state: DriveSyncState;
-      result?: DriveSyncSummary;
-      conversations?: Conversation[];
-      tombstones?: ConversationTombstones;
     };
 
 /** Internal MV3 runtime messages between content.ts / extension pages and background.ts */
-export type BackgroundDriveSyncRequest =
-  | { type: 'DRIVE_SYNC_CONNECT'; customClientId?: string }
-  | { type: 'DRIVE_SYNC_DISCONNECT' }
-  | { type: 'DRIVE_SYNC_NOW'; interactive?: boolean }
-  | { type: 'DRIVE_SYNC_GET_STATUS' };
-
-export interface BackgroundDriveSyncResponse {
-  ok: boolean;
-  state: DriveSyncState;
-  result?: DriveSyncSummary;
-  conversations?: Conversation[];
-  tombstones?: ConversationTombstones;
-  error?: string;
-}
-
-export interface BackgroundDriveSyncBroadcast {
-  type: 'DRIVE_SYNC_STATE_UPDATED';
-  state: DriveSyncState;
-  result?: DriveSyncSummary;
-  conversations?: Conversation[];
-  tombstones?: ConversationTombstones;
-}
-
 export type BackgroundCloudSyncRequest =
   | { type: 'CLOUD_SYNC_GET_STATUS' }
   | { type: 'CLOUD_SYNC_SAVE_CONFIG'; config: CloudSyncConfig }
@@ -404,8 +345,6 @@ export interface BackgroundToggleOverlayMessage {
 export const CHROME_STORAGE_KEYS = {
   CONVERSATIONS: 'folio_chat_conversations_v1',
   CONVERSATION_TOMBSTONES: 'folio_chat_tombstones_v1',
-  DRIVE_SYNC_STATE: 'folio_drive_sync_state_v1',
-  DRIVE_WEB_AUTH_TOKEN: 'folio_drive_web_auth_token_v1',
   CLOUD_SYNC_CONFIG: 'folio_cloud_sync_config_v1',
   CLOUD_SYNC_STATE: 'folio_cloud_sync_state_v1',
   THEME: 'folio_chat_theme_v1',

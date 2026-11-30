@@ -1,5 +1,4 @@
 import type { Conversation } from '../types/chat';
-import { DEFAULT_DRIVE_SYNC_STATE } from '../types/sync';
 import {
   buildGeminiBaseAppUrl,
   buildGeminiChatUrl,
@@ -52,9 +51,6 @@ import {
 } from './geminiDom';
 import {
   CHROME_STORAGE_KEYS,
-  type BackgroundDriveSyncBroadcast,
-  type BackgroundDriveSyncRequest,
-  type BackgroundDriveSyncResponse,
   type ContentToFolioMessage,
   type EditGeminiPromptPayload,
   type FolioToContentMessage,
@@ -450,14 +446,11 @@ const MAX_PENDING_IFRAME_MESSAGES = 50;
 function enqueuePendingMessage(msg: ContentToFolioMessage): void {
   const isCoalesceable =
     msg.type === 'GEMINI_CONTEXT_SYNC' ||
-    msg.type === 'GEMINI_UI_STATE' ||
-    (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && !msg.requestId);
+    msg.type === 'GEMINI_UI_STATE';
 
   if (isCoalesceable) {
-    const existingIdx = pendingMessagesForIframe.findIndex((queued) =>
-      msg.type === 'DRIVE_SYNC_STATE_UPDATED'
-        ? queued.type === 'DRIVE_SYNC_STATE_UPDATED' && !queued.requestId
-        : queued.type === msg.type
+    const existingIdx = pendingMessagesForIframe.findIndex(
+      (queued) => queued.type === msg.type
     );
     if (existingIdx !== -1) {
       pendingMessagesForIframe[existingIdx] = msg;
@@ -1255,81 +1248,6 @@ async function executeEditPrompt(payload: EditGeminiPromptPayload): Promise<void
   }
 }
 
-function forwardDriveSyncToBackground(
-  request: BackgroundDriveSyncRequest,
-  requestId?: string
-): void {
-  try {
-    const sendMessage = chromeApi?.runtime?.sendMessage;
-    if (!sendMessage) {
-      sendToFolioUI({
-        source: 'folio-content',
-        type: 'DRIVE_SYNC_STATE_UPDATED',
-        requestId,
-        state: {
-          ...DEFAULT_DRIVE_SYNC_STATE,
-          status: 'error',
-          lastError: 'Background-Service nicht verfügbar.',
-        },
-      });
-      return;
-    }
-
-    sendMessage.call(chromeApi.runtime, request, (rawResp: unknown) => {
-      try {
-        let lastErr: string | undefined;
-        try {
-          lastErr = chromeApi?.runtime?.lastError?.message;
-        } catch {
-          lastErr = 'Extension context invalidated';
-        }
-        const resp = rawResp as BackgroundDriveSyncResponse | undefined;
-        if (lastErr || !resp || !resp.state) {
-          sendToFolioUI({
-            source: 'folio-content',
-            type: 'DRIVE_SYNC_STATE_UPDATED',
-            requestId,
-            state: {
-              ...DEFAULT_DRIVE_SYNC_STATE,
-              status: 'error',
-              lastError:
-                lastErr ||
-                resp?.error ||
-                'Google Drive Sync konnte den Background-Service nicht erreichen.',
-            },
-          });
-          return;
-        }
-        sendToFolioUI({
-          source: 'folio-content',
-          type: 'DRIVE_SYNC_STATE_UPDATED',
-          requestId,
-          state: resp.state,
-          result: resp.result,
-          conversations: resp.conversations,
-          tombstones: resp.tombstones,
-        });
-      } catch {
-        // Ignore invalidated extension context errors in sendMessage callback
-      }
-    });
-  } catch (err) {
-    sendToFolioUI({
-      source: 'folio-content',
-      type: 'DRIVE_SYNC_STATE_UPDATED',
-      requestId,
-      state: {
-        ...DEFAULT_DRIVE_SYNC_STATE,
-        status: 'error',
-        lastError:
-          err instanceof Error
-            ? err.message
-            : 'Google Drive Sync Anfrage fehlgeschlagen.',
-      },
-    });
-  }
-}
-
 async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
   try {
   switch (msg.type) {
@@ -1671,32 +1589,6 @@ async function handleFolioMessage(msg: FolioToContentMessage): Promise<void> {
       break;
     }
 
-    case 'DRIVE_SYNC_CONNECT': {
-      forwardDriveSyncToBackground(
-        { type: 'DRIVE_SYNC_CONNECT', customClientId: msg.customClientId },
-        msg.requestId
-      );
-      break;
-    }
-
-    case 'DRIVE_SYNC_DISCONNECT': {
-      forwardDriveSyncToBackground({ type: 'DRIVE_SYNC_DISCONNECT' }, msg.requestId);
-      break;
-    }
-
-    case 'DRIVE_SYNC_NOW': {
-      forwardDriveSyncToBackground(
-        { type: 'DRIVE_SYNC_NOW', interactive: msg.interactive },
-        msg.requestId
-      );
-      break;
-    }
-
-    case 'DRIVE_SYNC_GET_STATUS': {
-      forwardDriveSyncToBackground({ type: 'DRIVE_SYNC_GET_STATUS' }, msg.requestId);
-      break;
-    }
-
     case 'FOLIO_FETCH_MEDIA': {
       const { requestId, url } = msg;
       try {
@@ -1923,21 +1815,18 @@ window.addEventListener('message', (event) => {
   }
 });
 
-// Listen for toolbar icon toggle, SCF HTML captures, and Drive Sync broadcasts from background service worker
+// Listen for toolbar icon toggle and SCF HTML captures from background service worker
 try {
   chromeApi?.runtime?.onMessage?.addListener((rawMsg, _sender, sendResponse) => {
     try {
-      const msg = rawMsg as
-        | {
-            type?: string;
-            scfOrigin?: string;
-            frameUrl?: string;
-            html?: string;
-            title?: string;
-            source?: string;
-          }
-        | BackgroundDriveSyncBroadcast
-        | null;
+      const msg = rawMsg as {
+        type?: string;
+        scfOrigin?: string;
+        frameUrl?: string;
+        html?: string;
+        title?: string;
+        source?: string;
+      } | null;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'FOLIO_TOGGLE_OVERLAY') {
         setOverlayOpen(!overlayOpen, true);
@@ -1964,16 +1853,6 @@ try {
           // Ignore closed channel
         }
         return false;
-      }
-      if (msg.type === 'DRIVE_SYNC_STATE_UPDATED' && 'state' in msg && msg.state) {
-        sendToFolioUI({
-          source: 'folio-content',
-          type: 'DRIVE_SYNC_STATE_UPDATED',
-          state: msg.state,
-          result: msg.result,
-          conversations: msg.conversations,
-          tombstones: msg.tombstones,
-        });
       }
     } catch {
       // Ignore transient DOM or invalidated context errors in runtime message handler
