@@ -21,6 +21,7 @@
     {
       "binding": "DB",
       "database_name": "folio-chat-db",
+      "database_id": "48040860-2bec-410e-aeaa-cf3bf4a33b90",
       "migrations_dir": "migrations"
     }
   ],
